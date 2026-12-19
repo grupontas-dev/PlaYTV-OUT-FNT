@@ -6426,7 +6426,8 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       vpsEcoMode,
       vpsPollIntervalMs,
       vpsMaxCacheMB,
-      vpsHardwareProfile
+      vpsHardwareProfile,
+      hlsDelaySeconds
     } = req.body;
 
     const validCorners = ["top-right", "top-left", "bottom-right", "bottom-left"];
@@ -6489,6 +6490,10 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       vpsPollIntervalMs: vpsPollIntervalMs !== undefined ? Number(vpsPollIntervalMs) : undefined,
       vpsMaxCacheMB: vpsMaxCacheMB !== undefined ? Number(vpsMaxCacheMB) : undefined,
       vpsHardwareProfile: vpsHardwareProfile !== undefined ? String(vpsHardwareProfile) as any : undefined,
+      hlsDelaySeconds:
+        hlsDelaySeconds !== undefined && Number.isFinite(Number(hlsDelaySeconds))
+          ? Math.max(0, Math.min(30, Math.round(Number(hlsDelaySeconds))))
+          : undefined,
     });
 
     console.log("[Config] Configurações salvas com sucesso no banco de dados local.");

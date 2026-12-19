@@ -161,11 +161,12 @@ export default function Documentation({ config }: DocumentationProps) {
       method: "GET",
       path: "/api/live/status",
       category: "Codificador & Sinal Ao Vivo",
-      description: "Retorna o estado completo do codificador FFmpeg autônomo, compositor HTML 60fps, fila DVR e links do sinal ao vivo (.m3u8 e MPEG-TS).",
+      description: "Retorna o estado completo do codificador FFmpeg autônomo, compositor HTML 60fps, fila DVR e links do sinal ao vivo (.m3u8 com atraso padrão de 5s).",
       responseExample: JSON.stringify(
         {
           ffmpegAvailable: true,
           generation: 1,
+          hlsDelaySeconds: 5,
           broadcast: {
             active: true,
             hlsReady: true,
@@ -176,8 +177,7 @@ export default function Documentation({ config }: DocumentationProps) {
           },
           urls: {
             hlsUrl: `${originUrl}/live/hls/stream.m3u8`,
-            livePage: `${originUrl}/live`,
-            httpStream: `${originUrl}/api/live/stream`
+            livePage: `${originUrl}/live`
           }
         },
         null,
@@ -1101,9 +1101,8 @@ http://localhost:3000/media/vinheta.mp4`,
                 Distribuição direta sem software externo:
               </p>
               <ul className="text-xs text-slate-400 space-y-1.5 list-disc list-inside leading-relaxed">
-                <li>Sinal HLS pronto em <code className="text-emerald-400 font-mono">/live/hls/stream.m3u8</code> com todos os overlays queimados.</li>
+                <li>Sinal HLS pronto em <code className="text-emerald-400 font-mono">/live/hls/stream.m3u8</code> com overlays integrados e atraso padrão de 5s para evitar travamentos.</li>
                 <li>Retransmissão opcional direta para YouTube, Twitch ou servidor RTMP pela aba Ao vivo.</li>
-                <li>Stream MPEG-TS direto para VLC e players IPTV em <code className="text-slate-300 font-mono">/api/live/stream</code>.</li>
               </ul>
             </div>
           </div>

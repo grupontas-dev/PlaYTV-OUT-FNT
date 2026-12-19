@@ -71,6 +71,7 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   webTvFps: 60,
   webTvAudioKbps: 192,
   webTvKeyintSeconds: 2,
+  hlsDelaySeconds: 5,
   encoderHardware: "auto",
   encoderPreset: "ultrafast",
   rtmpPushUrl: "",

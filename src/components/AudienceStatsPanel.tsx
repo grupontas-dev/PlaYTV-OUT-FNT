@@ -161,7 +161,7 @@ export default function AudienceStatsPanel() {
               Audiência em tempo real (Ibope)
             </h2>
             <p className="text-[11px] text-slate-400 leading-tight mt-0.5">
-              Medição real minuto a minuto pelo tráfego de vídeo HLS (.m3u8/.ts) e MPEG-TS
+              Medição real minuto a minuto pelo tráfego de vídeo HLS (.m3u8)
             </p>
           </div>
         </div>
@@ -227,7 +227,7 @@ export default function AudienceStatsPanel() {
               {data?.live.totalViewers ?? 0}
             </span>
             <span className="text-[11px] text-slate-400 font-mono tabular-nums">
-              HLS {data?.live.hlsViewers ?? 0} · TS {data?.live.tsViewers ?? 0}
+              HLS {data?.live.hlsViewers ?? 0}
             </span>
           </div>
         </div>
@@ -321,7 +321,7 @@ export default function AudienceStatsPanel() {
             <span className="text-[11px] text-slate-500 tabular-nums">
               {hasAnyTraffic
                 ? `${data?.summary.totalRequests ?? 0} requisições de vídeo nos últimos ${minutes} min`
-                : "Aguardando conexões reais no player HLS (.m3u8) ou MPEG-TS"}
+                : "Aguardando conexões reais no player HLS (.m3u8)"}
             </span>
           )}
         </div>

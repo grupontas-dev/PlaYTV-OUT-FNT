@@ -171,13 +171,14 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       if (Hls.isSupported()) {
         const hls = new Hls({
           enableWorker: true,
-          lowLatencyMode: true,
+          lowLatencyMode: false,
           startPosition: -1,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 6,
+          liveSyncDurationCount: 2,
+          liveMaxLatencyDurationCount: 5,
+          maxBufferLength: 30,
           maxBufferHole: 0.8,
           highBufferWatchdogPeriod: 2,
-          backBufferLength: 60,
+          backBufferLength: 30,
           manifestLoadingMaxRetry: 8,
           manifestLoadingRetryDelay: 800,
           levelLoadingMaxRetry: 8,

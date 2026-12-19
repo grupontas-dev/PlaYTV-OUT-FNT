@@ -124,6 +124,7 @@ export interface PlayoutConfig {
   webTvFps?: 24 | 30 | 60;
   webTvAudioKbps?: 128 | 192 | 256;
   webTvKeyintSeconds?: 1 | 2 | 3 | 4;
+  hlsDelaySeconds?: number;
   encoderHardware?: "auto" | "cpu" | "nvenc" | "qsv" | "amf" | "vaapi" | "videotoolbox";
   encoderPreset?: "ultrafast" | "veryfast" | "fast" | "medium";
   rtmpPushUrl?: string;

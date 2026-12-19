@@ -138,13 +138,11 @@ interface LiveStatusResponse {
     speed: string;
     lastError: string | null;
   };
-  httpViewers: number;
-  maxHttpViewers: number;
+  hlsDelaySeconds?: number;
   liveAlertText: string;
   urls: {
     hlsUrl: string;
     livePage: string;
-    httpStream: string;
   };
 }
 
@@ -343,8 +341,7 @@ export default function Dashboard({
   const fallbackOrigin = typeof window !== "undefined" ? window.location.origin : "";
   const urls = liveStatus?.urls || {
     hlsUrl: `${fallbackOrigin}/live/hls/stream.m3u8`,
-    livePage: `${fallbackOrigin}/live`,
-    httpStream: `${fallbackOrigin}/api/live/stream`
+    livePage: `${fallbackOrigin}/live`
   };
 
   const upcomingRows = useMemo(() => {
@@ -674,14 +671,14 @@ export default function Dashboard({
                         liveStatus.broadcast.fps
                       } fps · ${liveStatus.broadcast.bitrate} · ${
                         liveStatus.encoder?.activeCodec || "libx264"
-                      } · ${liveStatus.audience?.liveViewers ?? liveStatus.httpViewers} online`
+                      } · ${liveStatus.audience?.liveViewers ?? 0} online`
                     : "Codificador parado"}
                 </p>
                 {liveStatus?.broadcast.active && (
                   <p className="text-[11px] text-emerald-400 mt-0.5 tabular-nums">
                     {liveStatus.compositor?.active
-                      ? `Overlays HTML/Lottie queimados no .m3u8 (${liveStatus.fpsTarget || 60} fps · Geração #${streamGeneration})`
-                      : `Overlays integrados FFmpeg (${liveStatus.fpsTarget || 60} fps · Geração #${streamGeneration})`}
+                      ? `Overlays HTML/Lottie no .m3u8 (${liveStatus.fpsTarget || 60} fps · Buffer ${liveStatus.hlsDelaySeconds ?? 5}s · Geração #${streamGeneration})`
+                      : `Overlays integrados FFmpeg (${liveStatus.fpsTarget || 60} fps · Buffer ${liveStatus.hlsDelaySeconds ?? 5}s · Geração #${streamGeneration})`}
                   </p>
                 )}
               </div>
@@ -739,8 +736,7 @@ export default function Dashboard({
             <div className="space-y-2 pt-2 border-t border-[#252A33]">
               {[
                 { key: "hls", label: "Sinal único HLS (.m3u8 com overlays)", url: urls.hlsUrl, open: false },
-                { key: "live", label: "Player ao vivo (/live)", url: urls.livePage, open: true },
-                { key: "ts", label: "Stream IPTV / VLC (MPEG-TS)", url: urls.httpStream, open: false }
+                { key: "live", label: "Player ao vivo (/live)", url: urls.livePage, open: true }
               ].map((link) => (
                 <div
                   key={link.key}

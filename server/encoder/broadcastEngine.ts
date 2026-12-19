@@ -85,10 +85,9 @@ export class BroadcastEngine {
   private lastOverlayTextSyncAt = 0;
   private recentLogs: string[] = [];
 
-  private mpegTsClients = new Set<express.Response>();
   private audienceTracker: AudienceTracker;
-  private readonly MAX_HTTP_STREAM_VIEWERS = 25;
-  private readonly HLS_DVR_SECONDS = 300; // rolling 5-minute DVR window
+  private readonly HLS_DVR_SECONDS = 60; // compact rolling buffer to save disk space
+  private readonly DEFAULT_HLS_DELAY_SECONDS = 5; // default render-to-live safety delay
 
   private generation = 1;
   private lastRestartDurationMs = 0;
@@ -464,8 +463,18 @@ export class BroadcastEngine {
     return this.activeLiveAlertText;
   }
 
+  public getHlsDelaySeconds(): number {
+    const raw = this.deps.db.getConfig().hlsDelaySeconds;
+    if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) {
+      return this.DEFAULT_HLS_DELAY_SECONDS;
+    }
+    return Math.max(0, Math.min(30, Math.round(Number(raw))));
+  }
+
   public getHlsListSize(): number {
-    return Math.max(20, Math.round(this.HLS_DVR_SECONDS / Math.max(1, this.broadcastState.keyintSeconds)));
+    const segTime = Math.max(1, this.broadcastState.keyintSeconds);
+    const delaySegs = Math.ceil(this.getHlsDelaySeconds() / segTime);
+    return Math.max(15, Math.round(this.HLS_DVR_SECONDS / segTime) + delaySegs + 2);
   }
 
   public async captureChromiumPngFromUrl(targetUrl: string, width = 1280, height = 720): Promise<Buffer | null> {
@@ -586,19 +595,25 @@ export class BroadcastEngine {
 
     const lines = raw.split(/\r?\n/);
     const headerLines: string[] = [];
-    const segmentEntries: Array<{ meta: string[]; file: string }> = [];
+    const segmentEntries: Array<{ meta: string[]; file: string; duration: number }> = [];
     let pendingMeta: string[] = [];
+    let pendingDuration = Math.max(1, this.broadcastState.keyintSeconds);
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
-      if (line.endsWith(".ts")) {
+      if (line.startsWith("#EXTINF:")) {
+        const match = line.match(/^#EXTINF:([\d.]+)/);
+        pendingDuration = match ? Math.max(0.2, parseFloat(match[1])) : Math.max(1, this.broadcastState.keyintSeconds);
+        pendingMeta.push(line);
+      } else if (line.endsWith(".ts")) {
         const segExists = fs.existsSync(path.join(this.hlsDir, line));
         if (segExists) {
-          segmentEntries.push({ meta: pendingMeta, file: line });
+          segmentEntries.push({ meta: pendingMeta, file: line, duration: pendingDuration });
         }
         pendingMeta = [];
-      } else if (segmentEntries.length === 0 && !line.startsWith("#EXTINF:") && !line.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
+        pendingDuration = Math.max(1, this.broadcastState.keyintSeconds);
+      } else if (segmentEntries.length === 0 && !line.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
         headerLines.push(line);
       } else if (line !== "#EXT-X-ENDLIST") {
         pendingMeta.push(line);
@@ -606,6 +621,23 @@ export class BroadcastEngine {
     }
 
     if (segmentEntries.length === 0) return null;
+
+    // Hold back newest segment(s) totaling at least hlsDelaySeconds (default 5s)
+    // so every exposed segment is fully flushed and players never stall on the live edge.
+    const delaySeconds = this.getHlsDelaySeconds();
+    let playableEntries = segmentEntries;
+    if (delaySeconds > 0) {
+      let heldDuration = 0;
+      let cutoff = segmentEntries.length;
+      while (cutoff > 0 && heldDuration < delaySeconds) {
+        cutoff -= 1;
+        heldDuration += segmentEntries[cutoff].duration;
+      }
+      if (cutoff <= 0) {
+        return null;
+      }
+      playableEntries = segmentEntries.slice(0, cutoff);
+    }
 
     const out: string[] = [];
     const insertedMarkerIds = new Set<string>();
@@ -616,12 +648,12 @@ export class BroadcastEngine {
     for (const h of headerLines) {
       out.push(h);
       if (h === "#EXTM3U" && !hasStartTag) {
-        out.push(`#EXT-X-START:TIME-OFFSET=-${Math.max(2, this.broadcastState.keyintSeconds * 2)},PRECISE=NO`);
+        out.push(`#EXT-X-START:TIME-OFFSET=-${Math.max(4, this.broadcastState.keyintSeconds * 2)},PRECISE=NO`);
         hasStartTag = true;
       }
     }
 
-    for (const entry of segmentEntries) {
+    for (const entry of playableEntries) {
       for (const mLine of entry.meta) {
         out.push(mLine);
         if (mLine.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
@@ -1689,25 +1721,6 @@ export class BroadcastEngine {
   }
 
   private publishProgramChunk(chunk: Buffer) {
-    let sentToTs = 0;
-    for (const clientRes of this.mpegTsClients) {
-      if (clientRes.writableEnded || clientRes.destroyed) {
-        this.mpegTsClients.delete(clientRes);
-        continue;
-      }
-      if (clientRes.writableLength < 2 * 1024 * 1024) {
-        try {
-          clientRes.write(chunk);
-          sentToTs += 1;
-        } catch {
-          this.mpegTsClients.delete(clientRes);
-        }
-      }
-    }
-    if (sentToTs > 0) {
-      this.audienceTracker.recordTsChunkBroadcast(chunk.length, sentToTs);
-    }
-
     const muxer = this.broadcastState.hlsMuxerProc;
     if (muxer?.stdin && !muxer.stdin.destroyed && muxer.stdin.writable) {
       try {
@@ -1762,8 +1775,10 @@ export class BroadcastEngine {
       String(segTime),
       "-hls_list_size",
       String(listSize),
+      "-hls_delete_threshold",
+      "2",
       "-hls_flags",
-      "delete_segments+program_date_time+discont_start+omit_endlist",
+      "delete_segments+independent_segments+program_date_time+discont_start+omit_endlist",
       "-hls_segment_filename",
       segPattern,
       this.hlsPlaylistPath,
@@ -2726,11 +2741,7 @@ export class BroadcastEngine {
       const cfg = this.deps.db.getConfig();
       const np = this.deps.db.getNowPlaying();
       const activeItem = np.isBreakActive ? np.currentBreakAsset : np.currentContent;
-      const playlistPath = this.getCurrentHlsPlaylistPath(this.generation);
-      const genSegPrefix = `seg_${this.generation}_`;
-      const hlsReady =
-        fs.existsSync(playlistPath) &&
-        fs.readdirSync(this.hlsDir).some((f) => f.startsWith(genSegPrefix) && f.endsWith(".ts"));
+      const hlsReady = Boolean(this.buildAnnotatedHlsPlaylist());
       const hw = detectEncoderHardware(false);
 
       res.json({
@@ -2796,9 +2807,8 @@ export class BroadcastEngine {
           speed: this.rtmpState.speed,
           lastError: this.rtmpState.lastError,
         },
-        httpViewers: this.mpegTsClients.size,
-        maxHttpViewers: this.MAX_HTTP_STREAM_VIEWERS,
         liveAlertText: this.activeLiveAlertText,
+        hlsDelaySeconds: this.getHlsDelaySeconds(),
         isPlaying: np.isPlaying,
         emergencyActive: np.emergencyActive,
         isBreakActive: np.isBreakActive,
@@ -2838,7 +2848,6 @@ export class BroadcastEngine {
         urls: {
           hlsUrl: `${origin}/live/hls/stream.m3u8`,
           livePage: `${origin}/live`,
-          httpStream: `${origin}/api/live/stream`,
         },
       });
     });
@@ -3038,46 +3047,5 @@ export class BroadcastEngine {
       this.activeLiveAlertText = "";
       res.json({ success: true, liveAlertText: "" });
     });
-
-    const handleHttpLiveStream = (req: express.Request, res: express.Response) => {
-      const hw = detectEncoderHardware(false);
-      if (!hw.ffmpegAvailable) {
-        res.status(503).send("FFmpeg não disponível neste servidor.");
-        return;
-      }
-      if (this.mpegTsClients.size >= this.MAX_HTTP_STREAM_VIEWERS) {
-        res.status(429).send("Limite de conexões simultâneas de stream atingido.");
-        return;
-      }
-
-      if (!this.broadcastState.active) {
-        this.broadcastState.active = true;
-        this.broadcastState.startedAt = Date.now();
-        this.deps.db.updateConfig({ webTvAutoBroadcast: true });
-        this.reconcileProgramSource(true);
-      }
-
-      res.writeHead(200, {
-        "Content-Type": "video/mp2t",
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        Connection: "keep-alive",
-        Pragma: "no-cache",
-        "Access-Control-Allow-Origin": "*",
-      });
-
-      this.mpegTsClients.add(res);
-      const clientId = `ts_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-      this.audienceTracker.registerTsViewer(clientId, req, this.getAudienceContext());
-      const cleanup = () => {
-        this.mpegTsClients.delete(res);
-        this.audienceTracker.unregisterTsViewer(clientId);
-      };
-      req.on("close", cleanup);
-      res.on("close", cleanup);
-      res.on("error", cleanup);
-    };
-
-    app.get("/api/live/stream", handleHttpLiveStream);
-    app.get("/api/playout/stream", handleHttpLiveStream);
   }
 }
