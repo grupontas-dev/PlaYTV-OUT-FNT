@@ -1,0 +1,6 @@
+{
+  "name": "FPlayout",
+  "description": "Sistema profissional de automação e playout linear de TV para exibição local 24/7 com suporte a OBS Studio, Debrid, EPG, M3U e grafismos dinâmicos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,2278 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import express from "express";
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
+import { spawn, spawnSync } from "child_process";
+import type { PlayoutDatabase } from "../../src/serverDb.js";
+import type {
+  EncoderConfigSnapshot,
+  EncoderHardwareId,
+  NowPlayingState,
+  PlayoutConfig,
+} from "../../src/types.js";
+import { HtmlOverlayCompositor } from "../../src/htmlOverlayCompositor.js";
+import {
+  buildVideoEncoderSpec,
+  detectEncoderHardware,
+  makeEvenDimension,
+  markHardwareCodecFailed,
+  resolveDimensions,
+  type EncoderSpeedPreset,
+  type ResolutionPresetId,
+} from "./hardware.js";
+
+export interface DvrMarker {
+  id: string;
+  kind: "program" | "break" | "obs_live";
+  title: string;
+  timestamp: number;
+  isoDate: string;
+  durationSeconds?: number;
+}
+
+export interface BroadcastEngineDeps {
+  app: express.Express;
+  db: PlayoutDatabase;
+  port: number;
+  dataDir: string;
+  uploadsDir: string;
+  overlayMediaDir: string;
+  injectCachedUrls: (state: any) => any;
+}
+
+interface BurnInOverlaySpec {
+  id: string;
+  name: string;
+  kind: "lottie" | "media" | "video";
+  trigger: string;
+  input: string;
+  isLocal: boolean;
+  ext: string;
+  decoderHint: "libvpx-vp9" | "libvpx" | null;
+  position: string;
+  scale: number;
+  opacity: number;
+  loop: boolean;
+  zIndex: number;
+}
+
+export class BroadcastEngine {
+  private deps: BroadcastEngineDeps;
+  private hlsDir: string;
+  private hlsPlaylistPath: string;
+  private hlsTextDir: string;
+  private fontBold: string | null = null;
+  private fontRegular: string | null = null;
+
+  private overlayCompositor = new HtmlOverlayCompositor();
+  private overlayPipeTimer: NodeJS.Timeout | null = null;
+  private manualTriggeredOverlayIds = new Map<string, number>();
+  private webmDecoderCache = new Map<string, "libvpx-vp9" | "libvpx" | null>();
+  private dvrMarkers: DvrMarker[] = [];
+  private activeLiveAlertText = "";
+  private lastOverlayTextSyncAt = 0;
+
+  private mpegTsClients = new Set<express.Response>();
+  private readonly MAX_HTTP_STREAM_VIEWERS = 25;
+  private readonly HLS_DVR_SECONDS = 300; // rolling 5-minute DVR window
+
+  private generation = 1;
+  private lastRestartDurationMs = 0;
+  private lastRestartAt: number | null = null;
+
+  private broadcastState = {
+    active: true,
+    preset: "720p" as ResolutionPresetId,
+    width: 1280,
+    height: 720,
+    bitrateKbps: 8000,
+    targetFps: 60 as 24 | 30 | 60,
+    audioKbps: 192 as 128 | 192 | 256,
+    keyintSeconds: 2 as 1 | 2 | 3 | 4,
+    hardware: "auto" as EncoderHardwareId,
+    activeCodec: "libx264",
+    speedPreset: "ultrafast" as EncoderSpeedPreset,
+    programMode: "auto" as "auto" | "playout" | "obs_live",
+    activeSource: "playout" as "playout" | "obs_live",
+    startedAt: null as number | null,
+    currentSourceKey: "",
+    currentOverlaySignature: "",
+    usingChromiumOverlay: false,
+    currentTitle: "Aguardando programação",
+    fps: "0",
+    bitrate: "0kbits/s",
+    speed: "0x",
+    lastError: null as string | null,
+    playoutProc: null as ReturnType<typeof spawn> | null,
+    hlsMuxerProc: null as ReturnType<typeof spawn> | null,
+    restartTimer: null as ReturnType<typeof setTimeout> | null,
+  };
+  private useSafeSoftwareFallback = false;
+
+  private obsIngestState = {
+    enabled: true,
+    listening: false,
+    port: 1935,
+    connected: false,
+    connectedAt: null as number | null,
+    lastDataAt: null as number | null,
+    bytesInWindow: 0,
+    bitrateKbps: 0,
+    lastError: null as string | null,
+    process: null as ReturnType<typeof spawn> | null,
+    restartTimer: null as ReturnType<typeof setTimeout> | null,
+  };
+
+  private rtmpState = {
+    active: false,
+    targetUrl: "",
+    preset: "720p" as "480p" | "720p" | "1080p",
+    startedAt: null as number | null,
+    currentTitle: "",
+    fps: "0",
+    bitrate: "0kbits/s",
+    speed: "0x",
+    lastError: null as string | null,
+    process: null as ReturnType<typeof spawn> | null,
+  };
+
+  private intervals: NodeJS.Timeout[] = [];
+
+  constructor(deps: BroadcastEngineDeps) {
+    this.deps = deps;
+    this.hlsDir = path.join(deps.dataDir, "hls");
+    this.hlsPlaylistPath = path.join(this.hlsDir, "stream_gen_1.m3u8");
+    this.hlsTextDir = path.join(deps.dataDir, "hls_text");
+    this.initFonts();
+    this.loadConfigIntoState();
+  }
+
+  private getCurrentHlsPlaylistPath(gen = this.generation): string {
+    return path.join(this.hlsDir, `stream_gen_${gen}.m3u8`);
+  }
+
+  private initFonts() {
+    const fontBoldCandidates = [
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+      "C:/Windows/Fonts/arialbd.ttf",
+      "C:/Windows/Fonts/segoeuib.ttf",
+    ];
+    const fontRegCandidates = [
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      "C:/Windows/Fonts/arial.ttf",
+      "C:/Windows/Fonts/segoeui.ttf",
+    ];
+    this.fontBold = fontBoldCandidates.find((p) => fs.existsSync(p)) || null;
+    this.fontRegular = fontRegCandidates.find((p) => fs.existsSync(p)) || this.fontBold;
+  }
+
+  private loadConfigIntoState() {
+    const cfg = this.deps.db.getConfig();
+    const cfgPatch: Partial<PlayoutConfig> = {};
+
+    if (!cfg.rtmpIngestKey || cfg.rtmpIngestKey.length < 12) {
+      cfgPatch.rtmpIngestKey = `wbtv_${crypto.randomBytes(12).toString("hex")}`;
+    }
+    if (!cfg.rtmpIngestPort || cfg.rtmpIngestPort < 1024 || cfg.rtmpIngestPort > 65535) {
+      const envPort = Number(process.env.RTMP_PORT || 1935);
+      cfgPatch.rtmpIngestPort = envPort >= 1024 && envPort <= 65535 ? envPort : 1935;
+    }
+    if (cfg.rtmpIngestEnabled === undefined) cfgPatch.rtmpIngestEnabled = true;
+    if (cfg.rtmpAutoTakeover === undefined) cfgPatch.rtmpAutoTakeover = true;
+    if (cfg.webTvAutoBroadcast === undefined) cfgPatch.webTvAutoBroadcast = true;
+    if (!cfg.webTvPreset) cfgPatch.webTvPreset = "720p";
+    if (!cfg.webTvBitrateKbps) cfgPatch.webTvBitrateKbps = 8000;
+    if (!cfg.webTvFps) cfgPatch.webTvFps = 60;
+    if (!cfg.webTvAudioKbps) cfgPatch.webTvAudioKbps = 192;
+    if (!cfg.webTvKeyintSeconds) cfgPatch.webTvKeyintSeconds = 2;
+    if (!cfg.encoderHardware) cfgPatch.encoderHardware = "auto";
+    if (!cfg.encoderPreset) cfgPatch.encoderPreset = "ultrafast";
+
+    if (Object.keys(cfgPatch).length > 0) {
+      this.deps.db.updateConfig(cfgPatch);
+    }
+
+    const updated = this.deps.db.getConfig();
+    const preset: ResolutionPresetId =
+      updated.webTvPreset === "360p" ||
+      updated.webTvPreset === "480p" ||
+      updated.webTvPreset === "720p" ||
+      updated.webTvPreset === "1080p" ||
+      updated.webTvPreset === "custom"
+        ? updated.webTvPreset
+        : "720p";
+    const dims = resolveDimensions(preset, updated.webTvWidth, updated.webTvHeight);
+
+    this.broadcastState.active = Boolean(updated.webTvAutoBroadcast ?? true);
+    this.broadcastState.preset = preset;
+    this.broadcastState.width = dims.width;
+    this.broadcastState.height = dims.height;
+    this.broadcastState.bitrateKbps = Math.max(1000, Math.min(25000, Number(updated.webTvBitrateKbps) || 8000));
+    this.broadcastState.targetFps =
+      updated.webTvFps === 24 || updated.webTvFps === 30 || updated.webTvFps === 60
+        ? updated.webTvFps
+        : 60;
+    this.broadcastState.audioKbps =
+      updated.webTvAudioKbps === 128 || updated.webTvAudioKbps === 192 || updated.webTvAudioKbps === 256
+        ? updated.webTvAudioKbps
+        : 192;
+    this.broadcastState.keyintSeconds =
+      updated.webTvKeyintSeconds === 1 ||
+      updated.webTvKeyintSeconds === 2 ||
+      updated.webTvKeyintSeconds === 3 ||
+      updated.webTvKeyintSeconds === 4
+        ? updated.webTvKeyintSeconds
+        : 2;
+    this.broadcastState.hardware = updated.encoderHardware || "auto";
+    this.broadcastState.speedPreset = updated.encoderPreset || "ultrafast";
+
+    this.obsIngestState.enabled = Boolean(updated.rtmpIngestEnabled ?? true);
+    this.obsIngestState.port = Number(updated.rtmpIngestPort || 1935);
+    this.rtmpState.preset = (updated.rtmpPushPreset || "720p") as "480p" | "720p" | "1080p";
+  }
+
+  public init() {
+    this.ensureDirectories(true);
+    this.registerRoutes();
+    this.startWatchdogs();
+
+    const hw = detectEncoderHardware(false);
+    if (hw.ffmpegAvailable) {
+      if (this.broadcastState.active) {
+        this.broadcastState.startedAt = Date.now();
+        this.startHlsMuxer(false);
+        this.spawnPlayoutProducer();
+      }
+      if (this.obsIngestState.enabled) {
+        this.startObsIngestListener();
+      }
+    }
+
+    process.on("exit", () => this.shutdown());
+  }
+
+  public startCompositorDelayed() {
+    const hw = detectEncoderHardware(false);
+    if (!hw.ffmpegAvailable || !this.overlayCompositor.isAvailable()) return;
+    setTimeout(() => {
+      void this.overlayCompositor
+        .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, 15)
+        .then((ok) => {
+          if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+            this.spawnPlayoutProducer();
+          }
+        });
+    }, 500);
+  }
+
+  public shutdown() {
+    for (const timer of this.intervals) clearInterval(timer);
+    this.intervals = [];
+    void this.overlayCompositor.stop();
+    this.killPlayoutProducer();
+    this.killHlsMuxer();
+    this.killRtmpProcess();
+    this.killObsIngestProcess();
+  }
+
+  public triggerManualOverlay(id: string, durationSeconds: number) {
+    this.manualTriggeredOverlayIds.set(id, Date.now() + durationSeconds * 1000);
+    if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+      this.spawnPlayoutProducer();
+    }
+  }
+
+  public deleteManualTrigger(id: string) {
+    this.manualTriggeredOverlayIds.delete(id);
+  }
+
+  public isOverlayTriggered(o: any, np: NowPlayingState, nowMs = Date.now()): boolean {
+    return this.isOverlayTriggeredNow(o, np, nowMs);
+  }
+
+  public invalidateWebmDecoderCache(filePath: string) {
+    this.webmDecoderCache.delete(filePath);
+  }
+
+  public refreshProducerNow() {
+    if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+      this.spawnPlayoutProducer();
+    }
+  }
+
+  public getSyncFlags() {
+    return {
+      rtmpActive: this.rtmpState.active,
+      webTvActive: this.broadcastState.active,
+      programSource: this.broadcastState.activeSource,
+      obsIngestConnected: this.obsIngestState.connected,
+      generation: this.generation,
+    };
+  }
+
+  public getManualTriggeredOverlayIds(): string[] {
+    this.pruneExpiredManualTriggers();
+    return Array.from(this.manualTriggeredOverlayIds.keys());
+  }
+
+  public getManualTriggeredExpiry(id: string): number {
+    return this.manualTriggeredOverlayIds.get(id) || 0;
+  }
+
+  public getLiveAlertText(): string {
+    return this.activeLiveAlertText;
+  }
+
+  public getHlsListSize(): number {
+    return Math.max(20, Math.round(this.HLS_DVR_SECONDS / Math.max(1, this.broadcastState.keyintSeconds)));
+  }
+
+  public async captureChromiumPngFromUrl(targetUrl: string, width = 1280, height = 720): Promise<Buffer | null> {
+    return this.overlayCompositor.captureOneShotUrl(targetUrl, width, height);
+  }
+
+  private ensureDirectories(clearHlsOnBoot = false) {
+    try {
+      if (!fs.existsSync(this.hlsDir)) fs.mkdirSync(this.hlsDir, { recursive: true });
+      if (!fs.existsSync(this.hlsTextDir)) fs.mkdirSync(this.hlsTextDir, { recursive: true });
+      if (clearHlsOnBoot) this.clearHlsDirectory();
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearHlsDirectory(preserveGeneration?: number) {
+    try {
+      if (!fs.existsSync(this.hlsDir)) fs.mkdirSync(this.hlsDir, { recursive: true });
+      const keepPrefix = preserveGeneration ? `seg_${preserveGeneration}_` : null;
+      const keepPlaylist = preserveGeneration ? `stream_gen_${preserveGeneration}.m3u8` : null;
+      for (const file of fs.readdirSync(this.hlsDir)) {
+        if (file.endsWith(".ts") || file.endsWith(".m3u8") || file.endsWith(".tmp")) {
+          if (keepPrefix && (file.startsWith(keepPrefix) || file === keepPlaylist)) continue;
+          try {
+            fs.unlinkSync(path.join(this.hlsDir, file));
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  private recordDvrMarker(kind: DvrMarker["kind"], title: string, durationSeconds?: number) {
+    const now = Date.now();
+    const last = this.dvrMarkers[this.dvrMarkers.length - 1];
+    if (last && last.kind === kind && last.title === title && now - last.timestamp < 5000) {
+      return;
+    }
+    this.dvrMarkers.push({
+      id: `mk_${now}_${crypto.randomBytes(3).toString("hex")}`,
+      kind,
+      title: (title || (kind === "break" ? "Intervalo" : "Programação")).slice(0, 80),
+      timestamp: now,
+      isoDate: new Date(now).toISOString(),
+      durationSeconds,
+    });
+    const cutoff = now - (this.HLS_DVR_SECONDS + 120) * 1000;
+    while (this.dvrMarkers.length > 0 && (this.dvrMarkers[0].timestamp < cutoff || this.dvrMarkers.length > 40)) {
+      this.dvrMarkers.shift();
+    }
+  }
+
+  private escapeFfmpegFilterPath(filePath: string): string {
+    return filePath
+      .replace(/\\/g, "/")
+      .replace(/:/g, "\\:")
+      .replace(/'/g, "\\'");
+  }
+
+  private writeOverlayTextFile(filename: string, content: string) {
+    try {
+      const target = path.join(this.hlsTextDir, filename);
+      const tmp = `${target}.tmp`;
+      fs.writeFileSync(tmp, content, "utf8");
+      fs.renameSync(tmp, target);
+    } catch {
+      // ignore transient lock
+    }
+  }
+
+  private syncOverlayTextFiles(force = false) {
+    const nowMs = Date.now();
+    if (!force && nowMs - this.lastOverlayTextSyncAt < 900) return;
+    this.lastOverlayTextSyncAt = nowMs;
+
+    const cfg = this.deps.db.getConfig();
+    const np = this.deps.db.getNowPlaying();
+    const isBreak = Boolean(np.isBreakActive);
+    const activeItem = isBreak ? np.currentBreakAsset : np.currentContent;
+    const nextItem = np.nextContent;
+    const timeStr = new Date(nowMs).toLocaleTimeString("pt-BR", { hour12: false });
+
+    const stationText = (cfg.stationName || "FPlayout").trim();
+    const clockText = this.broadcastState.activeSource === "obs_live" ? `AO VIVO · ${timeStr}` : timeStr;
+    const nowText = np.emergencyActive
+      ? "FORA DO AR"
+      : this.broadcastState.activeSource === "obs_live"
+        ? "NO AR: OBS STUDIO AO VIVO"
+        : activeItem?.title
+          ? `${isBreak ? "INTERVALO" : "NO AR"}: ${activeItem.title.slice(0, 64)}`
+          : "AGUARDANDO PROGRAMAÇÃO";
+    const nextText = !np.emergencyActive && this.broadcastState.activeSource === "playout" && nextItem?.title
+      ? `A SEGUIR: ${nextItem.title.slice(0, 64)}`
+      : "";
+    const alertText = this.activeLiveAlertText ? `AVISO: ${this.activeLiveAlertText}` : "";
+    const slateTitleText = np.emergencyActive
+      ? "SINAL TEMPORARIAMENTE FORA DO AR"
+      : stationText.toUpperCase();
+    const slateSubText = np.emergencyActive
+      ? (cfg.emergencyText || "AGUARDE O RETORNO DA PROGRAMAÇÃO")
+      : "Adicione vídeos na fila para iniciar a transmissão";
+
+    this.writeOverlayTextFile("station.txt", stationText);
+    this.writeOverlayTextFile("clock.txt", clockText);
+    this.writeOverlayTextFile("now.txt", nowText);
+    this.writeOverlayTextFile("next.txt", nextText);
+    this.writeOverlayTextFile("alert.txt", alertText);
+    this.writeOverlayTextFile("slate_title.txt", slateTitleText);
+    this.writeOverlayTextFile("slate_sub.txt", slateSubText);
+  }
+
+  private buildAnnotatedHlsPlaylist(): string | null {
+    const playlistPath = this.getCurrentHlsPlaylistPath(this.generation);
+    if (!fs.existsSync(playlistPath)) return null;
+    const raw = fs.readFileSync(playlistPath, "utf8");
+    if (!raw.includes(".ts")) return null;
+
+    const lines = raw.split(/\r?\n/);
+    const headerLines: string[] = [];
+    const segmentEntries: Array<{ meta: string[]; file: string }> = [];
+    let pendingMeta: string[] = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      if (line.endsWith(".ts")) {
+        const segExists = fs.existsSync(path.join(this.hlsDir, line));
+        if (segExists) {
+          segmentEntries.push({ meta: pendingMeta, file: line });
+        }
+        pendingMeta = [];
+      } else if (segmentEntries.length === 0 && !line.startsWith("#EXTINF:") && !line.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
+        headerLines.push(line);
+      } else if (line !== "#EXT-X-ENDLIST") {
+        pendingMeta.push(line);
+      }
+    }
+
+    if (segmentEntries.length === 0) return null;
+
+    const out: string[] = [];
+    const insertedMarkerIds = new Set<string>();
+    let hasStartTag = headerLines.some((l) => l.startsWith("#EXT-X-START:"));
+    let activeBreakOpen = false;
+    const segMsWindow = Math.max(2000, this.broadcastState.keyintSeconds * 1000);
+
+    for (const h of headerLines) {
+      out.push(h);
+      if (h === "#EXTM3U" && !hasStartTag) {
+        out.push(`#EXT-X-START:TIME-OFFSET=-${Math.max(2, this.broadcastState.keyintSeconds * 2)},PRECISE=NO`);
+        hasStartTag = true;
+      }
+    }
+
+    for (const entry of segmentEntries) {
+      for (const mLine of entry.meta) {
+        out.push(mLine);
+        if (mLine.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
+          const segIso = mLine.slice("#EXT-X-PROGRAM-DATE-TIME:".length).trim();
+          const segMs = Date.parse(segIso);
+          if (!Number.isNaN(segMs)) {
+            for (const marker of this.dvrMarkers) {
+              if (insertedMarkerIds.has(marker.id)) continue;
+              if (marker.timestamp <= segMs + segMsWindow && marker.timestamp >= segMs - segMsWindow * 1.5) {
+                insertedMarkerIds.add(marker.id);
+                const safeTitle = marker.title.replace(/"/g, "'");
+                out.push(
+                  `#EXT-X-DATERANGE:ID="${marker.id}",START-DATE="${segIso}",CLASS="fplayout-marker",X-FPLAYOUT-KIND="${marker.kind}",X-FPLAYOUT-TITLE="${safeTitle}"`
+                );
+                if (marker.kind === "break") {
+                  activeBreakOpen = true;
+                  out.push(`#EXT-X-CUE-OUT:DURATION=${marker.durationSeconds || 60}`);
+                } else if (activeBreakOpen) {
+                  activeBreakOpen = false;
+                  out.push("#EXT-X-CUE-IN");
+                }
+              }
+            }
+          }
+        }
+      }
+      out.push(entry.file);
+    }
+
+    return out.join("\n") + "\n";
+  }
+
+  private sanitizeSecretText(text: string): string {
+    const key = this.deps.db.getConfig().rtmpIngestKey || "";
+    if (!key) return text;
+    return text.split(key).join("••••••••");
+  }
+
+  private maskRtmpUrl(rawUrl: string): string {
+    try {
+      const parsed = new URL(rawUrl);
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (parts.length >= 2) {
+        const key = parts[parts.length - 1];
+        const masked = key.length > 6 ? `${key.slice(0, 3)}••••${key.slice(-3)}` : "••••";
+        parts[parts.length - 1] = masked;
+        return `${parsed.protocol}//${parsed.host}/${parts.join("/")}`;
+      }
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+      return rawUrl ? "rtmp://••••" : "";
+    }
+  }
+
+  private isValidRtmpDestination(urlStr: string): boolean {
+    if (!urlStr || typeof urlStr !== "string") return false;
+    const trimmed = urlStr.trim();
+    if (trimmed.length > 512) return false;
+    if (!/^rtmps?:\/\/[^\s"'`;|&$<>]+$/i.test(trimmed)) return false;
+    try {
+      const u = new URL(trimmed);
+      return (u.protocol === "rtmp:" || u.protocol === "rtmps:") && !!u.hostname;
+    } catch {
+      return false;
+    }
+  }
+
+  private getActiveMediaInputForFfmpeg(): {
+    input: string | null;
+    isLocal: boolean;
+    seekSeconds: number;
+    title: string;
+    sourceKey: string;
+    isEmergency: boolean;
+  } {
+    const injected = this.deps.injectCachedUrls(this.deps.db.getNowPlaying());
+    if (injected.emergencyActive) {
+      return {
+        input: null,
+        isLocal: false,
+        seekSeconds: 0,
+        title: "Sinal de espera",
+        sourceKey: "emergency",
+        isEmergency: true,
+      };
+    }
+
+    const activeItem = injected.isBreakActive ? injected.currentBreakAsset : injected.currentContent;
+    if (!activeItem || !activeItem.url) {
+      return {
+        input: null,
+        isLocal: false,
+        seekSeconds: 0,
+        title: "Aguardando programação",
+        sourceKey: "idle",
+        isEmergency: false,
+      };
+    }
+
+    const seekSeconds = Math.max(
+      0,
+      Math.floor(injected.isBreakActive ? injected.breakElapsedSeconds || 0 : injected.elapsedSeconds || 0)
+    );
+    const rawUrl = activeItem.url.trim();
+    let localPath: string | null = null;
+
+    if (rawUrl.includes("/api/media/stream-local?path=")) {
+      try {
+        const parsed = new URL(rawUrl, `http://127.0.0.1:${this.deps.port}`);
+        const p = parsed.searchParams.get("path");
+        if (p && fs.existsSync(p)) localPath = p;
+      } catch {}
+    } else if (rawUrl.startsWith("/uploads/")) {
+      const candidate = path.join(this.deps.dataDir, rawUrl.replace(/^\//, ""));
+      if (fs.existsSync(candidate)) localPath = candidate;
+    } else if (
+      rawUrl.startsWith(`http://localhost:${this.deps.port}/uploads/`) ||
+      rawUrl.startsWith(`http://127.0.0.1:${this.deps.port}/uploads/`)
+    ) {
+      const rel = rawUrl.replace(/^http:\/\/(localhost|127\.0\.0\.1):\d+/, "");
+      const candidate = path.join(this.deps.dataDir, rel.replace(/^\//, ""));
+      if (fs.existsSync(candidate)) localPath = candidate;
+    } else if (!/^https?:\/\//i.test(rawUrl) && fs.existsSync(rawUrl)) {
+      localPath = rawUrl;
+    }
+
+    if (localPath) {
+      return {
+        input: localPath,
+        isLocal: true,
+        seekSeconds,
+        title: activeItem.title || "Sem título",
+        sourceKey: `local:${activeItem.id}:${localPath}`,
+        isEmergency: false,
+      };
+    }
+
+    if (/^https?:\/\//i.test(rawUrl)) {
+      const resolvedUrl = rawUrl
+        .replace(/^http:\/\/localhost:3000/i, `http://127.0.0.1:${this.deps.port}`)
+        .replace(/^http:\/\/127\.0\.0\.1:3000/i, `http://127.0.0.1:${this.deps.port}`);
+      return {
+        input: resolvedUrl,
+        isLocal: false,
+        seekSeconds,
+        title: activeItem.title || "Sem título",
+        sourceKey: `url:${activeItem.id}:${resolvedUrl}`,
+        isEmergency: false,
+      };
+    }
+
+    return {
+      input: null,
+      isLocal: false,
+      seekSeconds: 0,
+      title: activeItem.title || "Aguardando programação",
+      sourceKey: "idle",
+      isEmergency: false,
+    };
+  }
+
+  private buildLiveOverlayFilters(height: number, isSlate: boolean, skipAlert = false): string[] {
+    if (!this.fontBold) return [];
+    this.syncOverlayTextFiles(true);
+
+    const fontBold = this.escapeFfmpegFilterPath(this.fontBold);
+    const fontReg = this.escapeFfmpegFilterPath(this.fontRegular || this.fontBold);
+    const s = Math.max(0.6, height / 720);
+    const filters: string[] = [];
+
+    const stationPath = this.escapeFfmpegFilterPath(path.join(this.hlsTextDir, "station.txt"));
+    const clockPath = this.escapeFfmpegFilterPath(path.join(this.hlsTextDir, "clock.txt"));
+    const nowPath = this.escapeFfmpegFilterPath(path.join(this.hlsTextDir, "now.txt"));
+    const nextPath = this.escapeFfmpegFilterPath(path.join(this.hlsTextDir, "next.txt"));
+    const alertPath = this.escapeFfmpegFilterPath(path.join(this.hlsTextDir, "alert.txt"));
+    const slateTitlePath = this.escapeFfmpegFilterPath(path.join(this.hlsTextDir, "slate_title.txt"));
+    const slateSubPath = this.escapeFfmpegFilterPath(path.join(this.hlsTextDir, "slate_sub.txt"));
+
+    filters.push(
+      `drawtext=fontfile='${fontBold}':textfile='${stationPath}':reload=1:expansion=none:fontcolor=white@0.95:fontsize=${Math.round(18 * s)}:x=w-tw-${Math.round(28 * s)}:y=${Math.round(22 * s)}:box=1:boxcolor=0x0d0f12@0.72:boxborderw=${Math.round(8 * s)}`
+    );
+    filters.push(
+      `drawtext=fontfile='${fontReg}':textfile='${clockPath}':reload=1:expansion=none:fontcolor=0xe2e8f0@0.92:fontsize=${Math.round(14 * s)}:x=w-tw-${Math.round(28 * s)}:y=${Math.round(52 * s)}:box=1:boxcolor=0x0d0f12@0.65:boxborderw=${Math.round(5 * s)}`
+    );
+
+    if (isSlate) {
+      filters.push(
+        `drawtext=fontfile='${fontBold}':textfile='${slateTitlePath}':reload=1:expansion=none:fontcolor=white@0.95:fontsize=${Math.round(30 * s)}:x=(w-tw)/2:y=(h/2)-${Math.round(26 * s)}`
+      );
+      filters.push(
+        `drawtext=fontfile='${fontReg}':textfile='${slateSubPath}':reload=1:expansion=none:fontcolor=0x94a3b8@0.92:fontsize=${Math.round(16 * s)}:x=(w-tw)/2:y=(h/2)+${Math.round(18 * s)}`
+      );
+    } else {
+      filters.push(
+        `drawtext=fontfile='${fontBold}':textfile='${nowPath}':reload=1:expansion=none:fontcolor=white@0.98:fontsize=${Math.round(18 * s)}:x=${Math.round(28 * s)}:y=h-${Math.round(88 * s)}:box=1:boxcolor=0x0d0f12@0.78:boxborderw=${Math.round(8 * s)}`
+      );
+      filters.push(
+        `drawtext=fontfile='${fontReg}':textfile='${nextPath}':reload=1:expansion=none:fontcolor=0xcbd5e1@0.92:fontsize=${Math.round(14 * s)}:x=${Math.round(28 * s)}:y=h-${Math.round(56 * s)}:box=1:boxcolor=0x0d0f12@0.68:boxborderw=${Math.round(6 * s)}`
+      );
+    }
+
+    if (!skipAlert) {
+      filters.push(
+        `drawtext=fontfile='${fontBold}':textfile='${alertPath}':reload=1:expansion=none:fontcolor=0xfef3c7@0.98:fontsize=${Math.round(16 * s)}:x=(w-tw)/2:y=h-${Math.round(30 * s)}:box=1:boxcolor=0x78350f@0.88:boxborderw=${Math.round(7 * s)}`
+      );
+    }
+
+    return filters;
+  }
+
+  private resolveOverlayLocalPath(rawUrl?: string): { input: string; isLocal: boolean; ext: string } | null {
+    if (!rawUrl || typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+
+    const cleanRelative = trimmed.replace(/^http:\/\/(localhost|127\.0\.0\.1):\d+/i, "");
+    if (cleanRelative.startsWith("/overlay-media/")) {
+      const relFile = cleanRelative.slice("/overlay-media/".length);
+      const candidate = path.resolve(this.deps.overlayMediaDir, relFile);
+      const allowedRoot = path.resolve(this.deps.overlayMediaDir) + path.sep;
+      if (candidate.startsWith(allowedRoot) && fs.existsSync(candidate)) {
+        return {
+          input: candidate,
+          isLocal: true,
+          ext: path.extname(candidate).toLowerCase(),
+        };
+      }
+      return null;
+    }
+
+    if (cleanRelative.startsWith("/uploads/")) {
+      const relFile = cleanRelative.slice("/uploads/".length);
+      const candidate = path.resolve(this.deps.uploadsDir, relFile);
+      const allowedRoot = path.resolve(this.deps.uploadsDir) + path.sep;
+      if (candidate.startsWith(allowedRoot) && fs.existsSync(candidate)) {
+        return {
+          input: candidate,
+          isLocal: true,
+          ext: path.extname(candidate).toLowerCase(),
+        };
+      }
+      return null;
+    }
+
+    if (/^https?:\/\//i.test(trimmed) && !/[\s"'`;|&$<>]/.test(trimmed)) {
+      let ext = "";
+      try {
+        ext = path.extname(new URL(trimmed).pathname).toLowerCase();
+      } catch {}
+      return { input: trimmed, isLocal: false, ext };
+    }
+
+    return null;
+  }
+
+  private getWebmDecoderHint(inputPath: string, isLocal: boolean): "libvpx-vp9" | "libvpx" | null {
+    if (!isLocal || !inputPath.toLowerCase().endsWith(".webm")) return null;
+    if (this.webmDecoderCache.has(inputPath)) {
+      return this.webmDecoderCache.get(inputPath) ?? null;
+    }
+    let decoder: "libvpx-vp9" | "libvpx" | null = "libvpx-vp9";
+    try {
+      const res = spawnSync(
+        "ffprobe",
+        ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", inputPath],
+        { encoding: "utf8", timeout: 2500 }
+      );
+      const codec = (res.stdout || "").trim().toLowerCase();
+      if (codec === "vp8") decoder = "libvpx";
+      else if (codec === "vp9") decoder = "libvpx-vp9";
+      else decoder = null;
+    } catch {
+      decoder = "libvpx-vp9";
+    }
+    this.webmDecoderCache.set(inputPath, decoder);
+    return decoder;
+  }
+
+  private pruneExpiredManualTriggers(nowMs = Date.now()) {
+    for (const [id, expiresAt] of this.manualTriggeredOverlayIds.entries()) {
+      if (nowMs >= expiresAt) {
+        this.manualTriggeredOverlayIds.delete(id);
+      }
+    }
+  }
+
+  private isOverlayTriggeredNow(o: any, np: NowPlayingState, nowMs = Date.now()): boolean {
+    if (!o || !o.active) return false;
+    if ((this.manualTriggeredOverlayIds.get(o.id) || 0) > nowMs) return true;
+
+    const trigger = o.lottieTrigger || (o.overlayType === "lottie" ? "break_start" : "always");
+    const isBreak = Boolean(np.isBreakActive);
+    const breakElapsed = Number(np.breakElapsedSeconds || 0);
+    const breakDur = Number(np.currentBreakAsset?.duration || 0);
+    const calloutDur = Math.max(2, Math.min(60, Number(o.lottieDurationSeconds || 6)));
+
+    if (trigger === "manual") return false;
+    if (trigger === "break_all") return isBreak;
+    if (trigger === "break_start") return isBreak && breakElapsed <= calloutDur;
+    if (trigger === "break_end") {
+      if (!isBreak || breakDur <= 0) return false;
+      return breakElapsed >= Math.max(0, breakDur - calloutDur);
+    }
+    return true;
+  }
+
+  private getActiveFfmpegBurnOverlays(npInput?: NowPlayingState): { overlays: BurnInOverlaySpec[]; signature: string } {
+    const nowMs = Date.now();
+    this.pruneExpiredManualTriggers(nowMs);
+    const np = npInput || this.deps.db.getNowPlaying();
+    if (np.emergencyActive) {
+      return { overlays: [], signature: "" };
+    }
+
+    const candidates = this.deps.db
+      .getCustomOverlays()
+      .filter((o) => {
+        if (!o.active || o.burnInFfmpeg === false) return false;
+        const isManual = (this.manualTriggeredOverlayIds.get(o.id) || 0) > nowMs;
+        if (!np.isPlaying && !isManual) return false;
+        const isLottie = o.overlayType === "lottie";
+        const isMedia = o.overlayType === "media" || Boolean(o.mediaUrl) || Boolean(o.isVideo && o.videoUrl);
+        if (!isLottie && !isMedia) return false;
+        const candidateUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl;
+        if (!candidateUrl) return false;
+        return this.isOverlayTriggeredNow(o, np, nowMs);
+      })
+      .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
+
+    const resolved: BurnInOverlaySpec[] = [];
+    for (const o of candidates) {
+      if (resolved.length >= 3) break;
+      const rawUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl;
+      const loc = this.resolveOverlayLocalPath(rawUrl);
+      if (!loc || loc.ext === ".json") continue;
+      const isStaticImage = [".png", ".jpg", ".jpeg", ".webp"].includes(loc.ext);
+      const isGif = loc.ext === ".gif";
+      const isLottie = o.overlayType === "lottie" || Boolean(o.bakedVideoPath);
+      const trigger = o.lottieTrigger || (isLottie ? "break_start" : "always");
+      const isManual = (this.manualTriggeredOverlayIds.get(o.id) || 0) > nowMs;
+
+      resolved.push({
+        id: o.id,
+        name: o.name,
+        kind: isLottie ? "lottie" : isStaticImage || isGif ? "media" : "video",
+        trigger,
+        input: loc.input,
+        isLocal: loc.isLocal,
+        ext: loc.ext,
+        decoderHint: this.getWebmDecoderHint(loc.input, loc.isLocal),
+        position: o.position || "fullscreen",
+        scale: Math.max(0.2, Math.min(1.5, Number(o.scale) || 1)),
+        opacity: Math.max(0.1, Math.min(1, Number(o.opacity) || 1)),
+        loop: o.lottieLoop !== false || isManual || trigger === "always" || trigger === "break_all",
+        zIndex: Number(o.zIndex) || 10,
+      });
+    }
+
+    const signature = resolved
+      .map((r) => `${r.id}:${r.input}:${r.position}:${r.scale}:${r.opacity}:${r.loop ? 1 : 0}`)
+      .join("|");
+
+    return { overlays: resolved, signature };
+  }
+
+  private getFfmpegOverlayCoords(position: string, width: number, height: number): { x: string; y: string } {
+    const padX = Math.round(width * 0.03);
+    const padY = Math.round(height * 0.04);
+    switch (position) {
+      case "top-left":
+        return { x: `${padX}`, y: `${padY}` };
+      case "top-right":
+        return { x: `W-w-${padX}`, y: `${padY}` };
+      case "bottom-left":
+        return { x: `${padX}`, y: `H-h-${padY}` };
+      case "bottom-right":
+        return { x: `W-w-${padX}`, y: `H-h-${padY}` };
+      case "center":
+      case "fullscreen":
+      default:
+        return { x: "(W-w)/2", y: "(H-h)/2" };
+    }
+  }
+
+  private buildPlayoutProducerArgs(
+    source: { input: string | null; isLocal: boolean; seekSeconds: number },
+    burnOverlays: BurnInOverlaySpec[],
+    useChromiumPipe: boolean
+  ): { args: string[]; activeCodec: string } {
+    const width = this.broadcastState.width;
+    const height = this.broadcastState.height;
+    const targetFps = this.broadcastState.targetFps;
+    const bitrateKbps = this.broadcastState.bitrateKbps;
+    const isSlate = !source.input;
+
+    const encoderSpec = buildVideoEncoderSpec({
+      hardware: this.broadcastState.hardware,
+      speedPreset: this.broadcastState.speedPreset,
+      bitrateKbps,
+      isSlate,
+      fps: targetFps,
+      keyintSeconds: this.broadcastState.keyintSeconds,
+      safeSoftwareFallback: this.useSafeSoftwareFallback,
+    });
+
+    const args: string[] = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-stats",
+      "-nostdin",
+      ...encoderSpec.preInputArgs,
+    ];
+
+    const drawtextFilters =
+      !useChromiumPipe || isSlate ? this.buildLiveOverlayFilters(height, isSlate, useChromiumPipe) : [];
+
+    if (source.input) {
+      args.push("-re");
+      if (source.seekSeconds > 0) {
+        args.push("-ss", String(source.seekSeconds));
+      }
+      if (!source.isLocal && /^https?:\/\//i.test(source.input)) {
+        args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
+      }
+      args.push("-i", source.input);
+    } else {
+      args.push(
+        "-re",
+        "-f",
+        "lavfi",
+        "-i",
+        `color=c=#0d0f12:s=${width}x${height}:r=${targetFps}`,
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=44100"
+      );
+      if (!useChromiumPipe && burnOverlays.length === 0) {
+        args.push("-shortest");
+      }
+    }
+
+    if (useChromiumPipe) {
+      const ovInputIdx = source.input ? 1 : 2;
+      const pipeFps = this.overlayCompositor.getTargetFps();
+      args.push(
+        "-thread_queue_size",
+        "64",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-framerate",
+        String(pipeFps),
+        "-i",
+        "pipe:0"
+      );
+
+      const filterParts: string[] = [];
+      if (source.input) {
+        filterParts.push(
+          `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1[base0]`
+        );
+      } else if (drawtextFilters.length > 0) {
+        filterParts.push(`[0:v]setsar=1,${drawtextFilters.join(",")}[base0]`);
+      } else {
+        filterParts.push(`[0:v]setsar=1[base0]`);
+      }
+
+      filterParts.push(
+        `[base0][${ovInputIdx}:v]overlay=0:0:eof_action=repeat:shortest=0${encoderSpec.postFilterSuffix}[vout]`
+      );
+
+      args.push("-filter_complex", filterParts.join(";"));
+      args.push("-map", "[vout]");
+      if (source.input) {
+        args.push("-map", "0:a:m:language:por?", "-map", "0:a:0?");
+      } else {
+        args.push("-map", "1:a:0");
+      }
+    } else {
+      const overlayStartInputIdx = source.input ? 1 : 2;
+      for (const ov of burnOverlays) {
+        const isStaticImage = [".png", ".jpg", ".jpeg", ".webp"].includes(ov.ext);
+        const isGif = ov.ext === ".gif";
+        if (isStaticImage) args.push("-loop", "1");
+        else if (isGif) args.push("-ignore_loop", ov.loop ? "0" : "1");
+        else if (ov.loop) args.push("-stream_loop", "-1");
+        if (!ov.isLocal && /^https?:\/\//i.test(ov.input)) {
+          args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3");
+        }
+        if (ov.decoderHint) args.push("-c:v", ov.decoderHint);
+        args.push("-i", ov.input);
+      }
+
+      if (burnOverlays.length > 0) {
+        const filterParts: string[] = [];
+        if (source.input) {
+          filterParts.push(
+            `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1[base0]`
+          );
+        } else {
+          filterParts.push(`[0:v]setsar=1[base0]`);
+        }
+
+        let currentLabel = "base0";
+        burnOverlays.forEach((ov, idx) => {
+          const inputIdx = overlayStartInputIdx + idx;
+          const ovLabel = `ov${idx}`;
+          const nextLabel = `base${idx + 1}`;
+          const targetW =
+            ov.position === "fullscreen"
+              ? Math.max(64, Math.round(width * ov.scale))
+              : Math.max(48, Math.round(width * 0.42 * ov.scale));
+          const targetH = ov.position === "fullscreen" ? Math.max(64, Math.round(height * ov.scale)) : -1;
+
+          const ovTransforms = [
+            `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease`,
+            "format=rgba",
+          ];
+          if (ov.opacity < 0.99) {
+            ovTransforms.push(`colorchannelmixer=aa=${ov.opacity.toFixed(2)}`);
+          }
+          filterParts.push(`[${inputIdx}:v]${ovTransforms.join(",")}[${ovLabel}]`);
+
+          const { x, y } = this.getFfmpegOverlayCoords(ov.position, width, height);
+          filterParts.push(
+            `[${currentLabel}][${ovLabel}]overlay=${x}:${y}:eof_action=pass:shortest=0:format=auto[${nextLabel}]`
+          );
+          currentLabel = nextLabel;
+        });
+
+        const drawPrefix = drawtextFilters.length > 0 ? `${drawtextFilters.join(",")}` : "null";
+        filterParts.push(`[${currentLabel}]${drawPrefix}${encoderSpec.postFilterSuffix}[vout]`);
+        args.push("-filter_complex", filterParts.join(";"));
+        args.push("-map", "[vout]");
+        if (source.input) {
+          args.push("-map", "0:a:m:language:por?", "-map", "0:a:0?");
+        } else {
+          args.push("-map", "1:a:0");
+        }
+      } else {
+        if (source.input) {
+          args.push("-map", "0:v:0", "-map", "0:a:m:language:por?", "-map", "0:a:0?");
+          const vfChain = [
+            `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+            `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
+            "setsar=1",
+            ...drawtextFilters,
+            encoderSpec.postFilterSuffix.replace(/^,/, ""),
+          ].filter(Boolean).join(",");
+          args.push("-vf", vfChain);
+        } else {
+          const vfParts = [...drawtextFilters, encoderSpec.postFilterSuffix.replace(/^,/, "")].filter(Boolean);
+          if (vfParts.length > 0) args.push("-vf", vfParts.join(","));
+        }
+      }
+    }
+
+    const audioKbps = isSlate ? "128k" : `${this.broadcastState.audioKbps}k`;
+
+    args.push(
+      ...encoderSpec.encodeArgs,
+      "-c:a",
+      "aac",
+      "-b:a",
+      audioKbps,
+      "-ar",
+      "44100",
+      "-ac",
+      "2",
+      "-flush_packets",
+      "1",
+      "-mpegts_flags",
+      "+resend_headers",
+      "-f",
+      "mpegts",
+      "pipe:1"
+    );
+
+    return { args, activeCodec: encoderSpec.codec };
+  }
+
+  private resolveDesiredProgramSource(): "playout" | "obs_live" {
+    const cfg = this.deps.db.getConfig();
+    if (this.broadcastState.programMode === "obs_live" && this.obsIngestState.connected) {
+      return "obs_live";
+    }
+    if (this.broadcastState.programMode === "auto" && cfg.rtmpAutoTakeover !== false && this.obsIngestState.connected) {
+      return "obs_live";
+    }
+    return "playout";
+  }
+
+  private killProcessSafely(proc: ReturnType<typeof spawn> | null, hardKillAfterMs = 200) {
+    if (!proc) return;
+    try {
+      proc.removeAllListeners("close");
+      proc.stdout?.removeAllListeners("data");
+      if (proc.stdin && !proc.stdin.destroyed) {
+        try {
+          proc.stdin.end();
+        } catch {}
+      }
+      proc.kill("SIGTERM");
+      if (hardKillAfterMs > 0) {
+        const timer = setTimeout(() => {
+          try {
+            if (!proc.killed) proc.kill("SIGKILL");
+          } catch {}
+        }, hardKillAfterMs);
+        timer.unref?.();
+      }
+    } catch {}
+  }
+
+  private killPlayoutProducer(immediate = false) {
+    if (this.overlayPipeTimer) {
+      clearInterval(this.overlayPipeTimer);
+      this.overlayPipeTimer = null;
+    }
+    if (this.broadcastState.restartTimer) {
+      clearTimeout(this.broadcastState.restartTimer);
+      this.broadcastState.restartTimer = null;
+    }
+    if (this.broadcastState.playoutProc) {
+      const proc = this.broadcastState.playoutProc;
+      this.broadcastState.playoutProc = null;
+      if (immediate) {
+        try {
+          proc.removeAllListeners("close");
+          proc.stdout?.removeAllListeners("data");
+          proc.kill("SIGKILL");
+        } catch {}
+      } else {
+        this.killProcessSafely(proc, 120);
+      }
+    }
+  }
+
+  private killHlsMuxer(immediate = false) {
+    if (this.broadcastState.hlsMuxerProc) {
+      const proc = this.broadcastState.hlsMuxerProc;
+      this.broadcastState.hlsMuxerProc = null;
+      if (immediate) {
+        try {
+          proc.removeAllListeners("close");
+          proc.stdout?.removeAllListeners("data");
+          proc.kill("SIGKILL");
+        } catch {}
+      } else {
+        this.killProcessSafely(proc, 120);
+      }
+    }
+  }
+
+  private killRtmpProcess() {
+    if (this.rtmpState.process) {
+      this.killProcessSafely(this.rtmpState.process, 200);
+      this.rtmpState.process = null;
+    }
+  }
+
+  private killObsIngestProcess() {
+    if (this.obsIngestState.restartTimer) {
+      clearTimeout(this.obsIngestState.restartTimer);
+      this.obsIngestState.restartTimer = null;
+    }
+    if (this.obsIngestState.process) {
+      this.killProcessSafely(this.obsIngestState.process, 200);
+      this.obsIngestState.process = null;
+    }
+    this.obsIngestState.listening = false;
+  }
+
+  private publishProgramChunk(chunk: Buffer) {
+    for (const clientRes of this.mpegTsClients) {
+      if (clientRes.writableEnded || clientRes.destroyed) {
+        this.mpegTsClients.delete(clientRes);
+        continue;
+      }
+      if (clientRes.writableLength < 2 * 1024 * 1024) {
+        try {
+          clientRes.write(chunk);
+        } catch {
+          this.mpegTsClients.delete(clientRes);
+        }
+      }
+    }
+
+    const muxer = this.broadcastState.hlsMuxerProc;
+    if (muxer?.stdin && !muxer.stdin.destroyed && muxer.stdin.writable) {
+      try {
+        muxer.stdin.write(chunk);
+      } catch {}
+    }
+
+    const rtmpProc = this.rtmpState.process;
+    if (this.rtmpState.active && rtmpProc?.stdin && !rtmpProc.stdin.destroyed && rtmpProc.stdin.writable) {
+      try {
+        rtmpProc.stdin.write(chunk);
+      } catch {}
+    }
+  }
+
+  private startHlsMuxer(clearExisting = false) {
+    this.killHlsMuxer(clearExisting);
+    const hw = detectEncoderHardware(false);
+    if (!hw.ffmpegAvailable || (!this.broadcastState.active && !this.obsIngestState.connected)) return;
+    if (clearExisting) this.clearHlsDirectory(this.generation);
+
+    const gen = this.generation;
+    this.hlsPlaylistPath = this.getCurrentHlsPlaylistPath(gen);
+    const segPattern = path.join(this.hlsDir, `seg_${gen}_%05d.ts`);
+    const segTime = Math.max(1, Math.min(4, this.broadcastState.keyintSeconds));
+    const listSize = this.getHlsListSize();
+
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-fflags",
+      "+genpts+discardcorrupt+nobuffer",
+      "-probesize",
+      "131072",
+      "-analyzeduration",
+      "500000",
+      "-f",
+      "mpegts",
+      "-i",
+      "pipe:0",
+      "-c",
+      "copy",
+      "-f",
+      "hls",
+      "-hls_init_time",
+      "1",
+      "-hls_time",
+      String(segTime),
+      "-hls_list_size",
+      String(listSize),
+      "-hls_flags",
+      "delete_segments+program_date_time+discont_start+omit_endlist",
+      "-hls_segment_filename",
+      segPattern,
+      this.hlsPlaylistPath,
+    ];
+
+    try {
+      const proc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+      this.broadcastState.hlsMuxerProc = proc;
+      proc.stdin?.on("error", () => {});
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8").trim();
+        if (/error|invalid|cannot/i.test(text)) {
+          this.broadcastState.lastError = text.split(/\r?\n/).pop()?.slice(0, 160) || text.slice(0, 160);
+        }
+      });
+      proc.on("close", () => {
+        if (this.broadcastState.hlsMuxerProc === proc) {
+          this.broadcastState.hlsMuxerProc = null;
+        }
+      });
+      proc.on("error", (err) => {
+        this.broadcastState.lastError = err.message;
+        if (this.broadcastState.hlsMuxerProc === proc) this.broadcastState.hlsMuxerProc = null;
+      });
+    } catch (err: any) {
+      this.broadcastState.lastError = err.message || "Falha ao iniciar muxer HLS";
+    }
+  }
+
+  private startExternalRtmpRelay() {
+    this.killRtmpProcess();
+    const hw = detectEncoderHardware(false);
+    if (!this.rtmpState.active || !this.rtmpState.targetUrl || !hw.ffmpegAvailable) return;
+
+    this.rtmpState.lastError = null;
+    this.rtmpState.currentTitle =
+      this.broadcastState.activeSource === "obs_live" ? "Ao vivo (OBS Studio)" : this.broadcastState.currentTitle;
+
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-stats",
+      "-fflags",
+      "+genpts+discardcorrupt",
+      "-f",
+      "mpegts",
+      "-i",
+      "pipe:0",
+      "-c",
+      "copy",
+      "-flvflags",
+      "no_duration_filesize",
+      "-f",
+      "flv",
+      this.rtmpState.targetUrl,
+    ];
+
+    try {
+      const proc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+      this.rtmpState.process = proc;
+      proc.stdin?.on("error", () => {});
+
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        const fpsMatch = text.match(/fps=\s*([\d.]+)/);
+        const brMatch = text.match(/bitrate=\s*([^\s]+)/);
+        const spMatch = text.match(/speed=\s*([^\s]+)/);
+        if (fpsMatch) this.rtmpState.fps = fpsMatch[1];
+        if (brMatch) this.rtmpState.bitrate = brMatch[1];
+        if (spMatch) this.rtmpState.speed = spMatch[1];
+        if (/error|failed|refused|invalid|cannot/i.test(text)) {
+          this.rtmpState.lastError = (text.trim().split(/\r?\n/).pop() || text.trim()).slice(0, 180);
+        }
+      });
+
+      proc.on("error", (err) => {
+        this.rtmpState.lastError = err.message;
+        this.rtmpState.active = false;
+        this.rtmpState.startedAt = null;
+        if (this.rtmpState.process === proc) this.rtmpState.process = null;
+      });
+
+      proc.on("close", (code) => {
+        if (this.rtmpState.process === proc) this.rtmpState.process = null;
+        if (this.rtmpState.active && code !== 0 && code !== null) {
+          setTimeout(() => {
+            if (this.rtmpState.active && !this.rtmpState.process) {
+              this.startExternalRtmpRelay();
+            }
+          }, 3000);
+        }
+      });
+    } catch (err: any) {
+      this.rtmpState.lastError = err.message || "Falha ao iniciar retransmissão RTMP";
+      this.rtmpState.active = false;
+      this.rtmpState.startedAt = null;
+    }
+  }
+
+  private spawnPlayoutProducer() {
+    this.killPlayoutProducer();
+    const hw = detectEncoderHardware(false);
+    if (!this.broadcastState.active || !hw.ffmpegAvailable) return;
+    if (this.broadcastState.activeSource === "obs_live") return;
+
+    const source = this.getActiveMediaInputForFfmpeg();
+    const isNewSource = source.sourceKey !== this.broadcastState.currentSourceKey;
+    this.broadcastState.currentSourceKey = source.sourceKey;
+    this.broadcastState.currentTitle = source.title;
+    this.broadcastState.lastError = null;
+    if (!this.broadcastState.startedAt) this.broadcastState.startedAt = Date.now();
+
+    if (isNewSource && !source.isEmergency && source.sourceKey !== "idle") {
+      const npNow = this.deps.db.getNowPlaying();
+      const markerKind: DvrMarker["kind"] = npNow.isBreakActive ? "break" : "program";
+      const markerDur = npNow.isBreakActive ? npNow.currentBreakAsset?.duration : npNow.currentContent?.duration;
+      this.recordDvrMarker(markerKind, source.title, markerDur);
+    }
+    this.syncOverlayTextFiles(true);
+
+    const { overlays: burnOverlays, signature: overlaySig } = this.getActiveFfmpegBurnOverlays();
+    const compositorDims = this.overlayCompositor.getStatus();
+    const dimsMatch =
+      compositorDims.width === this.broadcastState.width &&
+      compositorDims.height === this.broadcastState.height;
+    const useChromiumPipe = this.overlayCompositor.isActive() && dimsMatch;
+
+    this.broadcastState.usingChromiumOverlay = useChromiumPipe;
+    this.broadcastState.currentOverlaySignature = useChromiumPipe ? "chromium" : overlaySig;
+
+    const { args, activeCodec } = this.buildPlayoutProducerArgs(source, burnOverlays, useChromiumPipe);
+    this.broadcastState.activeCodec = activeCodec;
+
+    console.log(
+      `[FFmpeg Encoder #${this.generation}] ${this.broadcastState.width}x${this.broadcastState.height} ${this.broadcastState.targetFps}fps @ ${this.broadcastState.bitrateKbps}kbps · Codec: ${activeCodec} (${this.broadcastState.speedPreset}) · Fonte: ${source.title} · Overlays: ${
+        useChromiumPipe ? "HTML/CDP" : burnOverlays.length > 0 ? `FFmpeg(${burnOverlays.length})` : "drawtext"
+      }`
+    );
+
+    const spawnedAt = Date.now();
+    const stderrHistory: string[] = [];
+
+    try {
+      const proc = spawn("ffmpeg", args, {
+        stdio: [useChromiumPipe ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+      this.broadcastState.playoutProc = proc;
+
+      if (useChromiumPipe && proc.stdin) {
+        proc.stdin.on("error", () => {});
+        const writeFrame = () => {
+          if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return;
+          if (proc.stdin.writableLength > 6 * 1024 * 1024) return;
+          try {
+            proc.stdin.write(this.overlayCompositor.getLatestFrame());
+          } catch {}
+        };
+        writeFrame();
+        const intervalMs = Math.max(66, Math.round(1000 / this.overlayCompositor.getTargetFps()));
+        this.overlayPipeTimer = setInterval(writeFrame, intervalMs);
+      }
+
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        if (this.broadcastState.activeSource === "playout") {
+          this.publishProgramChunk(chunk);
+        }
+      });
+
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        const fpsMatch = text.match(/fps=\s*([\d.]+)/);
+        const brMatch = text.match(/bitrate=\s*([^\s]+)/);
+        const spMatch = text.match(/speed=\s*([^\s]+)/);
+        if (fpsMatch) this.broadcastState.fps = fpsMatch[1];
+        if (brMatch) this.broadcastState.bitrate = brMatch[1];
+        if (spMatch) this.broadcastState.speed = spMatch[1];
+
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          // Skip high-frequency stats progress lines
+          if (/^frame=\s*\d+/.test(line)) continue;
+          stderrHistory.push(line);
+          if (stderrHistory.length > 12) stderrHistory.shift();
+        }
+
+        if (/error|failed|refused|invalid|cannot|unsupported|not found/i.test(text)) {
+          const errLines = stderrHistory.filter((l) => !/^frame=\s*\d+/.test(l));
+          this.broadcastState.lastError = (errLines.slice(-2).join(" | ") || text.trim()).slice(0, 260);
+        }
+      });
+
+      proc.on("error", (err) => {
+        this.broadcastState.lastError = err.message;
+        if (this.broadcastState.playoutProc === proc) this.broadcastState.playoutProc = null;
+      });
+
+      proc.on("close", (code) => {
+        if (this.broadcastState.playoutProc === proc) {
+          if (this.overlayPipeTimer) {
+            clearInterval(this.overlayPipeTimer);
+            this.overlayPipeTimer = null;
+          }
+          this.broadcastState.playoutProc = null;
+        }
+
+        const ranMs = Date.now() - spawnedAt;
+        const errorSummary = stderrHistory.slice(-3).join(" | ").slice(0, 260) || this.broadcastState.lastError || `exit ${code}`;
+        if (code !== 0 && code !== null) {
+          console.error(`[FFmpeg Encoder #${this.generation}] Processo encerrou (code=${code}, ${ranMs}ms, codec=${activeCodec}): ${errorSummary}`);
+        } else if (code === 0) {
+          this.useSafeSoftwareFallback = false;
+        }
+
+        // Auto-fallback to CPU libx264 whenever ANY non-CPU codec fails (including in "auto" mode!)
+        let immediateFallback = false;
+        if (code !== 0 && code !== null && activeCodec !== "libx264") {
+          console.warn(
+            `[FFmpeg Encoder] Codec ${activeCodec} falhou em tempo de execução; ativando fallback automático para CPU libx264.`
+          );
+          markHardwareCodecFailed(activeCodec, errorSummary);
+          if (this.broadcastState.hardware !== "auto" && this.broadcastState.hardware !== "cpu") {
+            this.broadcastState.hardware = "auto";
+            this.deps.db.updateConfig({ encoderHardware: "auto" });
+          }
+          immediateFallback = true;
+        } else if (
+          code !== 0 &&
+          code !== null &&
+          activeCodec === "libx264" &&
+          ranMs < 5000 &&
+          !this.useSafeSoftwareFallback &&
+          /error while opening encoder|error initializing output stream|incorrect parameters/i.test(errorSummary)
+        ) {
+          console.warn(
+            `[FFmpeg Encoder] libx264 falhou ao abrir com parâmetros estritos; ativando perfil compatível.`
+          );
+          this.useSafeSoftwareFallback = true;
+          immediateFallback = true;
+        }
+
+        if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+          const delay = immediateFallback ? 250 : code === 0 ? 350 : 1800;
+          this.broadcastState.restartTimer = setTimeout(() => {
+            if (
+              this.broadcastState.active &&
+              this.broadcastState.activeSource === "playout" &&
+              !this.broadcastState.playoutProc
+            ) {
+              this.spawnPlayoutProducer();
+            }
+          }, delay);
+        }
+      });
+    } catch (err: any) {
+      this.broadcastState.lastError = err.message || "Falha ao iniciar encoder FFmpeg";
+    }
+  }
+
+  private reconcileProgramSource(forceRestart = false, clearHls = false) {
+    const desired = this.resolveDesiredProgramSource();
+    const changed = desired !== this.broadcastState.activeSource;
+    this.broadcastState.activeSource = desired;
+
+    if (desired === "obs_live") {
+      this.broadcastState.currentTitle = "Ao vivo (OBS Studio)";
+      if (changed || forceRestart) {
+        console.log("[Web TV] Assumindo sinal AO VIVO vindo do OBS Studio.");
+        this.recordDvrMarker("obs_live", "Ao vivo (OBS Studio)");
+        this.syncOverlayTextFiles(true);
+        this.killPlayoutProducer();
+        this.startHlsMuxer(clearHls);
+        if (this.rtmpState.active) this.startExternalRtmpRelay();
+      }
+    } else if (changed || forceRestart) {
+      console.log("[Web TV] Encoder FFmpeg assumindo transmissão autônoma.");
+      this.syncOverlayTextFiles(true);
+      if (this.broadcastState.active) {
+        this.startHlsMuxer(clearHls);
+        this.spawnPlayoutProducer();
+        if (this.rtmpState.active) this.startExternalRtmpRelay();
+      } else {
+        this.killPlayoutProducer();
+        this.killHlsMuxer();
+        this.killRtmpProcess();
+      }
+    }
+  }
+
+  public fastRestartEncoder(input: {
+    preset?: ResolutionPresetId;
+    width?: number;
+    height?: number;
+    bitrateKbps?: number;
+    fps?: 24 | 30 | 60;
+    audioKbps?: 128 | 192 | 256;
+    keyintSeconds?: 1 | 2 | 3 | 4;
+    hardware?: EncoderHardwareId;
+    speedPreset?: EncoderSpeedPreset;
+    active?: boolean;
+  }): { restartedInMs: number; generation: number; encoder: EncoderConfigSnapshot } {
+    const t0 = Date.now();
+    const prevWidth = this.broadcastState.width;
+    const prevHeight = this.broadcastState.height;
+
+    const nextPreset: ResolutionPresetId =
+      input.preset === "360p" ||
+      input.preset === "480p" ||
+      input.preset === "720p" ||
+      input.preset === "1080p" ||
+      input.preset === "custom"
+        ? input.preset
+        : this.broadcastState.preset;
+
+    const dims =
+      nextPreset === "custom"
+        ? {
+            width: makeEvenDimension(Number(input.width || this.broadcastState.width), 1280, 320, 3840),
+            height: makeEvenDimension(Number(input.height || this.broadcastState.height), 720, 240, 2160),
+          }
+        : resolveDimensions(nextPreset);
+
+    const nextBitrate = input.bitrateKbps
+      ? Math.max(1000, Math.min(25000, Math.round(Number(input.bitrateKbps))))
+      : this.broadcastState.bitrateKbps;
+
+    const nextFps: 24 | 30 | 60 =
+      Number(input.fps) === 24 ? 24 : Number(input.fps) === 30 ? 30 : Number(input.fps) === 60 ? 60 : this.broadcastState.targetFps;
+
+    const nextAudio: 128 | 192 | 256 =
+      Number(input.audioKbps) === 128
+        ? 128
+        : Number(input.audioKbps) === 256
+          ? 256
+          : Number(input.audioKbps) === 192
+            ? 192
+            : this.broadcastState.audioKbps;
+
+    const nextKeyint: 1 | 2 | 3 | 4 =
+      Number(input.keyintSeconds) === 1 ||
+      Number(input.keyintSeconds) === 2 ||
+      Number(input.keyintSeconds) === 3 ||
+      Number(input.keyintSeconds) === 4
+        ? (Number(input.keyintSeconds) as 1 | 2 | 3 | 4)
+        : this.broadcastState.keyintSeconds;
+
+    const validHwSet: EncoderHardwareId[] = ["auto", "cpu", "nvenc", "qsv", "amf", "vaapi", "videotoolbox"];
+    const nextHw: EncoderHardwareId =
+      input.hardware && validHwSet.includes(input.hardware) ? input.hardware : this.broadcastState.hardware;
+
+    const validSpeedSet: EncoderSpeedPreset[] = ["ultrafast", "veryfast", "fast", "medium"];
+    const nextSpeed: EncoderSpeedPreset =
+      input.speedPreset && validSpeedSet.includes(input.speedPreset) ? input.speedPreset : this.broadcastState.speedPreset;
+
+    this.broadcastState.preset = nextPreset;
+    this.broadcastState.width = dims.width;
+    this.broadcastState.height = dims.height;
+    this.broadcastState.bitrateKbps = nextBitrate;
+    this.broadcastState.targetFps = nextFps;
+    this.broadcastState.audioKbps = nextAudio;
+    this.broadcastState.keyintSeconds = nextKeyint;
+    this.broadcastState.hardware = nextHw;
+    this.broadcastState.speedPreset = nextSpeed;
+    this.broadcastState.active = input.active !== undefined ? Boolean(input.active) : true;
+    this.broadcastState.startedAt = Date.now();
+    this.broadcastState.fps = "0";
+    this.broadcastState.bitrate = "0kbits/s";
+    this.broadcastState.speed = "0x";
+    this.broadcastState.lastError = null;
+    this.useSafeSoftwareFallback = false;
+    this.generation += 1;
+
+    this.deps.db.updateConfig({
+      webTvAutoBroadcast: this.broadcastState.active,
+      webTvPreset: nextPreset,
+      webTvWidth: dims.width,
+      webTvHeight: dims.height,
+      webTvBitrateKbps: nextBitrate,
+      webTvFps: nextFps,
+      webTvAudioKbps: nextAudio,
+      webTvKeyintSeconds: nextKeyint,
+      encoderHardware: nextHw,
+      encoderPreset: nextSpeed,
+    });
+
+    // Kill producer & HLS muxer immediately with SIGKILL and isolate the new generation playlist
+    this.killPlayoutProducer(true);
+    this.killHlsMuxer(true);
+    this.hlsPlaylistPath = this.getCurrentHlsPlaylistPath(this.generation);
+    this.clearHlsDirectory(this.generation);
+    const cleanupGen = this.generation;
+    const sweepTimer = setTimeout(() => {
+      this.clearHlsDirectory(cleanupGen);
+    }, 350);
+    sweepTimer.unref?.();
+
+    if (this.broadcastState.active) {
+      this.reconcileProgramSource(true, false);
+
+      // Update Chromium overlay viewport asynchronously if resolution changed so FFmpeg comes up immediately
+      const resolutionChanged = prevWidth !== dims.width || prevHeight !== dims.height;
+      if (resolutionChanged && this.overlayCompositor.isAvailable()) {
+        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, 15).then((ok) => {
+          if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+            this.spawnPlayoutProducer();
+          }
+        });
+      }
+    }
+
+    const elapsedMs = Math.max(1, Date.now() - t0);
+    this.lastRestartDurationMs = elapsedMs;
+    this.lastRestartAt = Date.now();
+
+    return {
+      restartedInMs: elapsedMs,
+      generation: this.generation,
+      encoder: this.getEncoderSnapshot(),
+    };
+  }
+
+  public getEncoderSnapshot(): EncoderConfigSnapshot {
+    return {
+      preset: this.broadcastState.preset,
+      width: this.broadcastState.width,
+      height: this.broadcastState.height,
+      bitrateKbps: this.broadcastState.bitrateKbps,
+      fps: this.broadcastState.targetFps,
+      audioKbps: this.broadcastState.audioKbps,
+      keyintSeconds: this.broadcastState.keyintSeconds,
+      hardware: this.broadcastState.hardware,
+      activeCodec: this.broadcastState.activeCodec,
+      speedPreset: this.broadcastState.speedPreset,
+    };
+  }
+
+  private startObsIngestListener() {
+    this.killObsIngestProcess();
+    const cfg = this.deps.db.getConfig();
+    this.obsIngestState.enabled = Boolean(cfg.rtmpIngestEnabled ?? true);
+    this.obsIngestState.port = Number(cfg.rtmpIngestPort || 1935);
+    const streamKey = (cfg.rtmpIngestKey || "").trim();
+    const hw = detectEncoderHardware(false);
+
+    if (!hw.ffmpegAvailable || !this.obsIngestState.enabled || !streamKey) {
+      this.obsIngestState.listening = false;
+      this.obsIngestState.connected = false;
+      return;
+    }
+
+    const listenUrl = `rtmp://0.0.0.0:${this.obsIngestState.port}/live/${streamKey}`;
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-nostdin",
+      "-listen",
+      "1",
+      "-i",
+      listenUrl,
+      "-c:v",
+      "copy",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "128k",
+      "-ar",
+      "44100",
+      "-ac",
+      "2",
+      "-mpegts_flags",
+      "+resend_headers",
+      "-f",
+      "mpegts",
+      "pipe:1",
+    ];
+
+    this.obsIngestState.listening = true;
+    this.obsIngestState.lastError = null;
+    console.log(`[OBS RTMP Ingest] Aguardando transmissão em rtmp://0.0.0.0:${this.obsIngestState.port}/live/••••`);
+
+    try {
+      const proc = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+      this.obsIngestState.process = proc;
+
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        const now = Date.now();
+        this.obsIngestState.lastDataAt = now;
+        this.obsIngestState.bytesInWindow += chunk.length;
+
+        if (!this.obsIngestState.connected) {
+          this.obsIngestState.connected = true;
+          this.obsIngestState.connectedAt = now;
+          this.obsIngestState.lastError = null;
+          console.log("[OBS RTMP Ingest] Sinal do OBS conectado!");
+          this.reconcileProgramSource();
+        }
+
+        if (this.broadcastState.activeSource === "obs_live") {
+          this.publishProgramChunk(chunk);
+        }
+      });
+
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        const raw = this.sanitizeSecretText(chunk.toString("utf8"));
+        if (/address already in use|eaddrinuse/i.test(raw)) {
+          this.obsIngestState.lastError = `Porta TCP ${this.obsIngestState.port} já está em uso.`;
+        } else if (/permission denied|eacces/i.test(raw)) {
+          this.obsIngestState.lastError = `Sem permissão para abrir a porta TCP ${this.obsIngestState.port}.`;
+        } else if (/error|failed|invalid/i.test(raw) && !/unable to read handshake|end of file|broken pipe/i.test(raw)) {
+          const last = raw.trim().split(/\r?\n/).pop() || raw.trim();
+          this.obsIngestState.lastError = last.slice(0, 160);
+        }
+      });
+
+      proc.on("error", (err) => {
+        this.obsIngestState.lastError = this.sanitizeSecretText(err.message);
+        this.obsIngestState.listening = false;
+        this.obsIngestState.connected = false;
+        this.obsIngestState.connectedAt = null;
+        if (this.obsIngestState.process === proc) this.obsIngestState.process = null;
+        this.reconcileProgramSource();
+      });
+
+      proc.on("close", () => {
+        if (this.obsIngestState.process !== proc) return;
+        this.obsIngestState.process = null;
+        this.obsIngestState.listening = false;
+        const wasConnected = this.obsIngestState.connected;
+        this.obsIngestState.connected = false;
+        this.obsIngestState.connectedAt = null;
+        this.obsIngestState.bitrateKbps = 0;
+        this.obsIngestState.bytesInWindow = 0;
+        if (wasConnected) {
+          console.log("[OBS RTMP Ingest] OBS desconectado. Retornando ao Playout.");
+          this.reconcileProgramSource();
+        }
+        if (this.obsIngestState.enabled) {
+          const hadPortError =
+            this.obsIngestState.lastError?.includes("em uso") || this.obsIngestState.lastError?.includes("permissão");
+          this.obsIngestState.restartTimer = setTimeout(() => {
+            if (this.obsIngestState.enabled && !this.obsIngestState.process) {
+              this.startObsIngestListener();
+            }
+          }, hadPortError ? 15000 : 800);
+        }
+      });
+    } catch (err: any) {
+      this.obsIngestState.lastError = this.sanitizeSecretText(err.message || "Falha ao iniciar servidor RTMP");
+      this.obsIngestState.listening = false;
+    }
+  }
+
+  private startWatchdogs() {
+    this.intervals.push(
+      setInterval(() => {
+        this.obsIngestState.bitrateKbps = Math.round((this.obsIngestState.bytesInWindow * 8) / 1000);
+        this.obsIngestState.bytesInWindow = 0;
+
+        if (
+          this.obsIngestState.connected &&
+          this.obsIngestState.lastDataAt &&
+          Date.now() - this.obsIngestState.lastDataAt > 8000
+        ) {
+          this.obsIngestState.connected = false;
+          this.obsIngestState.connectedAt = null;
+          this.obsIngestState.bitrateKbps = 0;
+          this.reconcileProgramSource();
+          this.startObsIngestListener();
+        }
+      }, 1000)
+    );
+
+    this.intervals.push(
+      setInterval(() => {
+        this.syncOverlayTextFiles(false);
+      }, 1000)
+    );
+
+    this.intervals.push(
+      setInterval(() => {
+        if (!this.broadcastState.active || this.broadcastState.activeSource !== "playout") return;
+        const source = this.getActiveMediaInputForFfmpeg();
+        const dimsMatch =
+          this.overlayCompositor.getStatus().width === this.broadcastState.width &&
+          this.overlayCompositor.getStatus().height === this.broadcastState.height;
+        const useChromium = this.overlayCompositor.isActive() && dimsMatch;
+        const { signature: overlaySig } = this.getActiveFfmpegBurnOverlays();
+        const expectedSig = useChromium ? "chromium" : overlaySig;
+
+        if (
+          source.sourceKey !== this.broadcastState.currentSourceKey ||
+          expectedSig !== this.broadcastState.currentOverlaySignature ||
+          useChromium !== this.broadcastState.usingChromiumOverlay ||
+          !this.broadcastState.playoutProc
+        ) {
+          this.spawnPlayoutProducer();
+        }
+        if (!this.broadcastState.hlsMuxerProc) {
+          this.startHlsMuxer(false);
+        }
+      }, 1200)
+    );
+  }
+
+  private registerRoutes() {
+    const app = this.deps.app;
+
+    const serveAnnotatedM3u8 = (req: express.Request, res: express.Response) => {
+      const playlist = this.buildAnnotatedHlsPlaylist();
+      if (!playlist) {
+        res.status(503).send("#EXTM3U\n#EXT-X-VERSION:3\n");
+        return;
+      }
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("X-Broadcast-Generation", String(this.generation));
+      res.send(playlist);
+    };
+
+    app.get("/live/hls/stream.m3u8", serveAnnotatedM3u8);
+    app.get("/api/live/stream.m3u8", serveAnnotatedM3u8);
+
+    app.use(
+      "/live/hls",
+      (req, res, next) => {
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.setHeader("Pragma", "no-cache");
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        if (req.path.endsWith(".m3u8")) {
+          res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        } else if (req.path.endsWith(".ts")) {
+          res.setHeader("Content-Type", "video/mp2t");
+        }
+        next();
+      },
+      express.static(this.hlsDir)
+    );
+
+    // Hardware & GPU encoder endpoints
+    app.get("/api/live/encoder/hardware", (req, res) => {
+      const force = req.query.refresh === "true";
+      const summary = detectEncoderHardware(force);
+      res.json({
+        ffmpegAvailable: summary.ffmpegAvailable,
+        ffmpegVersion: summary.ffmpegVersion,
+        options: summary.hardwareOptions,
+        current: this.getEncoderSnapshot(),
+        generation: this.generation,
+        lastRestartDurationMs: this.lastRestartDurationMs,
+        lastRestartAt: this.lastRestartAt,
+      });
+    });
+
+    app.post("/api/live/encoder/config", (req, res) => {
+      const hw = detectEncoderHardware(false);
+      if (!hw.ffmpegAvailable) {
+        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+        return;
+      }
+
+      const body = req.body || {};
+      const result = this.fastRestartEncoder({
+        preset: body.preset,
+        width: body.width,
+        height: body.height,
+        bitrateKbps: body.bitrateKbps,
+        fps: body.fps,
+        audioKbps: body.audioKbps,
+        keyintSeconds: body.keyintSeconds,
+        hardware: body.hardware,
+        speedPreset: body.speedPreset,
+        active: body.active !== undefined ? Boolean(body.active) : true,
+      });
+
+      res.json({
+        success: true,
+        ...result,
+      });
+    });
+
+    app.post("/api/live/encoder/restart", (_req, res) => {
+      const hw = detectEncoderHardware(false);
+      if (!hw.ffmpegAvailable) {
+        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+        return;
+      }
+      const result = this.fastRestartEncoder({ active: true });
+      res.json({ success: true, ...result });
+    });
+
+    app.get("/api/live/status", (req, res) => {
+      const proto = (req.headers["x-forwarded-proto"] as string) || req.protocol || "http";
+      const hostHeader = (req.headers["x-forwarded-host"] as string) || req.get("host") || `localhost:${this.deps.port}`;
+      const origin = `${proto}://${hostHeader}`;
+      const hostnameOnly = hostHeader.split(":")[0] || "localhost";
+      const cfg = this.deps.db.getConfig();
+      const np = this.deps.db.getNowPlaying();
+      const activeItem = np.isBreakActive ? np.currentBreakAsset : np.currentContent;
+      const ingestPort = this.obsIngestState.port || 1935;
+      const playlistPath = this.getCurrentHlsPlaylistPath(this.generation);
+      const genSegPrefix = `seg_${this.generation}_`;
+      const hlsReady =
+        fs.existsSync(playlistPath) &&
+        fs.readdirSync(this.hlsDir).some((f) => f.startsWith(genSegPrefix) && f.endsWith(".ts"));
+      const hw = detectEncoderHardware(false);
+
+      res.json({
+        ffmpegAvailable: hw.ffmpegAvailable,
+        ffmpegVersion: hw.ffmpegVersion,
+        generation: this.generation,
+        lastRestartDurationMs: this.lastRestartDurationMs,
+        lastRestartAt: this.lastRestartAt,
+        encoder: this.getEncoderSnapshot(),
+        hardwareOptions: hw.hardwareOptions,
+        broadcast: {
+          active: this.broadcastState.active,
+          preset: this.broadcastState.preset,
+          width: this.broadcastState.width,
+          height: this.broadcastState.height,
+          programMode: this.broadcastState.programMode,
+          activeSource: this.broadcastState.activeSource,
+          hlsReady,
+          startedAt: this.broadcastState.startedAt,
+          uptimeSeconds:
+            this.broadcastState.active && this.broadcastState.startedAt
+              ? Math.floor((Date.now() - this.broadcastState.startedAt) / 1000)
+              : 0,
+          currentTitle:
+            this.broadcastState.activeSource === "obs_live"
+              ? "Ao vivo (OBS Studio)"
+              : activeItem?.title || this.broadcastState.currentTitle || "Aguardando programação",
+          fps: this.broadcastState.fps,
+          bitrate: this.broadcastState.bitrate,
+          speed: this.broadcastState.speed,
+          activeCodec: this.broadcastState.activeCodec,
+          lastError: this.broadcastState.lastError,
+        },
+        ingest: {
+          enabled: this.obsIngestState.enabled,
+          listening: this.obsIngestState.listening,
+          port: ingestPort,
+          serverUrl: `rtmp://${hostnameOnly}:${ingestPort}/live`,
+          streamKey: cfg.rtmpIngestKey || "",
+          autoTakeover: Boolean(cfg.rtmpAutoTakeover ?? true),
+          connected: this.obsIngestState.connected,
+          connectedAt: this.obsIngestState.connectedAt,
+          uptimeSeconds:
+            this.obsIngestState.connected && this.obsIngestState.connectedAt
+              ? Math.floor((Date.now() - this.obsIngestState.connectedAt) / 1000)
+              : 0,
+          bitrateKbps: this.obsIngestState.bitrateKbps,
+          lastError: this.obsIngestState.lastError,
+        },
+        rtmp: {
+          active: this.rtmpState.active,
+          destinationMasked: this.maskRtmpUrl(this.rtmpState.targetUrl || cfg.rtmpPushUrl || ""),
+          preset: this.rtmpState.preset,
+          startedAt: this.rtmpState.startedAt,
+          uptimeSeconds:
+            this.rtmpState.active && this.rtmpState.startedAt
+              ? Math.floor((Date.now() - this.rtmpState.startedAt) / 1000)
+              : 0,
+          currentTitle:
+            this.broadcastState.activeSource === "obs_live"
+              ? "Ao vivo (OBS Studio)"
+              : this.rtmpState.currentTitle || this.broadcastState.currentTitle,
+          fps: this.rtmpState.fps,
+          bitrate: this.rtmpState.bitrate,
+          speed: this.rtmpState.speed,
+          lastError: this.rtmpState.lastError,
+        },
+        httpViewers: this.mpegTsClients.size,
+        maxHttpViewers: this.MAX_HTTP_STREAM_VIEWERS,
+        liveAlertText: this.activeLiveAlertText,
+        isPlaying: np.isPlaying,
+        emergencyActive: np.emergencyActive,
+        isBreakActive: np.isBreakActive,
+        nowPlayingTitle: activeItem?.title || null,
+        overlaysBurnedIn: this.overlayCompositor.isActive() || Boolean(this.fontBold),
+        compositor: this.overlayCompositor.getStatus(),
+        bitrateKbps: this.broadcastState.bitrateKbps,
+        fpsTarget: this.broadcastState.targetFps,
+        burnedOverlays: this.getActiveFfmpegBurnOverlays(np).overlays.map((o) => ({
+          id: o.id,
+          name: o.name,
+          kind: o.kind,
+          trigger: o.trigger,
+        })),
+        calloutOverlays: this.deps.db
+          .getCustomOverlays()
+          .filter(
+            (o) =>
+              o.active &&
+              (o.overlayType === "lottie" ||
+                o.overlayType === "media" ||
+                Boolean(o.bakedVideoPath) ||
+                Boolean(o.mediaUrl))
+          )
+          .map((o) => ({
+            id: o.id,
+            name: o.name,
+            kind: o.overlayType === "lottie" || o.bakedVideoPath ? "lottie" : "media",
+            trigger: o.lottieTrigger || (o.overlayType === "lottie" ? "break_start" : "always"),
+            baked: Boolean(o.bakedVideoPath || o.mediaUrl),
+            durationSeconds: Number(o.lottieDurationSeconds || 6),
+            triggered: (this.manualTriggeredOverlayIds.get(o.id) || 0) > Date.now(),
+          })),
+        dvrWindowSeconds: this.HLS_DVR_SECONDS,
+        dvrMarkers: [...this.dvrMarkers].reverse(),
+        urls: {
+          hlsUrl: `${origin}/live/hls/stream.m3u8`,
+          livePage: `${origin}/live`,
+          webFeed: `${origin}/?overlay=true&video=true&muted=false`,
+          cleanFeed: `${origin}/?overlay=true&video=true&clean=true&muted=false`,
+          overlaysOnly: `${origin}/?overlay=true`,
+          httpStream: `${origin}/api/live/stream`,
+        },
+      });
+    });
+
+    app.get("/api/live/dvr/markers", (_req, res) => {
+      res.json({
+        success: true,
+        dvrWindowSeconds: this.HLS_DVR_SECONDS,
+        markers: [...this.dvrMarkers].reverse(),
+      });
+    });
+
+    app.post("/api/live/broadcast/start", (req, res) => {
+      const hw = detectEncoderHardware(false);
+      if (!hw.ffmpegAvailable) {
+        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+        return;
+      }
+      const { preset, width, height, bitrateKbps, fps, audioKbps, keyintSeconds, hardware, speedPreset } =
+        req.body || {};
+      const result = this.fastRestartEncoder({
+        preset,
+        width,
+        height,
+        bitrateKbps,
+        fps,
+        audioKbps,
+        keyintSeconds,
+        hardware,
+        speedPreset,
+        active: true,
+      });
+      res.json({
+        success: true,
+        preset: result.encoder.preset,
+        bitrateKbps: result.encoder.bitrateKbps,
+        fps: result.encoder.fps,
+        ...result,
+      });
+    });
+
+    app.post("/api/live/broadcast/stop", (_req, res) => {
+      this.broadcastState.active = false;
+      this.broadcastState.startedAt = null;
+      this.broadcastState.fps = "0";
+      this.broadcastState.bitrate = "0kbits/s";
+      this.broadcastState.speed = "0x";
+      this.deps.db.updateConfig({ webTvAutoBroadcast: false });
+      this.killPlayoutProducer();
+      if (this.broadcastState.activeSource !== "obs_live") {
+        this.killHlsMuxer();
+      }
+      res.json({ success: true });
+    });
+
+    app.post("/api/live/mode", (req, res) => {
+      const { mode } = req.body || {};
+      if (mode !== "auto" && mode !== "playout" && mode !== "obs_live") {
+        res.status(400).json({ error: "Modo inválido. Use auto, playout ou obs_live." });
+        return;
+      }
+      if (mode === "obs_live" && !this.obsIngestState.connected) {
+        res.status(409).json({ error: "Nenhum sinal do OBS Studio conectado no momento." });
+        return;
+      }
+      this.broadcastState.programMode = mode;
+      this.reconcileProgramSource(true);
+      res.json({
+        success: true,
+        programMode: this.broadcastState.programMode,
+        activeSource: this.broadcastState.activeSource,
+      });
+    });
+
+    app.post("/api/live/ingest/config", (req, res) => {
+      const { enabled, port, autoTakeover } = req.body || {};
+      const patch: Partial<PlayoutConfig> = {};
+      if (enabled !== undefined) patch.rtmpIngestEnabled = Boolean(enabled);
+      if (autoTakeover !== undefined) patch.rtmpAutoTakeover = Boolean(autoTakeover);
+      if (port !== undefined) {
+        const parsedPort = Number(port);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+          res.status(400).json({ error: "Porta inválida. Use um número entre 1024 e 65535." });
+          return;
+        }
+        patch.rtmpIngestPort = parsedPort;
+      }
+      this.deps.db.updateConfig(patch);
+
+      if (enabled !== undefined || port !== undefined) {
+        this.obsIngestState.enabled = Boolean(this.deps.db.getConfig().rtmpIngestEnabled ?? true);
+        this.obsIngestState.port = Number(this.deps.db.getConfig().rtmpIngestPort || 1935);
+        if (this.obsIngestState.enabled) {
+          this.startObsIngestListener();
+        } else {
+          this.killObsIngestProcess();
+          this.obsIngestState.connected = false;
+          this.obsIngestState.connectedAt = null;
+          this.reconcileProgramSource();
+        }
+      } else if (autoTakeover !== undefined) {
+        this.reconcileProgramSource();
+      }
+
+      res.json({
+        success: true,
+        enabled: this.obsIngestState.enabled,
+        port: this.obsIngestState.port,
+        autoTakeover: Boolean(this.deps.db.getConfig().rtmpAutoTakeover ?? true),
+      });
+    });
+
+    app.post("/api/live/ingest/regenerate-key", (_req, res) => {
+      const newKey = `wbtv_${crypto.randomBytes(12).toString("hex")}`;
+      this.deps.db.updateConfig({ rtmpIngestKey: newKey });
+      if (this.obsIngestState.enabled) {
+        this.obsIngestState.connected = false;
+        this.obsIngestState.connectedAt = null;
+        this.startObsIngestListener();
+        this.reconcileProgramSource();
+      }
+      res.json({ success: true, streamKey: newKey });
+    });
+
+    app.post("/api/live/rtmp/start", (req, res) => {
+      const hw = detectEncoderHardware(false);
+      if (!hw.ffmpegAvailable) {
+        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+        return;
+      }
+      const { rtmpUrl, preset } = req.body || {};
+      const candidateUrl = (typeof rtmpUrl === "string" && rtmpUrl.trim()) || this.deps.db.getConfig().rtmpPushUrl || "";
+      if (!this.isValidRtmpDestination(candidateUrl)) {
+        res.status(400).json({ error: "URL RTMP inválida. Use rtmp://servidor/app/chave ou rtmps://..." });
+        return;
+      }
+
+      const validPreset: "480p" | "720p" | "1080p" =
+        preset === "480p" || preset === "1080p" ? preset : "720p";
+      this.rtmpState.targetUrl = candidateUrl.trim();
+      this.rtmpState.preset = validPreset;
+      this.rtmpState.active = true;
+      this.rtmpState.startedAt = Date.now();
+      this.rtmpState.fps = "0";
+      this.rtmpState.bitrate = "0kbits/s";
+      this.rtmpState.speed = "0x";
+      this.rtmpState.lastError = null;
+      this.deps.db.updateConfig({ rtmpPushUrl: this.rtmpState.targetUrl, rtmpPushPreset: validPreset });
+
+      if (!this.broadcastState.active && !this.obsIngestState.connected) {
+        this.broadcastState.active = true;
+        this.broadcastState.startedAt = Date.now();
+        this.startHlsMuxer();
+        this.spawnPlayoutProducer();
+      }
+      this.startExternalRtmpRelay();
+
+      res.json({
+        success: true,
+        destinationMasked: this.maskRtmpUrl(this.rtmpState.targetUrl),
+        preset: validPreset,
+      });
+    });
+
+    app.post("/api/live/rtmp/stop", (_req, res) => {
+      this.rtmpState.active = false;
+      this.rtmpState.startedAt = null;
+      this.rtmpState.fps = "0";
+      this.rtmpState.bitrate = "0kbits/s";
+      this.rtmpState.speed = "0x";
+      this.rtmpState.lastError = null;
+      this.killRtmpProcess();
+      res.json({ success: true });
+    });
+
+    app.post("/api/live/alert", (req, res) => {
+      const { message } = req.body || {};
+      this.activeLiveAlertText = typeof message === "string" ? message.trim().slice(0, 220) : "";
+      res.json({ success: true, liveAlertText: this.activeLiveAlertText });
+    });
+
+    app.delete("/api/live/alert", (_req, res) => {
+      this.activeLiveAlertText = "";
+      res.json({ success: true, liveAlertText: "" });
+    });
+
+    const handleHttpLiveStream = (req: express.Request, res: express.Response) => {
+      const hw = detectEncoderHardware(false);
+      if (!hw.ffmpegAvailable) {
+        res.status(503).send("FFmpeg não disponível neste servidor.");
+        return;
+      }
+      if (this.mpegTsClients.size >= this.MAX_HTTP_STREAM_VIEWERS) {
+        res.status(429).send("Limite de conexões simultâneas de stream atingido.");
+        return;
+      }
+
+      if (!this.broadcastState.active && !this.obsIngestState.connected) {
+        this.broadcastState.active = true;
+        this.broadcastState.startedAt = Date.now();
+        this.deps.db.updateConfig({ webTvAutoBroadcast: true });
+        this.reconcileProgramSource(true);
+      }
+
+      res.writeHead(200, {
+        "Content-Type": "video/mp2t",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        Connection: "keep-alive",
+        Pragma: "no-cache",
+        "Access-Control-Allow-Origin": "*",
+      });
+
+      this.mpegTsClients.add(res);
+      const cleanup = () => {
+        this.mpegTsClients.delete(res);
+      };
+      req.on("close", cleanup);
+      res.on("close", cleanup);
+      res.on("error", cleanup);
+    };
+
+    app.get("/api/live/stream", handleHttpLiveStream);
+    app.get("/api/playout/stream", handleHttpLiveStream);
+  }
+}

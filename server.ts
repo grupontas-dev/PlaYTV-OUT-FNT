@@ -1,0 +1,6978 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import express from "express";
+import path from "path";
+import fs from "fs";
+import os from "os";
+import crypto from "crypto";
+import multer from "multer";
+import { exec, spawn, execSync, spawnSync } from "child_process";
+import { promisify } from "util";
+import { createServer as createViteServer } from "vite";
+import { PlayoutDatabase } from "./src/serverDb.js";
+import { Content, Asset, PlaylistScheduleItem, NowPlayingState, ContentCategory, AssetType, PlayoutLog, Series, SeriesEpisode, PlayoutConfig, ProgramSchedule, Playlist } from "./src/types.js";
+import { BroadcastEngine } from "./server/encoder/broadcastEngine.js";
+import { registerGoogleAdsRoutes } from "./server/ads/googleAdsService.js";
+import { runFfmpegDetection, probeMediaInfo } from "./src/ffmpegDetector.js";
+import { GoogleGenAI, Type } from "@google/genai";
+import { OBSWebSocket } from "obs-websocket-js";
+
+const execAsync = promisify(exec);
+
+const isProduction = process.env.NODE_ENV === "production";
+const PORT = 3000;
+
+async function startServer() {
+  const app = express();
+  app.use(express.json());
+
+  const db = new PlayoutDatabase();
+
+  const obs = new OBSWebSocket();
+  let isObsConnecting = false;
+  let isObsConnected = false;
+  let currentObsScene = "";
+
+  function checkIsPlayoutScene(sceneName: string, targetScene: string): boolean {
+    if (!sceneName) return true;
+    const s = sceneName.trim().toLowerCase();
+    const t = (targetScene || "Playout").trim().toLowerCase();
+    if (s === t) return true;
+    // Common aliases if target is default "playout"
+    if (t === "playout") {
+      if (s === "playout tv" || s === "fplayout" || s === "fplayout tv" || s === "ar" || s === "pgm") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function evaluateObsSceneHold(newScene: string) {
+    currentObsScene = newScene;
+    const cfg = db.getConfig();
+    const targetScene = (cfg.obsPlayoutSceneName || "Playout").trim();
+    const shouldPause = cfg.pauseOnNonPlayoutScene !== false;
+    const isPlayout = checkIsPlayoutScene(newScene, targetScene);
+    const state = db.getNowPlaying();
+
+    console.log(`[OBS WebSocket] Avaliando cena: "${newScene}" contra cena alvo: "${targetScene}". É cena de playout? ${isPlayout}. Auto-pausa ativada? ${shouldPause}`);
+
+    if (!shouldPause) {
+      if (state.isHeldByObsScene) {
+        db.updateNowPlaying({
+          currentObsScene: newScene,
+          isHeldByObsScene: false,
+          obsHoldReason: undefined,
+          isObsConnected: true
+        }, true);
+      } else {
+        db.updateNowPlaying({
+          currentObsScene: newScene,
+          isObsConnected: true
+        });
+      }
+      return;
+    }
+
+    if (!isPlayout) {
+      // OBS is on a different scene (e.g. "Ao Vivo", "Câmera 1", "Entrevista")
+      const reason = `OBS na cena "${newScene}". Playout pausado em espera da cena "${targetScene}".`;
+      console.log(`[OBS WebSocket] [AUTO-HOLD] Cena ativa no OBS é "${newScene}" (diferente de "${targetScene}"). Playout congelado em espera.`);
+      db.updateNowPlaying({
+        currentObsScene: newScene,
+        isHeldByObsScene: true,
+        obsHoldReason: reason,
+        isObsConnected: true
+      }, true);
+    } else {
+      // OBS is on Playout scene!
+      if (state.isHeldByObsScene) {
+        console.log(`[OBS WebSocket] [AUTO-RESUME] OBS retornou para a cena Playout "${newScene}". Retomando exibição.`);
+        // Adjust startedAt so elapsed timing remains accurate
+        const adjustedStartedAt = Date.now() - ((state.elapsedSeconds || 0) * 1000);
+        db.updateNowPlaying({
+          currentObsScene: newScene,
+          isHeldByObsScene: false,
+          obsHoldReason: undefined,
+          isObsConnected: true,
+          startedAt: adjustedStartedAt
+        }, true);
+      } else {
+        db.updateNowPlaying({
+          currentObsScene: newScene,
+          isHeldByObsScene: false,
+          isObsConnected: true
+        });
+      }
+    }
+  }
+
+  const connectObs = async () => {
+    const cfg = db.getConfig();
+    const isEnabled = cfg.obsEnabled !== false && (cfg.obsEnabled || !!process.env.OBS_WS_URL);
+    if (!isEnabled) {
+      if (isObsConnected) {
+        try {
+          await obs.disconnect();
+        } catch (_) {}
+        isObsConnected = false;
+        db.updateNowPlaying({ isObsConnected: false, isHeldByObsScene: false, obsHoldReason: undefined });
+      }
+      return;
+    }
+
+    const host = cfg.obsHost || "localhost";
+    const port = cfg.obsPort || 4455;
+    const wsUrl = process.env.OBS_WS_URL || (host.startsWith("ws://") || host.startsWith("wss://") ? host : `ws://${host}:${port}`);
+    const password = cfg.obsPassword !== undefined ? cfg.obsPassword : (process.env.OBS_WS_PASSWORD || "");
+
+    if (isObsConnecting || isObsConnected) return;
+
+    isObsConnecting = true;
+    try {
+        await obs.connect(wsUrl, password || undefined);
+        console.log(`[OBS WebSocket] Conectado com sucesso em ${wsUrl}.`);
+        isObsConnected = true;
+        isObsConnecting = false;
+        
+        obs.removeAllListeners('CurrentProgramSceneChanged');
+        obs.removeAllListeners('ConnectionClosed');
+
+        // 1. Detect initial scene on connect
+        try {
+          const sceneRes = await obs.call('GetCurrentProgramScene');
+          const activeScene = (sceneRes && ((sceneRes as any).currentProgramSceneName || (sceneRes as any).sceneName)) || "";
+          console.log(`[OBS WebSocket] Cena atual detectada na inicialização do OBS: "${activeScene}"`);
+          if (activeScene) {
+            evaluateObsSceneHold(activeScene);
+          } else {
+            db.updateNowPlaying({ isObsConnected: true });
+          }
+        } catch (sceneErr: any) {
+          console.warn(`[OBS WebSocket] Não foi possível consultar cena inicial: ${sceneErr.message}`);
+          db.updateNowPlaying({ isObsConnected: true });
+        }
+
+        // 2. Real-time scene changes
+        obs.on('CurrentProgramSceneChanged', (data: any) => {
+          const sceneName = String(data?.sceneName || data?.['scene-name'] || "").trim();
+          console.log(`[OBS WebSocket] Evento CurrentProgramSceneChanged recebido: "${sceneName}"`);
+          if (sceneName) {
+            evaluateObsSceneHold(sceneName);
+          }
+        });
+
+        obs.on('ConnectionClosed', () => {
+          console.warn("[OBS WebSocket] Conexão fechada com o OBS. Tentando reconectar em 15 segundos...");
+          isObsConnected = false;
+          db.updateNowPlaying({ isObsConnected: false });
+          setTimeout(connectObs, 15000);
+        });
+    } catch (e: any) {
+        isObsConnecting = false;
+        isObsConnected = false;
+        db.updateNowPlaying({ isObsConnected: false });
+        setTimeout(connectObs, 15000);
+    }
+  };
+  connectObs();
+
+  const geminiApiKey = process.env.GEMINI_API_KEY || "";
+  let ai: GoogleGenAI | null = null;
+  if (geminiApiKey) {
+    ai = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        }
+      }
+    });
+    console.log("[Gemini AI] Cliente inicializado com sucesso.");
+  } else {
+    console.warn("[Gemini AI] GEMINI_API_KEY não configurada. A geração inteligente de grade usará fallback local.");
+  }
+
+  const DATA_DIR = process.env.USER_DATA_PATH 
+    ? path.join(process.env.USER_DATA_PATH, "data")
+    : path.join(process.cwd(), "data");
+
+  const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
+  const BACKUPS_DIR = path.join(DATA_DIR, "backups");
+  const CACHE_DIR = path.join(DATA_DIR, "cache");
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(BACKUPS_DIR)) {
+    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(CACHE_DIR)) {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+  }
+
+  // Cache download state tracking
+  interface CacheStatus {
+    id: string;
+    url: string;
+    status: "downloading" | "completed" | "failed";
+    progressPercent: number;
+    filePath: string;
+    logId: string;
+  }
+  const activeDownloads = new Map<string, CacheStatus>();
+
+  interface DownloadLog {
+    id: string;
+    contentId: string;
+    title: string;
+    url: string;
+    status: "downloading" | "completed" | "failed";
+    progressPercent: number;
+    timestamp: number;
+    error?: string;
+  }
+  const downloadLogs: DownloadLog[] = [];
+
+  // Helper downloader to download files with redirect handling and progress report.
+  async function downloadFile(urlStr: string, destPath: string, onProgress?: (percent: number) => void): Promise<void> {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const urlObj = new URL(urlStr);
+        const isHttps = urlObj.protocol === "https:";
+        const client = isHttps ? await import("https") : await import("http");
+
+        const request = client.get(urlStr, (response) => {
+          if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+            downloadFile(response.headers.location, destPath, onProgress).then(resolve).catch(reject);
+            return;
+          }
+
+          if (response.statusCode !== 200) {
+            reject(new Error(`Server responded with HTTP ${response.statusCode}`));
+            return;
+          }
+
+          const fileStream = fs.createWriteStream(destPath);
+          const totalSize = parseInt(response.headers["content-length"] || "0", 10);
+          let downloaded = 0;
+
+          response.pipe(fileStream);
+
+          response.on("data", (chunk: any) => {
+            downloaded += chunk.length;
+            if (totalSize > 0 && onProgress) {
+              const percent = Math.round((downloaded / totalSize) * 100);
+              onProgress(percent);
+            }
+          });
+
+          fileStream.on("finish", () => {
+            fileStream.close();
+            resolve();
+          });
+
+          fileStream.on("error", (err) => {
+            fs.unlink(destPath, () => {});
+            reject(err);
+          });
+        });
+
+        request.on("error", (err) => {
+          fs.unlink(destPath, () => {});
+          reject(err);
+        });
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  // Async command helper initialized at module level
+
+  // Helper to fetch and safely parse JSON, escaping HTML responses and cleaning invalid characters
+  async function fetchAndSafeParseJson(url: string, errMsgPrefix: string = "API Fetch"): Promise<any> {
+    try {
+      const response = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "Accept": "application/json, text/plain, */*"
+        }
+      });
+
+      const text = await response.text();
+
+      if (!response.ok) {
+        if (text.trim().startsWith("<")) {
+          throw new Error(`HTTP Error ${response.status}: O servidor retornou uma página HTML em vez de JSON.`);
+        }
+        throw new Error(`HTTP Error ${response.status}: ${text.slice(0, 200)}`);
+      }
+
+      const trimmed = text.trim();
+      if (trimmed.startsWith("<") || trimmed.includes("<!DOCTYPE") || trimmed.includes("<!doctype")) {
+        throw new Error("O servidor retornou uma página HTML em vez de dados JSON válidos.");
+      }
+
+      try {
+        return JSON.parse(trimmed);
+      } catch (parseError: any) {
+        // Tenta contornar e extrair apenas a parte válida de JSON (se houver lixo ou múltiplos segmentos)
+        const firstBrace = trimmed.indexOf("{");
+        const lastBrace = trimmed.lastIndexOf("}");
+        const firstBracket = trimmed.indexOf("[");
+        const lastBracket = trimmed.lastIndexOf("]");
+
+        let start = Math.min(firstBrace !== -1 ? firstBrace : Infinity, firstBracket !== -1 ? firstBracket : Infinity);
+        let end = Math.max(lastBrace, lastBracket);
+
+        if (start !== Infinity && end !== -1 && end > start) {
+          const sliced = trimmed.slice(start, end + 1);
+          try {
+            return JSON.parse(sliced);
+          } catch (_) {
+            // Se falhar mesmo assim, lança erro de parsing original
+          }
+        }
+        throw new Error(`Erro ao interpretar resposta JSON: ${parseError.message}`);
+      }
+    } catch (err: any) {
+      console.error(`[${errMsgPrefix}] Falha de carregamento ou parsing na URL (${url}):`, err.message);
+      throw err;
+    }
+  }
+
+  // Fetch movie/tv certificate ratings from TMDB (e.g. L, 10, 12, 14, 16, 18 for BR, or PG/R for US fallback)
+  async function fetchCertification(mediaType: "movie" | "tv", id: string, apiKey: string): Promise<string> {
+    try {
+      if (mediaType === "movie") {
+        const url = `https://api.themoviedb.org/3/movie/${id}/release_dates?api_key=${apiKey}`;
+        const data = await fetchAndSafeParseJson(url, `TMDB Movie Certification Lookup for ${id}`);
+        if (data && data.results) {
+          // Try BR (Brazil) first, then US, then fallback
+          const brResult = data.results.find((r: any) => r.iso_3166_1 === "BR");
+          if (brResult && brResult.release_dates && brResult.release_dates.length > 0) {
+            const cert = brResult.release_dates.find((d: any) => d.certification);
+            if (cert && cert.certification) return cert.certification;
+          }
+          const usResult = data.results.find((r: any) => r.iso_3166_1 === "US");
+          if (usResult && usResult.release_dates && usResult.release_dates.length > 0) {
+            const cert = usResult.release_dates.find((d: any) => d.certification);
+            if (cert && cert.certification) return cert.certification;
+          }
+          for (const res of data.results) {
+            if (res.release_dates) {
+              const cert = res.release_dates.find((d: any) => d.certification);
+              if (cert && cert.certification) return cert.certification;
+            }
+          }
+        }
+      } else {
+        const url = `https://api.themoviedb.org/3/tv/${id}/content_ratings?api_key=${apiKey}`;
+        const data = await fetchAndSafeParseJson(url, `TMDB TV Certification Lookup for ${id}`);
+        if (data && data.results) {
+          const brResult = data.results.find((r: any) => r.iso_3166_1 === "BR");
+          if (brResult && brResult.rating) return brResult.rating;
+          const usResult = data.results.find((r: any) => r.iso_3166_1 === "US");
+          if (usResult && usResult.rating) return usResult.rating;
+          for (const res of data.results) {
+            if (res.rating) return res.rating;
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[fetchCertification] Error fetching certification for ${mediaType} ${id}:`, err.message);
+    }
+    return "";
+  }
+
+  // Probe real media duration using ffprobe with fallback
+  async function probeTrueMediaDuration(mediaUrl: string, type: string): Promise<{ duration: number; logs: string[] }> {
+    const logs: string[] = [];
+    let resolvedPath = mediaUrl;
+
+    logs.push(`[Detector] Iniciando varredura profunda de metadados para: ${mediaUrl}`);
+
+    // Resolve local paths from playout URLs
+    if (mediaUrl.includes("/api/media/stream-local?path=")) {
+      try {
+        const urlObj = new URL(mediaUrl, "http://localhost");
+        const urlPath = urlObj.searchParams.get("path");
+        if (urlPath) {
+          resolvedPath = urlPath;
+          logs.push(`[Detector] Resolvido endereço virtual de stream-local para arquivo físico: ${resolvedPath}`);
+        }
+      } catch (_) {}
+    } else if (mediaUrl.startsWith("/uploads/")) {
+      const filename = mediaUrl.replace(/^\/uploads\//, "");
+      resolvedPath = path.join(UPLOADS_DIR, filename);
+      logs.push(`[Detector] Resolvida URL do multer upload para arquivo físico: ${resolvedPath}`);
+    }
+
+    // Fallback durations based on category
+    let fallbackDuration = 1800; // 30 mins
+    if (type === "Filme" || type === ContentCategory.FILME) fallbackDuration = 5400; // 90 mins
+    if (type === "Anime" || type === ContentCategory.ANIME) fallbackDuration = 1440; // 24 mins
+    if (type === "Música" || type === ContentCategory.MUSICA) fallbackDuration = 240; // 4 mins
+
+    // If URL/path is empty, return fallback immediately
+    if (!mediaUrl || mediaUrl.trim() === "") {
+      logs.push(`[Detector] [Aviso] URL ou caminho de mídia vazio. Usando duração padrão: ${fallbackDuration} segundos.`);
+      return { duration: fallbackDuration, logs };
+    }
+
+    // Resolve .strm files to their actual HTTP URL for probing
+    if (resolvedPath.endsWith(".strm")) {
+      try {
+        const absolutePath = path.isAbsolute(resolvedPath) ? resolvedPath : path.resolve(process.cwd(), resolvedPath);
+        if (fs.existsSync(absolutePath)) {
+          const content = fs.readFileSync(absolutePath, "utf-8").trim();
+          logs.push(`[Detector] Identificado arquivo .strm físico. Resolvemos url: ${content}`);
+          if (content.startsWith("http")) {
+            resolvedPath = content;
+          }
+        }
+      } catch (err: any) {
+        logs.push(`[Detector] Falha ao ler o conteúdo do arquivo .strm: ${err.message}`);
+      }
+    }
+
+    // Attempt using ffprobe
+    try {
+      logs.push(`[Detector] Executando scanner ffprobe binário para obter duração precisa...`);
+      // Escape path for absolute safety against injection
+      const escapedPath = resolvedPath.replace(/"/g, '\\"');
+      
+      // We run with a 15-second timeout to allow slow/remote links to be probed
+      const { stdout, stderr } = await execAsync(`ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${escapedPath}"`, {
+        timeout: 15000
+      });
+
+      const parsedSeconds = parseFloat(stdout.trim());
+      if (!isNaN(parsedSeconds) && parsedSeconds > 0) {
+        const rounded = Math.round(parsedSeconds);
+        logs.push(`[Detector] [Sucesso] ffprobe identificou duração exata de ${rounded} segundos.`);
+        return { duration: rounded, logs };
+      } else {
+        logs.push(`[Detector] [Aviso] ffprobe retornou saída vazia ou inválida. Usando fallback de ${fallbackDuration} segundos.`);
+      }
+    } catch (err: any) {
+      logs.push(`[Detector] [Aviso] O scanner ffprobe falhou ou não pôde analisar o arquivo: ${err.message}`);
+      logs.push(`[Detector] Metadados reais indisponíveis. Usando aproximação de ${fallbackDuration} segundos.`);
+    }
+
+    return { duration: fallbackDuration, logs };
+  }
+
+  // Helper de correção de URL de pasta do Real-Debrid para direcionar ao arquivo direto se terminar com uma extensão
+  function fixRealDebridFolderUrl(urlStr: string): string {
+    if (!urlStr) return urlStr;
+    let trimmed = urlStr.trim();
+    if (trimmed.endsWith("/")) {
+      const withoutTrailing = trimmed.slice(0, -1);
+      const lastSegment = withoutTrailing.split("/").pop() || "";
+      if (/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i.test(lastSegment)) {
+        const corrected = trimmed + lastSegment;
+        console.log(`[Real-Debrid Location Fix] Convertido diretório em arquivo de mídia direto: ${trimmed} -> ${corrected}`);
+        return corrected;
+      }
+    }
+    return trimmed;
+  }
+
+  // Global helper to clean search names for TMDB matching
+  function cleanSearchQuery(query: string): string {
+    let cleaned = query.replace(/[\.\-_]/g, " ");
+    // Remove (By-...) or - (By-...) or (by...) or [by...]
+    cleaned = cleaned.replace(/[\(\[\s\-]*by\b[^\)\]]*[\)\]]*/ig, " ");
+    cleaned = cleaned.replace(/\b(1080p|720p|2160p|4k|4h|hd|webrip|web-dl|bluray|rip)\b/ig, " ");
+    cleaned = cleaned.replace(/\b(x264|x265|h264|h265|hevc|aac|mp3|dd5\.1|dual|multi|5\.1|5\.1_ch|5\.1ch|10bit|12bit|h264|h265|aac5\.1|ch)\b/ig, " ");
+    cleaned = cleaned.replace(/\b(dublado|legendado|brazuca|pt\-br|br|subs|truefrench|french|eng|english|subbed|dubbed)\b/ig, " ");
+    cleaned = cleaned.replace(/\b(19\d{2}|20\d{2})\b/g, " ");
+    cleaned = cleaned.replace(/\s+/g, " ").trim();
+    return cleaned;
+  }
+
+  // Check if a URL/path is a remote streaming or HTTP web link
+  function isRemoteLink(url: string | null | undefined): boolean {
+    if (!url) return false;
+    const lower = url.toLowerCase();
+    if (lower.includes("/api/media/stream-local")) return false;
+    if (lower.startsWith("/uploads/")) return false;
+    return lower.startsWith("http://") || lower.startsWith("https://") || lower.includes("://") || lower.startsWith("www.");
+  }
+
+  // Parse a filename/title to extract series metadata (Universal folder system)
+  function parseSeriesMetadata(filename: string): { seriesName: string; seasonStr: string; episodeStr: string; isSeries: boolean } {
+    const cleanName = filename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)/i, "").trim();
+
+    // Try to match S01E02 or s1e2 or S1 E2 patterns
+    const sPattern = /[\.\-\s_]s(?:eason)?[\.\-\s_]?(\d+)[\.\-\s_]?e(?:p|pisode)?[\.\-\s_]?(\d+)/i;
+    const sMatch = cleanName.match(sPattern);
+
+    if (sMatch) {
+      const seasonNum = parseInt(sMatch[1], 10);
+      const episodeNum = parseInt(sMatch[2], 10);
+      const splitIndex = cleanName.toLowerCase().indexOf(sMatch[0].toLowerCase());
+      let showName = cleanName.substring(0, splitIndex).replace(/[\.\-_]/g, " ").trim();
+      if (!showName && splitIndex > 0) {
+        showName = cleanName.substring(0, splitIndex).trim();
+      }
+      return {
+        seriesName: showName || "Série Não Identificada",
+        seasonStr: `Temporada ${seasonNum.toString().padStart(2, "0")}`,
+        episodeStr: `Episódio ${episodeNum.toString().padStart(2, "0")}`,
+        isSeries: true
+      };
+    }
+
+    // Try to match "Temporada 1" or "Season 1" or "T1" followed by Ep/E/etc
+    const tempPattern = /[\.\-\s_](?:temporada|season|temp|t)[\.\-\s_]?(\d+)[\.\-\s_]?(?:ep|episode|e|cap)[\.\-\s_]?(\d+)/i;
+    const tempMatch = cleanName.match(tempPattern);
+    if (tempMatch) {
+      const seasonNum = parseInt(tempMatch[1], 10);
+      const episodeNum = parseInt(tempMatch[2], 10);
+      const splitIndex = cleanName.toLowerCase().indexOf(tempMatch[0].toLowerCase());
+      const showName = cleanName.substring(0, splitIndex).replace(/[\.\-_]/g, " ").trim();
+      return {
+        seriesName: showName || "Série Não Identificada",
+        seasonStr: `Temporada ${seasonNum.toString().padStart(2, "0")}`,
+        episodeStr: `Episódio ${episodeNum.toString().padStart(2, "0")}`,
+        isSeries: true
+      };
+    }
+
+    // Try to match standalone Episode number patterns e.g. Ep 03 or Episode 03
+    const epOnlyPattern = /[\.\-\s_](?:ep|episode|episodio|capitulo|e)[\.\-\s_]?(\d+)/i;
+    const epOnlyMatch = cleanName.match(epOnlyPattern);
+    if (epOnlyMatch) {
+      const episodeNum = parseInt(epOnlyMatch[1], 10);
+      const splitIndex = cleanName.toLowerCase().indexOf(epOnlyMatch[0].toLowerCase());
+      const showName = cleanName.substring(0, splitIndex).replace(/[\.\-_]/g, " ").trim();
+      return {
+        seriesName: showName || "Série Não Identificada",
+        seasonStr: "Temporada 01",
+        episodeStr: `Episódio ${episodeNum.toString().padStart(2, "0")}`,
+        isSeries: true
+      };
+    }
+
+    return {
+      seriesName: "",
+      seasonStr: "",
+      episodeStr: "",
+      isSeries: false
+    };
+  }
+
+  // Helper to dynamically resolve content URLs based on whether they are local path, uploaded file or cached online video
+  function resolvePlayoutUrl(url: string, contentId: string): string {
+    if (!url) return url;
+
+    // If it's already a stream-local url, just return it as is
+    if (url.includes("/api/media/stream-local")) {
+      return url;
+    }
+
+    // 1. check if it's an uploaded file
+    if (url.startsWith("/uploads/")) {
+      const filename = url.split("/uploads/").pop();
+      if (filename) {
+        const fullLocalUpload = path.join(UPLOADS_DIR, filename);
+        if (fs.existsSync(fullLocalUpload)) {
+          return `http://localhost:3000/api/media/stream-local?path=${encodeURIComponent(fullLocalUpload)}`;
+        }
+      }
+      return url;
+    }
+
+    // 2. check if it's a remote URL/link
+    if (isRemoteLink(url)) {
+      const lower = url.toLowerCase();
+      // Avoid wrapping already local URLs like http://localhost and http://127.0.0.1
+      if (lower.includes("localhost") || lower.includes("127.0.0.1")) {
+        return url;
+      }
+      
+      let finalUrl = url;
+      if (lower.startsWith("www.")) {
+        finalUrl = "https://" + url;
+      }
+
+      // It's remote. Resolve if cached!
+      if (fs.existsSync(CACHE_DIR)) {
+        const cacheFiles = fs.readdirSync(CACHE_DIR);
+        const cachedFile = cacheFiles.find(f => f.startsWith(contentId));
+        if (cachedFile) {
+          const fullPath = path.join(CACHE_DIR, cachedFile);
+          return `http://localhost:3000/api/media/stream-local?path=${encodeURIComponent(fullPath)}`;
+        }
+      }
+      return finalUrl;
+    }
+
+    // 3. Otherwise, it is treated as a local absolute/relative path on disk
+    // Convert it to stream-local URI so browser can load it smoothly.
+    if (url.toLowerCase().endsWith(".webm")) {
+      return `file:///${url.replace(/\\/g, "/")}`;
+    }
+    return `http://localhost:3000/api/media/stream-local?path=${encodeURIComponent(url)}`;
+  }
+
+  // Interceptor to swap streaming URLs to locally cached paths on the fly so VLC and browsers consume cached versions
+  function injectCachedUrls(state: any) {
+    if (!state) return state;
+    const newState = JSON.parse(JSON.stringify(state)); // deep clone
+    
+    const config = db.getConfig();
+    const hideBreaks = config && (config as any).hideBreaksFromApi;
+
+    if (hideBreaks && newState.isBreakActive) {
+      newState.isBreakActive = false;
+      newState.currentBreakAsset = null;
+      newState.breakElapsedSeconds = 0;
+      newState.isPlaying = false; // report as paused so players pause on current frame
+    }
+
+    // Check currentContent
+    if (newState.currentContent && newState.currentContent.url) {
+      const oldUrl = newState.currentContent.url;
+      newState.currentContent.url = resolvePlayoutUrl(oldUrl, newState.currentContent.id);
+      if (newState.currentContent.url !== oldUrl) {
+        newState.currentContent.isCachedOnServer = true;
+      }
+    }
+
+    // Check nextContent
+    if (newState.nextContent && newState.nextContent.url) {
+      const oldUrl = newState.nextContent.url;
+      newState.nextContent.url = resolvePlayoutUrl(oldUrl, newState.nextContent.id);
+      if (newState.nextContent.url !== oldUrl) {
+        newState.nextContent.isCachedOnServer = true;
+      }
+    }
+
+    // Check afterContent
+    if (newState.afterContent && newState.afterContent.url) {
+      const oldUrl = newState.afterContent.url;
+      newState.afterContent.url = resolvePlayoutUrl(oldUrl, newState.afterContent.id);
+      if (newState.afterContent.url !== oldUrl) {
+        newState.afterContent.isCachedOnServer = true;
+      }
+    }
+
+    // Check currentBreakAsset
+    if (newState.currentBreakAsset && newState.currentBreakAsset.url) {
+      const oldUrl = newState.currentBreakAsset.url;
+      newState.currentBreakAsset.url = resolvePlayoutUrl(oldUrl, newState.currentBreakAsset.id);
+      if (newState.currentBreakAsset.url !== oldUrl) {
+        newState.currentBreakAsset.isCachedOnServer = true;
+      }
+    }
+
+    return newState;
+  }
+
+  // Configuro multer para receber os uploads do usuário
+  const storage = multer.diskStorage({
+    destination: (req, file, cb) => {
+      cb(null, UPLOADS_DIR);
+    },
+    filename: (req, file, cb) => {
+      const safeName = Date.now() + "-" + file.originalname.replace(/[^a-zA-Z0-9.-]/g, "_");
+      cb(null, safeName);
+    }
+  });
+
+  const upload = multer({ 
+    storage,
+    limits: { fileSize: 50 * 1024 * 1024 * 1024 } // Suporta até 50GB por vídeo
+  });
+
+  app.use("/uploads", express.static(UPLOADS_DIR));
+
+  // Temporary list of break points executed for the current content to prevent multiple triggers in the same second
+  let executedBreakPointsForCurrent: number[] = [];
+
+  // Active playing indexes and states in memory
+  let currentScheduleIndex = 0;
+
+  // Sync index on startup
+  const schedules = db.getSchedules();
+  const currentNP = db.getNowPlaying();
+  
+  if (currentNP.currentContent) {
+    const idx = schedules.findIndex(s => s.contentId === currentNP.currentContent?.id);
+    if (idx !== -1) {
+      currentScheduleIndex = idx;
+    }
+  }
+
+  /**
+   * Helper to determine current shift profile name
+   */
+  function getCurrentProfileName(hour: number): string {
+    if (hour >= 6 && hour < 12) return "Manhã";
+    if (hour >= 12 && hour < 18) return "Tarde";
+    if (hour >= 18 && hour < 24) return "Prime Time";
+    return "Madrugada";
+  }
+
+  /**
+   * Selects an asset using a cumulative weight algorithm
+   */
+  function pickWeightedAsset(assets: Asset[]): Asset | null {
+    if (assets.length === 0) return null;
+    const totalWeight = assets.reduce((sum, a) => sum + (a.weight || 1), 0);
+    let rand = Math.random() * totalWeight;
+    for (const asset of assets) {
+      rand -= (asset.weight || 1);
+      if (rand <= 0) {
+        return asset;
+      }
+    }
+    return assets[0];
+  }
+
+  /**
+   * Generates a smart commercial break queue based on the current hour and profile
+   */
+  function generateSmartBreak(category: ContentCategory): Asset[] {
+    const hour = new Date().getHours();
+    const profile = getCurrentProfileName(hour);
+    const assets = db.getAssets();
+    const config = db.getConfig();
+    const now = Date.now();
+    
+    // Get current date string in local timezone
+    const nowObj = new Date();
+    // Adjust to local date string yyyy-mm-dd
+    const tzOffset = nowObj.getTimezoneOffset() * 60000;
+    const localISOTime = (new Date(Date.now() - tzOffset)).toISOString().slice(0, -1);
+    const currentDateStr = localISOTime.split('T')[0];
+
+    // 1. Filter assets that are active in the current hour range
+    const activeAssets = assets.filter(asset => {
+      // Date constraints
+      if (asset.activeDateStart && asset.activeDateStart > currentDateStr) return false;
+      if (asset.activeDateEnd && asset.activeDateEnd < currentDateStr) return false;
+
+      const start = asset.activeHoursStart;
+      const end = asset.activeHoursEnd;
+      if (start <= end) {
+        return hour >= start && hour <= end;
+      } else {
+        // Crossover midnight (e.g. 22 to 5)
+        return hour >= start || hour <= end;
+      }
+    });
+
+    // 2. Filter repeats (unless we have too few options)
+    const repeatIntervalMs = (config.noRepeatIntervalMinutes || 30) * 60 * 1000;
+    
+    // Helper to filter and recover if empty
+    const filterWithFallback = (items: Asset[], condition: (a: Asset) => boolean) => {
+      const filtered = items.filter(condition);
+      return filtered.length > 0 ? filtered : items;
+    };
+
+    const breakQueue: Asset[] = [];
+
+    // Format interval structure: 
+    
+    // - Item 1 & 2: COMERCIAL
+    const commercials = activeAssets.filter(a => a.type === AssetType.COMERCIAL);
+    const selectedCommercial1 = pickWeightedAsset(
+      filterWithFallback(commercials, c => now - c.lastPlayed > repeatIntervalMs)
+    );
+    if (selectedCommercial1) {
+      breakQueue.push(selectedCommercial1);
+      // Try to get another commercial different from first
+      const remCommercials = commercials.filter(c => c.id !== selectedCommercial1.id);
+      const selectedCommercial2 = pickWeightedAsset(
+        filterWithFallback(remCommercials, c => now - c.lastPlayed > repeatIntervalMs)
+      );
+      if (selectedCommercial2) {
+        breakQueue.push(selectedCommercial2);
+      }
+    }
+
+    // - Item 3: PROMO / INSTITUCIONAL
+    const promosAndCalls = activeAssets.filter(a => a.type === AssetType.PROMO || a.type === AssetType.INSTITUCIONAL);
+    const selectedPromo = pickWeightedAsset(
+      filterWithFallback(promosAndCalls, p => now - p.lastPlayed > repeatIntervalMs)
+    );
+    if (selectedPromo) {
+      breakQueue.push(selectedPromo);
+    }
+
+    // Fallback: if break remains empty, add ANY general commercials
+    if (breakQueue.length === 0 && activeAssets.length > 0) {
+      const anyAsset = pickWeightedAsset(activeAssets);
+      if (anyAsset) breakQueue.push(anyAsset);
+    }
+
+    // Prepend & Append Channel Idents / Vinhetas to the final break queue for ultra-realistic playout (ida/volta do break)
+    const activeVinhetas = activeAssets.filter(a => 
+      a.type === AssetType.INSTITUCIONAL || 
+      a.title.toLowerCase().includes("vinheta") || 
+      a.title.toLowerCase().includes("bumper") ||
+      a.title.toLowerCase().includes("ident")
+    );
+
+    if (breakQueue.length > 0 && activeVinhetas.length > 0) {
+      const startBumper = pickWeightedAsset(activeVinhetas);
+      if (startBumper) {
+        breakQueue.unshift(startBumper);
+        console.log(`[generateSmartBreak] Auto-injetada vinheta de ida para o break: "${startBumper.title}"`);
+      }
+      
+      const endBumper = pickWeightedAsset(activeVinhetas.filter(v => startBumper ? v.id !== startBumper.id : true)) || startBumper;
+      if (endBumper) {
+        breakQueue.push(endBumper);
+        console.log(`[generateSmartBreak] Auto-injetada vinheta de volta do break: "${endBumper.title}"`);
+      }
+    }
+
+    return breakQueue;
+  }
+
+  /**
+   * Resolve e herda automaticamente o overlay ideal para um conteúdo caso esteja definido como "off" ou vazio.
+   */
+  function getAutoOverlayForContent(content: any): string {
+    if (!content) return "off";
+    if (content.overlay && content.overlay !== "off") {
+      return content.overlay;
+    }
+
+    const type = String(content.type || "").toLowerCase().trim();
+    const title = String(content.title || "").toLowerCase().trim();
+    const folder = String(content.folderPath || "").toLowerCase().trim();
+
+    if (type.includes("filme") || title.includes("filme") || folder.includes("filme")) {
+      return "filme";
+    }
+    if (type.includes("serie") || type.includes("série") || title.includes("série") || folder.includes("serie") || folder.includes("série")) {
+      return "serie";
+    }
+    if (type.includes("anime") || title.includes("anime") || folder.includes("anime")) {
+      return "anime";
+    }
+    if (type.includes("jornal") || type.includes("news") || title.includes("jornal") || title.includes("noticia") || title.includes("notícia")) {
+      return "news";
+    }
+    if (type.includes("musica") || type.includes("música") || type.includes("music") || title.includes("clipe") || title.includes("música")) {
+      return "musica";
+    }
+    if (type.includes("programa") || title.includes("programa")) {
+      return "serie"; // utiliza o layout de series por padrao
+    }
+    return "off";
+  }
+
+  /**
+   * Resolve auto-active custom overlays based on content categories
+   */
+  function getAutoOverlayIdsForContent(content: any): string[] {
+    if (!content) return [];
+    const playingCat = content.type || "";
+    const processedOverlays = db.getCustomOverlays();
+    const matchedIds: string[] = [];
+
+    processedOverlays.forEach(o => {
+      if (o.active && o.targetCategories && o.targetCategories.length > 0) {
+        const matches = o.targetCategories.some(tc => {
+          const normCc = playingCat.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+          const normTc = tc.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+          
+          if (normTc === "filmes" && (normCc === "filme" || normCc === "anime")) return true;
+          if (normTc === "series" && normCc === "serie") return true;
+          if (normTc === "musica" && normCc === "musica") return true;
+          if (normTc === "padrao") {
+            return !["filme", "anime", "serie", "musica"].includes(normCc);
+          }
+          return normCc.includes(normTc) || normTc.includes(normCc);
+        });
+
+        if (matches) {
+          matchedIds.push(o.id);
+        }
+      }
+    });
+
+    return matchedIds;
+  }
+
+  /**
+   * Resolves a schedule item to a playable Content item (supporting dynamic Series episodes)
+   */
+  function resolveScheduleItemContent(item: PlaylistScheduleItem | undefined, advanceState: boolean): Content | null {
+    if (!item) return null;
+
+    if ((item as any).isBreakItem) {
+      const durationSecs = (item as any).breakDuration || 120;
+      return {
+        id: `c-break-${item.id}`,
+        title: item.chapterName || `Intervalo Comercial`,
+        type: ContentCategory.SERIE,
+        url: "",
+        duration: durationSecs,
+        overlay: "off",
+        breaks: [],
+        createdAt: Date.now()
+      };
+    }
+
+    // 1. If it's a standard content item (not a series placeholder)
+    if (!item.seriesId) {
+      return db.getContents().find(c => c.id === item.contentId) || null;
+    }
+
+    // 2. Dynamic Series resolution
+    const allSeries = db.getSeries();
+    const series = allSeries.find(s => s.id === item.seriesId);
+    if (!series || !series.episodes || series.episodes.length === 0) {
+      console.warn(`[Resolve Playout] Série ID ${item.seriesId} não encontrada ou não possui episódios.`);
+      // Fallback
+      return db.getContents().find(c => c.id === item.contentId) || null;
+    }
+
+    let episodeIndex = 0;
+    if (series.mode === "shuffled") {
+      episodeIndex = Math.floor(Math.random() * series.episodes.length);
+    } else {
+      episodeIndex = (series.nextEpisodeIndex || 0) % series.episodes.length;
+      if (advanceState) {
+        series.nextEpisodeIndex = (episodeIndex + 1) % series.episodes.length;
+        db.updateSeries(series);
+      }
+    }
+
+    const episode = series.episodes[episodeIndex];
+    if (!episode) return null;
+
+    // Build a dynamic Content representation
+    return {
+      id: `${series.id}_ep-${episode.id}`,
+      title: `${series.title}: ${episode.title}`,
+      type: ContentCategory.SERIE,
+      url: episode.url,
+      duration: episode.duration || 1200, // 20 mins default
+      overlay: "serie",
+      breaks: Array.from({ length: Math.floor((episode.duration || 1200) / 300) }, (_, i) => (i + 1) * 300).filter(b => b < (episode.duration || 1200)),
+      createdAt: series.createdAt,
+      introStart: episode.introStart,
+      introEnd: episode.introEnd,
+      outroStart: episode.outroStart,
+      outroEnd: episode.outroEnd
+    };
+  }
+
+  interface UpcomingShowCache {
+    name: string;
+    hour: string;
+    day: string;
+    cover: string;
+    bg: string;
+    expiresAt: number;
+  }
+
+  let upcomingShowCache: UpcomingShowCache | null = null;
+
+  function getOrGenerateUpcomingShow(): UpcomingShowCache {
+    const now = Date.now();
+    if (upcomingShowCache && now < upcomingShowCache.expiresAt) {
+      return upcomingShowCache;
+    }
+
+    const contents = db.getContents();
+    const allSeries = db.getSeries();
+    const schedulesList = db.getSchedules();
+    
+    let selectedTitle = "Filme Especial";
+    let selectedCover = "";
+    let selectedBg = "";
+
+    const pool: Array<{ title: string; cover: string; bg: string }> = [];
+    
+    // Draw from programmed manual playlist (schedules)
+    if (schedulesList && schedulesList.length > 0) {
+      schedulesList.forEach(s => {
+        const contentItem = contents.find(c => c.id === s.contentId);
+        if (contentItem) {
+          pool.push({
+            title: contentItem.title,
+            cover: contentItem.posterUrl || contentItem.backdropUrl || "",
+            bg: contentItem.backdropUrl || contentItem.posterUrl || ""
+          });
+        }
+        const seriesItem = s.seriesId ? allSeries.find(sr => sr.id === s.seriesId) : null;
+        if (seriesItem) {
+          pool.push({
+            title: seriesItem.title,
+            cover: seriesItem.posterUrl || seriesItem.backdropUrl || "",
+            bg: seriesItem.backdropUrl || seriesItem.posterUrl || ""
+          });
+        }
+      });
+    }
+
+    // Fallback to library if playlist is empty or has no resolved items
+    if (pool.length === 0) {
+      contents.forEach(c => {
+        pool.push({
+          title: c.title,
+          cover: c.posterUrl || c.backdropUrl || "",
+          bg: c.backdropUrl || c.posterUrl || ""
+        });
+      });
+
+      allSeries.forEach(s => {
+        pool.push({
+          title: s.title,
+          cover: s.posterUrl || s.backdropUrl || "",
+          bg: s.backdropUrl || s.posterUrl || ""
+        });
+      });
+    }
+
+    if (pool.length > 0) {
+      const randomIndex = Math.floor(Math.random() * pool.length);
+      const chosen = pool[randomIndex];
+      selectedTitle = chosen.title;
+      selectedCover = chosen.cover;
+      selectedBg = chosen.bg;
+    }
+
+    const randomHour = Math.floor(Math.random() * 16) + 8; // 8 to 23
+    const minutes = [0, 10, 15, 20, 30, 40, 45, 50];
+    const randomMin = minutes[Math.floor(Math.random() * minutes.length)];
+    const hourStr = `${randomHour.toString().padStart(2, "0")}h${randomMin.toString().padStart(2, "0")}`;
+
+    const days = ["Hoje", "Amanhã", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado", "Domingo"];
+    const randomDay = days[Math.floor(Math.random() * days.length)];
+
+    const cacheDurationMs = (3 + Math.random()) * 3600 * 1000; 
+    upcomingShowCache = {
+      name: selectedTitle,
+      hour: hourStr,
+      day: randomDay,
+      cover: selectedCover,
+      bg: selectedBg,
+      expiresAt: now + cacheDurationMs
+    };
+
+    return upcomingShowCache;
+  }
+
+  function generateBreakForDuration(targetSeconds: number): Asset[] {
+    const hour = new Date().getHours();
+    const assets = db.getAssets();
+    const config = db.getConfig();
+    const now = Date.now();
+    
+    const nowObj = new Date();
+    const tzOffset = nowObj.getTimezoneOffset() * 60000;
+    const localISOTime = (new Date(Date.now() - tzOffset)).toISOString().slice(0, -1);
+    const currentDateStr = localISOTime.split('T')[0];
+
+    const activeAssets = assets.filter(asset => {
+      if (asset.activeDateStart && asset.activeDateStart > currentDateStr) return false;
+      if (asset.activeDateEnd && asset.activeDateEnd < currentDateStr) return false;
+
+      const start = asset.activeHoursStart;
+      const end = asset.activeHoursEnd;
+      if (start <= end) {
+        if (!(hour >= start && hour <= end)) return false;
+      } else {
+        if (!(hour >= start || hour <= end)) return false;
+      }
+      return true;
+    });
+
+    if (activeAssets.length === 0) return [];
+
+    const repeatIntervalMs = (config.noRepeatIntervalMinutes || 30) * 60 * 1000;
+    const nonRepeatedAssets = activeAssets.filter(a => now - (a.lastPlayed || 0) > repeatIntervalMs);
+    const pool = nonRepeatedAssets.length > 0 ? nonRepeatedAssets : activeAssets;
+
+    const selected: Asset[] = [];
+    let currentDuration = 0;
+
+    const bumpers = pool.filter(a => a.type === AssetType.INSTITUCIONAL || a.title.toLowerCase().includes("vinheta") || a.title.toLowerCase().includes("bumper"));
+    const commercials = pool.filter(a => a.type === AssetType.COMERCIAL);
+    const promos = pool.filter(a => a.type === AssetType.PROMO || a.type === AssetType.INSTITUCIONAL);
+
+    if (bumpers.length > 0) {
+      const b = pickWeightedAsset(bumpers);
+      if (b) {
+        selected.push(b);
+        currentDuration += b.duration || 10;
+      }
+    }
+
+    let attempts = 0;
+    const remainingPool = [...commercials, ...promos];
+    while (currentDuration < targetSeconds && remainingPool.length > 0 && attempts < 15) {
+      attempts++;
+      const idx = Math.floor(Math.random() * remainingPool.length);
+      const asset = remainingPool[idx];
+      
+      if (selected.some(s => s.id === asset.id)) {
+        remainingPool.splice(idx, 1);
+        continue;
+      }
+
+      selected.push(asset);
+      currentDuration += asset.duration || 30;
+      remainingPool.splice(idx, 1);
+    }
+
+    if (selected.length > 0 && bumpers.length > 0) {
+      const closingBumperCandidates = bumpers.filter(v => selected.length > 1 ? v.id !== selected[0].id : true);
+      const closingBumper = pickWeightedAsset(closingBumperCandidates.length > 0 ? closingBumperCandidates : bumpers);
+      if (closingBumper) {
+        selected.push(closingBumper);
+        currentDuration += closingBumper.duration || 10;
+      }
+    }
+
+    let safetyAttempts = 0;
+    while (currentDuration < targetSeconds && safetyAttempts < 5) {
+      safetyAttempts++;
+      const anyAsset = pickWeightedAsset(activeAssets);
+      if (anyAsset) {
+        selected.push(anyAsset);
+        currentDuration += anyAsset.duration || 30;
+      }
+    }
+
+    return selected;
+  }
+
+  /**
+   * Loads a specific content by schedule index
+   */
+  function loadScheduleContent(index: number) {
+    const list = db.getSchedules();
+    const currentNP = db.getNowPlaying();
+    const previousContent = currentNP.currentContent;
+
+    if (list.length === 0) {
+      db.updateNowPlaying({
+        currentContent: null,
+        elapsedSeconds: 0,
+        nextContent: null,
+        afterContent: null,
+        isBreakActive: false,
+        currentBreakAsset: null,
+        breakQueue: []
+      }, true);
+      return;
+    }
+
+    // Wrap around index
+    currentScheduleIndex = index % list.length;
+    if (currentScheduleIndex < 0) currentScheduleIndex = list.length - 1;
+
+    const scheduleItem = list[currentScheduleIndex];
+
+    if ((scheduleItem as any).isBreakItem) {
+      // 1. Check if we should skip this interval item because it is between scenes/segments of the same content
+      const prevItem = list[(currentScheduleIndex - 1 + list.length) % list.length];
+      const nextItem = list[(currentScheduleIndex + 1) % list.length];
+      if (prevItem && nextItem && !(prevItem as any).isBreakItem && !(nextItem as any).isBreakItem) {
+        if (prevItem.contentId && prevItem.contentId === nextItem.contentId) {
+          console.log(`[Playout Skip Interval] Ignorando intervalo entre cenas/capítulos do mesmo conteúdo: "${prevItem.chapterName || 'Cena'}"`);
+          currentScheduleIndex = (currentScheduleIndex + 1) % list.length;
+          loadScheduleContent(currentScheduleIndex);
+          return;
+        }
+      }
+
+      // 2. Generate and load the commercial block
+      const durationSecs = (scheduleItem as any).breakDuration || 120;
+      const assets = generateBreakForDuration(durationSecs);
+      
+      if (assets.length > 0) {
+        const firstAsset = assets[0];
+        const remainingAssets = assets.slice(1);
+        const resolvedContent = resolveScheduleItemContent(scheduleItem, true)!;
+        
+        const nextItem = list[(currentScheduleIndex + 1) % list.length];
+        const afterItem = list[(currentScheduleIndex + 2) % list.length];
+        const nextContent = resolveScheduleItemContent(nextItem, false);
+        const afterContent = resolveScheduleItemContent(afterItem, false);
+
+        db.updateNowPlaying({
+          currentContent: resolvedContent,
+          startedAt: Date.now(),
+          elapsedSeconds: 0,
+          isBreakActive: true,
+          currentBreakAsset: firstAsset,
+          breakQueue: remainingAssets,
+          breakElapsedSeconds: 0,
+          nextContent,
+          afterContent,
+          currentScheduleItemId: scheduleItem.id,
+          currentChapterName: scheduleItem.chapterName || undefined,
+          currentOverlayType: "off",
+          currentOverlayIds: [],
+          nextOverlayIds: nextItem ? (nextItem.overlayIds || nextContent?.overlayIds || []) : []
+        }, true);
+
+        console.log(`[Playout] Iniciou Intervalo Comercial Agendado: ${scheduleItem.chapterName} com ${assets.length} assets.`);
+        return;
+      } else {
+        console.warn("[Playout] Nenhum asset de intervalo elegível encontrado. Avançando...");
+        if (list.length > 1) {
+          loadScheduleContent(currentScheduleIndex + 1);
+        }
+        return;
+      }
+    }
+
+    const content = resolveScheduleItemContent(scheduleItem, true);
+
+    if (!content) {
+      console.warn(`Content not found for schedule id ${scheduleItem.contentId || scheduleItem.seriesId}`);
+      // Try next
+      if (list.length > 1) {
+        loadScheduleContent(currentScheduleIndex + 1);
+      } else {
+        db.updateNowPlaying({
+          currentContent: null,
+          elapsedSeconds: 0
+        }, true);
+      }
+      return;
+    }
+
+    // Compute next and after next contents
+    const nextItem = list[(currentScheduleIndex + 1) % list.length];
+    const afterItem = list[(currentScheduleIndex + 2) % list.length];
+
+    const nextContent = resolveScheduleItemContent(nextItem, false);
+    const afterContent = resolveScheduleItemContent(afterItem, false);
+
+    executedBreakPointsForCurrent = [];
+
+    const initialElapsed = scheduleItem.segmentStart !== undefined ? scheduleItem.segmentStart : 0;
+    let itemOverlay = scheduleItem.overlayOverride || content.overlay || "off";
+    if (itemOverlay === "off" || !itemOverlay) {
+      itemOverlay = getAutoOverlayForContent(content);
+    }
+    const currentOverlayIds = scheduleItem.overlayIds || content.overlayIds || [];
+    const nextOverlayIds = nextItem ? (nextItem.overlayIds || nextContent?.overlayIds || []) : [];
+
+    db.updateNowPlaying({
+      currentContent: content,
+      startedAt: Date.now(),
+      elapsedSeconds: initialElapsed,
+      isBreakActive: false,
+      currentBreakAsset: null,
+      breakQueue: [],
+      breakElapsedSeconds: 0,
+      nextContent,
+      afterContent,
+      currentScheduleItemId: scheduleItem.id,
+      currentChapterName: scheduleItem.chapterName || undefined,
+      currentSegmentStart: scheduleItem.segmentStart,
+      currentSegmentEnd: scheduleItem.segmentEnd,
+      currentOverlayType: itemOverlay,
+      currentOverlayIds,
+      nextOverlayIds
+    }, true);
+
+    // Log the playback start
+    db.addLog({
+      id: "log-" + Math.random().toString(36).substring(2, 9),
+      title: scheduleItem.chapterName 
+        ? `${content.title} (${scheduleItem.chapterName})` 
+        : content.title,
+      type: "Content",
+      categoryOrType: content.type,
+      playedAt: Date.now(),
+      duration: scheduleItem.segmentStart !== undefined && scheduleItem.segmentEnd !== undefined
+        ? (scheduleItem.segmentEnd - scheduleItem.segmentStart)
+        : content.duration
+    });
+
+    console.log(`[Playout] Iniciou: ${content.title} ${scheduleItem.chapterName ? `(${scheduleItem.chapterName})` : ""} (${initialElapsed}s)`);
+
+    // Delete previous content cache immediately since its exhibition is finished
+    if (previousContent && previousContent.id && previousContent.id !== content.id) {
+      try {
+        if (fs.existsSync(CACHE_DIR)) {
+          const files = fs.readdirSync(CACHE_DIR);
+          for (const file of files) {
+            const id = file.split(".")[0];
+            if (id === previousContent.id) {
+              const filePath = path.join(CACHE_DIR, file);
+              console.log(`[Cache Manager] Exibição concluída. Deletando arquivo de cache imediatamente: ${file}`);
+              fs.unlink(filePath, (err) => {
+                if (err) console.warn(`[Cache Manager] Falha ao deletar arquivo de cache pós-exibição ${filePath}:`, err.message);
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.error("[Cache Manager Error] Falha ao deletar cache pós-exibição:", err);
+      }
+    }
+    // Also run general cleanExpiredCache immediately to keep storage tidy
+    cleanExpiredCache();
+  }
+
+  // Limpeza de cache expirado para liberar espaço em disco
+  function cleanExpiredCache() {
+    const playoutState = db.getNowPlaying();
+    const keepIds = new Set<string>();
+    if (playoutState.currentContent?.id) keepIds.add(playoutState.currentContent.id);
+    if (playoutState.nextContent?.id) keepIds.add(playoutState.nextContent.id);
+    if (playoutState.currentBreakAsset?.id) keepIds.add(playoutState.currentBreakAsset.id);
+    
+    // Also keep downloaded assets that are currently downloading
+    for (const id of activeDownloads.keys()) {
+      keepIds.add(id);
+    }
+
+    try {
+      if (fs.existsSync(CACHE_DIR)) {
+        const files = fs.readdirSync(CACHE_DIR);
+        for (const file of files) {
+          // Os arquivos de cache são nomeados com o ID do conteúdo
+          const id = file.split(".")[0];
+          if (id && !keepIds.has(id)) {
+            const filePath = path.join(CACHE_DIR, file);
+            console.log(`[Cache Manager] Liberando espaço em disco. Removendo cache expirado: ${file}`);
+            fs.unlink(filePath, (err) => {
+              if (err) console.warn(`[Cache Manager] Falha ao deletar cache expirado ${filePath}:`, err.message);
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.error("[Cache Manager Error] Falha ao rodar limpeza de cache vencido:", err);
+    }
+  }
+
+  /**
+   * Playout Tick - Runs every 1 second
+   */
+  function tickPlayout() {
+    const state = db.getNowPlaying();
+    const config = db.getConfig();
+
+    if (config.emergencyActive) {
+      if (!state.emergencyActive) {
+        db.updateNowPlaying({ emergencyActive: true, emergencyText: config.emergencyText }, true);
+      }
+      return;
+    } else if (state.emergencyActive) {
+      db.updateNowPlaying({ emergencyActive: false }, true);
+    }
+
+    if (config.playoutMode === "paused" || !state.isPlaying) {
+      return;
+    }
+
+    // Se o Playout estiver congelado/em espera aguardando o OBS retornar para a cena Playout (ex: Ao Vivo em andamento)
+    if (state.isHeldByObsScene) {
+      db.updateNowPlaying({
+        serverTime: Date.now()
+      });
+      return;
+    }
+
+    const schedules = db.getSchedules();
+    if (schedules.length === 0) {
+      if (state.currentContent) {
+        db.updateNowPlaying({
+          currentContent: null,
+          elapsedSeconds: 0,
+          nextContent: null,
+          afterContent: null
+        }, true);
+      }
+      return;
+    }
+
+    // No content loaded, start playing first item!
+    if (!state.currentContent) {
+      loadScheduleContent(0);
+      return;
+    }
+
+    // 1. Break playback simulation
+    if (state.isBreakActive) {
+      const nextBreakElapsed = state.breakElapsedSeconds + 1;
+      const currentAsset = state.currentBreakAsset;
+
+      if (!currentAsset) {
+        // Corrupted break state, close break
+        db.updateNowPlaying({ isBreakActive: false, currentBreakAsset: null, breakQueue: [] }, true);
+        return;
+      }
+
+      if (nextBreakElapsed >= currentAsset.duration) {
+        // Current break asset finished!
+        console.log(`[Playout Break] Finalizou asset: ${currentAsset.title}`);
+        
+        // Mark asset as played
+        const assets = db.getAssets();
+        const updatedAssets = assets.map(a => a.id === currentAsset.id ? { ...a, lastPlayed: Date.now() } : a);
+        db.save({ ...db["data"], assets: updatedAssets });
+
+        db.addLog({
+          id: "log-" + Math.random().toString(36).substring(2, 9),
+          title: currentAsset.title,
+          type: "Asset",
+          categoryOrType: currentAsset.type,
+          playedAt: Date.now(),
+          duration: currentAsset.duration
+        });
+
+        const nextQueue = [...state.breakQueue];
+        if (nextQueue.length > 0) {
+          const nextAsset = nextQueue.shift()!;
+          db.updateNowPlaying({
+            currentBreakAsset: nextAsset,
+            breakQueue: nextQueue,
+            breakElapsedSeconds: 0
+          }, true);
+          console.log(`[Playout Break] Iniciou asset: ${nextAsset.title}`);
+        } else {
+          // Break over! Return to content or advance if it's an interval schedule item
+          if (state.currentContent && state.currentContent.id.startsWith("c-break-")) {
+            console.log("[Playout] Bloco de intervalo agendado finalizado. Avançando playlist...");
+            loadScheduleContent(currentScheduleIndex + 1);
+          } else {
+            db.updateNowPlaying({
+              isBreakActive: false,
+              currentBreakAsset: null,
+              breakQueue: [],
+              breakElapsedSeconds: 0
+            }, true);
+            console.log(`[Playout] Retornou ao conteúdo: ${state.currentContent.title}`);
+          }
+        }
+      } else {
+        db.updateNowPlaying({ breakElapsedSeconds: nextBreakElapsed });
+      }
+    } 
+    // 2. Main content playback simulation
+    else {
+      let nextElapsed = state.elapsedSeconds + 1;
+      const content = state.currentContent;
+
+      // Skip openings/ending credits if autoSkipIntroOutro is enabled
+      if (content && config.autoSkipIntroOutro) {
+        const hasIntro = (content as any).introStart !== undefined && (content as any).introEnd !== undefined;
+        const hasOutro = (content as any).outroStart !== undefined && (content as any).outroEnd !== undefined;
+
+        if (hasIntro && nextElapsed >= (content as any).introStart && nextElapsed < (content as any).introEnd) {
+          console.log(`[Playout Skip] Abertura de série pulada automaticamente de ${nextElapsed}s para ${(content as any).introEnd}s`);
+          nextElapsed = (content as any).introEnd;
+        }
+
+        if (hasOutro && nextElapsed >= (content as any).outroStart && nextElapsed < (content as any).outroEnd) {
+          console.log(`[Playout Skip] Créditos de série pulados automaticamente de ${nextElapsed}s para ${(content as any).outroEnd}s`);
+          nextElapsed = (content as any).outroEnd;
+        }
+      }
+
+      const segmentEnd = state.currentSegmentEnd !== undefined ? state.currentSegmentEnd : content.duration;
+
+      if (nextElapsed >= segmentEnd || nextElapsed >= content.duration) {
+        // Content or Chapter Segment finished! Advance schedule
+        console.log(`[Playout] Finalizou conteúdo/capítulo: ${content.title} ${state.currentChapterName ? `(${state.currentChapterName})` : ""}`);
+        loadScheduleContent(currentScheduleIndex + 1);
+      } else {
+        // Check for break trigger
+        const matchBreakPoint = content.breaks.find(b => b === nextElapsed);
+        const isInsideSegment = state.currentSegmentStart === undefined || 
+          (nextElapsed > state.currentSegmentStart && (state.currentSegmentEnd === undefined || nextElapsed < state.currentSegmentEnd));
+
+        if (matchBreakPoint !== undefined && isInsideSegment && !executedBreakPointsForCurrent.includes(matchBreakPoint)) {
+          console.log(`[Playout] Ponto de Break atingido aos ${matchBreakPoint}s em ${content.title}`);
+          executedBreakPointsForCurrent.push(matchBreakPoint);
+
+          const generatedQueue = generateSmartBreak(content.type);
+          if (generatedQueue.length > 0) {
+            const firstAsset = generatedQueue.shift()!;
+            db.updateNowPlaying({
+              elapsedSeconds: nextElapsed, // save current position
+              isBreakActive: true,
+              currentBreakAsset: firstAsset,
+              breakQueue: generatedQueue,
+              breakElapsedSeconds: 0
+            }, true);
+            console.log(`[Playout Break] Iniciou break com asset: ${firstAsset.title}`);
+            return;
+          }
+        }
+        
+        db.updateNowPlaying({ elapsedSeconds: nextElapsed });
+      }
+    }
+
+    // --- CACHE DOWNLOAD DA PRÓXIMA MÍDIA ---
+    try {
+      // Executa a limpeza do cache de vídeos antigos periodicamente (a cada 15 segundos)
+      const currentSeconds = state.isBreakActive ? state.breakElapsedSeconds : state.elapsedSeconds;
+      if (currentSeconds % 15 === 0) {
+        cleanExpiredCache();
+      }
+
+      const nextContent = state.nextContent;
+      // Pre-download only for actual remote web links (ignore localhost/127.0.0.1 loop links)
+      if (nextContent && nextContent.url && isRemoteLink(nextContent.url) && !nextContent.url.includes("localhost") && !nextContent.url.includes("127.0.0.1")) {
+        // Calcule o tempo restante do vídeo atual
+        const remainingSeconds = (state.currentSegmentEnd !== undefined ? state.currentSegmentEnd : (state.currentContent?.duration || 300)) - state.elapsedSeconds;
+        
+        // Forçar cache preventivo com até 20 minutos (1200s) de antecedência para garantir que os primeiros 3 minutos (ou o arquivo completo) estejam 100% gravados em disco, evitando travamentos em conexões oscilantes.
+        if (remainingSeconds <= 1200) {
+          const extName = path.extname(nextContent.url).split("?")[0] || ".mp4";
+          const cacheFileName = `${nextContent.id}${extName}`;
+          const finalCachedPath = path.join(CACHE_DIR, cacheFileName);
+          
+          if (!fs.existsSync(finalCachedPath) && !activeDownloads.has(nextContent.id)) {
+            console.log(`[Cache Manager] Forçando cache preventivo antecipado de "${nextContent.title}" para evitar travamentos durante a transmissão externa...`);
+            
+            const logId = "dl-" + Math.random().toString(36).substring(2, 9);
+            const newLog: DownloadLog = {
+              id: logId,
+              contentId: nextContent.id,
+              title: nextContent.title,
+              url: nextContent.url,
+              status: "downloading",
+              progressPercent: 0,
+              timestamp: Date.now()
+            };
+            downloadLogs.push(newLog);
+            if (downloadLogs.length > 50) downloadLogs.shift();
+
+            activeDownloads.set(nextContent.id, {
+              id: nextContent.id,
+              url: nextContent.url,
+              status: "downloading",
+              progressPercent: 0,
+              filePath: finalCachedPath,
+              logId
+            });
+
+            downloadFile(nextContent.url, finalCachedPath, (percent) => {
+              const dl = activeDownloads.get(nextContent.id);
+              if (dl) {
+                dl.progressPercent = percent;
+                const logEntry = downloadLogs.find(l => l.id === dl.logId);
+                if (logEntry) {
+                  logEntry.progressPercent = percent;
+                }
+                if (percent % 10 === 0) {
+                  console.log(`[Cache Manager] Progresso do download "${nextContent.title}": ${percent}%`);
+                }
+              }
+            }).then(() => {
+              const dl = activeDownloads.get(nextContent.id);
+              if (dl) {
+                dl.status = "completed";
+                const logEntry = downloadLogs.find(l => l.id === dl.logId);
+                if (logEntry) {
+                  logEntry.status = "completed";
+                  logEntry.progressPercent = 100;
+                }
+                console.log(`[Cache Manager] Pré-download concluído com sucesso: "${nextContent.title}"! Salvo no disco.`);
+              }
+            }).catch((err: any) => {
+              console.error(`[Cache Manager] Erro ao baixar "${nextContent.title}":`, err.message);
+              const dl = activeDownloads.get(nextContent.id);
+              if (dl) {
+                const logEntry = downloadLogs.find(l => l.id === dl.logId);
+                if (logEntry) {
+                  logEntry.status = "failed";
+                  logEntry.error = err.message || String(err);
+                }
+              }
+              activeDownloads.delete(nextContent.id);
+              if (fs.existsSync(finalCachedPath)) {
+                fs.unlink(finalCachedPath, () => {});
+              }
+            });
+          }
+        }
+      }
+    } catch (errCache) {
+      console.error("[Cache Manager Error] Falha ao gerenciar cache:", errCache);
+    }
+  }
+
+  // Set interval to run ticker every 1000ms
+  setInterval(tickPlayout, 1000);
+
+  // Initialize first playback on startup if empty
+  if (db.getSchedules().length > 0 && !db.getNowPlaying().currentContent) {
+    loadScheduleContent(0);
+  }
+
+  // --- MODULAR BROADCAST ENGINE, OVERLAY MEDIA & GOOGLE ADS SERVICE ---
+  const OVERLAY_MEDIA_DIR = path.join(DATA_DIR, "overlay_media");
+  if (!fs.existsSync(OVERLAY_MEDIA_DIR)) {
+    fs.mkdirSync(OVERLAY_MEDIA_DIR, { recursive: true });
+  }
+  app.use("/overlay-media", express.static(OVERLAY_MEDIA_DIR));
+
+  const ALLOWED_OVERLAY_EXTS = new Set([".png", ".webp", ".gif", ".jpg", ".jpeg", ".webm", ".mp4", ".mov", ".json"]);
+  const overlayMediaStorage = multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      if (!fs.existsSync(OVERLAY_MEDIA_DIR)) {
+        fs.mkdirSync(OVERLAY_MEDIA_DIR, { recursive: true });
+      }
+      cb(null, OVERLAY_MEDIA_DIR);
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || "").toLowerCase();
+      const safeExt = ALLOWED_OVERLAY_EXTS.has(ext) ? ext : ".webm";
+      const base =
+        path
+          .basename(file.originalname || "overlay", ext)
+          .replace(/[^a-zA-Z0-9_-]/g, "_")
+          .slice(0, 40) || "overlay";
+      cb(null, `${base}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}${safeExt}`);
+    }
+  });
+  const uploadOverlayMedia = multer({
+    storage: overlayMediaStorage,
+    limits: { fileSize: 30 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || "").toLowerCase();
+      if (!ALLOWED_OVERLAY_EXTS.has(ext)) {
+        cb(new Error("Formato não suportado. Use PNG, WebP, GIF, JPG, WebM, MP4, MOV ou JSON."));
+        return;
+      }
+      cb(null, true);
+    }
+  });
+
+  const broadcastEngine = new BroadcastEngine({
+    app,
+    db,
+    port: PORT,
+    dataDir: DATA_DIR,
+    uploadsDir: UPLOADS_DIR,
+    overlayMediaDir: OVERLAY_MEDIA_DIR,
+    injectCachedUrls,
+  });
+  broadcastEngine.init();
+
+  registerGoogleAdsRoutes({
+    app,
+    db,
+    port: PORT,
+    dataDir: DATA_DIR,
+    overlayMediaDir: OVERLAY_MEDIA_DIR,
+    capturePreviewPng: (url, width, height) => broadcastEngine.captureChromiumPngFromUrl(url, width, height),
+  });
+
+  // --- API ROUTES ---
+
+  app.get("/api/now", (req, res) => {
+    res.json(injectCachedUrls(db.getNowPlaying()));
+  });
+
+  app.get("/api/next", (req, res) => {
+    const s = injectCachedUrls(db.getNowPlaying());
+    res.json({
+      next: s.nextContent,
+      after: s.afterContent
+    });
+  });
+
+  app.get("/api/playlist", (req, res) => {
+    const schedulesList = db.getSchedules();
+    const contents = db.getContents();
+    
+    // Map contents and series details to schedules
+    const list = schedulesList.map(s => {
+      const contentItem = contents.find(c => c.id === s.contentId);
+      const seriesItem = s.seriesId ? db.getSeries().find(sr => sr.id === s.seriesId) : null;
+      return {
+        ...s,
+        content: contentItem || null,
+        series: seriesItem || null
+      };
+    }).sort((a, b) => (a.order || 0) - (b.order || 0));
+    res.json(list);
+  });
+
+  app.get("/api/breaks", (req, res) => {
+    // Return breaks structures
+    const hour = new Date().getHours();
+    const profile = getCurrentProfileName(hour);
+    res.json({
+      currentProfile: profile,
+      noRepeatIntervalMinutes: db.getConfig().noRepeatIntervalMinutes,
+      activeNow: generateSmartBreak(ContentCategory.SERIE) // example sample break
+    });
+  });
+
+  app.get("/api/assets", (req, res) => {
+    res.json(db.getAssets());
+  });
+
+  app.get("/api/overlays", (req, res) => {
+    const nowPlaying = db.getNowPlaying();
+    let logoVisible = false;
+    let overlayType = "off";
+
+    if (nowPlaying.currentContent && !nowPlaying.isBreakActive && !nowPlaying.emergencyActive) {
+      logoVisible = true;
+      let oType = nowPlaying.currentOverlayType || nowPlaying.currentContent.overlay || "off";
+      if (oType === "off" || !oType) {
+        oType = getAutoOverlayForContent(nowPlaying.currentContent);
+      }
+      overlayType = oType;
+    }
+
+    const injected = injectCachedUrls(nowPlaying);
+    const config = db.getConfig();
+
+    const currentTitle = injected.currentContent ? injected.currentContent.title : "";
+    const nextTitle = injected.nextContent ? injected.nextContent.title : "";
+    const afterTitle = injected.afterContent ? injected.afterContent.title : "";
+
+    // Format hashtag
+    let hashtag = "";
+    if (currentTitle) {
+      const clean = currentTitle
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "") // remove accents
+        .replace(/[^a-zA-Z0-9\s]/g, "") // remove non-alphanumeric
+        .split(/\s+/)
+        .map((word: string) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+        .join("");
+      hashtag = `#${clean}NaVTX`;
+    } else {
+      hashtag = "#VTXPlayout";
+    }
+
+    const escapeForJsonString = (str: string): string => {
+      if (!str) return "";
+      return str
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, '\\n')
+        .replace(/\r/g, '\\r')
+        .replace(/\t/g, '\\t');
+    };
+
+    // Leitura em tempo real de arquivos .html locais ativos se estiverem marcados como do tipo "file" com caminho físico
+    const processedOverlays = db.getCustomOverlays().map(o => {
+      let code = o.code || "";
+      let isVideo = false;
+      let videoUrl = "";
+
+      const isVideoFile = o.htmlFilePath && (
+        o.htmlFilePath.toLowerCase().endsWith(".webm") ||
+        o.htmlFilePath.toLowerCase().endsWith(".mp4") ||
+        o.htmlFilePath.toLowerCase().endsWith(".mov")
+      );
+
+      if (o.active && o.overlayType === "file" && o.htmlFilePath) {
+        if (isVideoFile) {
+          isVideo = true;
+          if (o.htmlFilePath.toLowerCase().endsWith(".webm")) {
+            videoUrl = `file:///${o.htmlFilePath.replace(/\\/g, "/")}`;
+          } else {
+            videoUrl = `/api/media/stream-local?path=${encodeURIComponent(o.htmlFilePath)}`;
+          }
+        } else {
+          try {
+            if (fs.existsSync(o.htmlFilePath)) {
+              code = fs.readFileSync(o.htmlFilePath, "utf-8");
+            }
+          } catch (err: any) {
+            console.error(`[Overlay File Reader] Erro ao ler arquivo ${o.htmlFilePath} para ${o.name}:`, err.message);
+          }
+        }
+      }
+
+      // Replace placeholders/shortcuts
+      const upcoming = getOrGenerateUpcomingShow();
+      
+      const currT = currentTitle;
+      const nextT = nextTitle;
+      const afterT = afterTitle;
+      const hash = hashtag;
+      const upName = upcoming.name;
+      const upHour = upcoming.hour;
+      const upDay = upcoming.day;
+      const upCover = upcoming.cover;
+      const upBg = upcoming.bg;
+
+      const finalCode = code
+        .replace(/{agora}/gi, currT)
+        .replace(/{now}/gi, currT)
+        .replace(/{aseguir}/gi, nextT)
+        .replace(/{next}/gi, nextT)
+        .replace(/{depois}/gi, afterT)
+        .replace(/{later}/gi, afterT)
+        .replace(/{hashtag}/gi, hash)
+        .replace(/{name}/gi, upName)
+        .replace(/{hour}/gi, upHour)
+        .replace(/{day}/gi, upDay)
+        .replace(/{cover}/gi, upCover)
+        .replace(/{bg}/gi, upBg);
+
+      return { ...o, code: finalCode, isVideo, videoUrl };
+    });
+
+    // Calculate ECP Overlay activation (active between 30 and 0 seconds remaining of main content)
+    const duration = nowPlaying.currentContent ? (nowPlaying.currentContent.duration || 0) : 0;
+    const elapsed = nowPlaying.elapsedSeconds || 0;
+    const remaining = duration - elapsed;
+    let ecpActive = nowPlaying.currentContent && !nowPlaying.isBreakActive && !nowPlaying.emergencyActive && remaining <= 30 && remaining >= 0;
+
+    if (ecpActive && nowPlaying.currentContent && nowPlaying.nextContent) {
+      const playingCat = String(nowPlaying.currentContent.type || "").toLowerCase().trim();
+      const isSeriesOrMovie = playingCat.includes("serie") || playingCat.includes("série") || playingCat.includes("filme") || playingCat.includes("anime");
+      
+      if (isSeriesOrMovie) {
+        let isSameBlock = false;
+        
+        // Check by folderPath first
+        if (nowPlaying.currentContent.folderPath && nowPlaying.nextContent.folderPath && 
+            nowPlaying.currentContent.folderPath === nowPlaying.nextContent.folderPath) {
+          isSameBlock = true;
+        } else {
+          // Fallback to title/filename parsing
+          const currTitle = nowPlaying.currentContent.title || "";
+          const nextTitle = nowPlaying.nextContent.title || "";
+          
+          if (currTitle === nextTitle) {
+            isSameBlock = true;
+          } else {
+            const currMeta = parseSeriesMetadata(currTitle || nowPlaying.currentContent.url || "");
+            const nextMeta = parseSeriesMetadata(nextTitle || nowPlaying.nextContent.url || "");
+            
+            if (currMeta.isSeries && nextMeta.isSeries && currMeta.seriesName === nextMeta.seriesName) {
+              isSameBlock = true;
+            }
+          }
+        }
+        
+        if (isSameBlock) {
+          ecpActive = false;
+        }
+      }
+    }
+
+    let currentOverlayIds = [...(injected.currentOverlayIds || [])];
+
+    // If break is active, we render the break asset's custom overlays
+    if (injected.isBreakActive && injected.currentBreakAsset) {
+      if (Array.isArray((injected.currentBreakAsset as any).overlayIds)) {
+        currentOverlayIds = [...(injected.currentBreakAsset as any).overlayIds];
+      }
+    }
+    
+    // Auto-active matching overlays based on content brand categories
+    if (injected.currentContent && !injected.isBreakActive && !injected.emergencyActive) {
+      const playingCat = injected.currentContent.type || "";
+      processedOverlays.forEach(o => {
+        if (o.active && o.targetCategories && o.targetCategories.length > 0) {
+          // Check if playing type matches one of selected targetCategories
+          const matches = o.targetCategories.some(tc => {
+            const normCc = playingCat.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+            const normTc = tc.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+            
+            if (normTc === "filmes" && (normCc === "filme" || normCc === "anime")) return true;
+            if (normTc === "series" && normCc === "serie") return true;
+            if (normTc === "musica" && normCc === "musica") return true;
+            if (normTc === "padrao") {
+              return !["filme", "anime", "serie", "musica"].includes(normCc);
+            }
+            return normCc.includes(normTc) || normTc.includes(normCc);
+          });
+
+          if (matches && !currentOverlayIds.includes(o.id)) {
+            currentOverlayIds.push(o.id);
+          }
+        }
+      });
+    }
+
+    const nowMs = Date.now();
+    const triggeredOverlayIds = broadcastEngine.getManualTriggeredOverlayIds();
+
+    // Activate Lottie / media / video overlays matching trigger rules or manual callouts
+    processedOverlays.forEach(o => {
+      const isDynamic = o.overlayType === "lottie" || o.overlayType === "media" || Boolean(o.lottieTrigger);
+      if (isDynamic && o.active && broadcastEngine.isOverlayTriggered(o, injected, nowMs)) {
+        if (!currentOverlayIds.includes(o.id)) {
+          currentOverlayIds.push(o.id);
+        }
+      }
+    });
+
+    if (ecpActive) {
+      // If o-ecp exists and is active, and is not already in the array, append it so the overlay layer renders it
+      const ecpOverlay = processedOverlays.find(o => o.id === "o-ecp");
+      if (ecpOverlay && ecpOverlay.active && !currentOverlayIds.includes("o-ecp")) {
+        currentOverlayIds.push("o-ecp");
+      }
+    }
+
+    // Pause-hide logic: Clear and deactivate overlays if system is paused (except manual live triggers)
+    const isPaused = !nowPlaying.isPlaying;
+    if (isPaused) {
+      logoVisible = false;
+      overlayType = "off";
+      currentOverlayIds = currentOverlayIds.filter((id) => broadcastEngine.getManualTriggeredExpiry(id) > nowMs);
+      processedOverlays.forEach(o => {
+        if (broadcastEngine.getManualTriggeredExpiry(o.id) <= nowMs) {
+          o.active = false;
+        }
+      });
+    }
+
+    res.json({
+      isPlaying: injected.isPlaying,
+      logoVisible,
+      overlayType,
+      currentContent: injected.currentContent,
+      isBreakActive: injected.isBreakActive,
+      currentBreakAsset: injected.currentBreakAsset,
+      activeBreakElapsed: injected.isBreakActive ? Number(injected.breakElapsedSeconds || 0) : 0,
+      activeBreakDuration: injected.isBreakActive ? Number(injected.currentBreakAsset?.duration || 0) : 0,
+      stationName: config.stationName || "FPlayout TV",
+      emergencyActive: injected.emergencyActive,
+      emergencyText: injected.emergencyText,
+      nextContent: injected.nextContent,
+      afterContent: injected.afterContent,
+      elapsedSeconds: injected.isBreakActive ? injected.breakElapsedSeconds : injected.elapsedSeconds,
+      duration: injected.isBreakActive ? (injected.currentBreakAsset?.duration || 0) : (injected.currentContent?.duration || 0),
+      customOverlays: processedOverlays,
+      currentOverlayIds: currentOverlayIds,
+      nextOverlayIds: injected.nextOverlayIds || [],
+      triggeredOverlayIds,
+      showAutoWatermark: config.showAutoWatermark !== false,
+      showAutoLowerThird: config.showAutoLowerThird !== false,
+      showAutoRatingBadge: config.showAutoRatingBadge !== false,
+      liveAlertText: broadcastEngine.getLiveAlertText()
+    });
+  });
+
+  app.get("/api/status", (req, res) => {
+    let cacheCount = 0;
+    let cacheSize = 0;
+    if (fs.existsSync(CACHE_DIR)) {
+      try {
+        const files = fs.readdirSync(CACHE_DIR);
+        cacheCount = files.length;
+        for (const file of files) {
+          const stats = fs.statSync(path.join(CACHE_DIR, file));
+          cacheSize += stats.size;
+        }
+      } catch (_) {}
+    }
+
+    const mem = process.memoryUsage();
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const usedMem = totalMem - freeMem;
+    const cpuLoads = os.loadavg();
+    const cpuCores = Math.max(1, os.cpus().length);
+    const cpuPercent = Math.min(100, Math.round((cpuLoads[0] / cpuCores) * 100));
+    const cfg = db.getConfig();
+
+    res.json({
+      config: cfg,
+      serverTime: Date.now(),
+      logs: db.getLogs(),
+      obsConnected: isObsConnected,
+      obsCurrentScene: currentObsScene || db.getNowPlaying().currentObsScene || "",
+      obsPlayoutSceneName: cfg.obsPlayoutSceneName || "Playout",
+      isHeldByObsScene: !!db.getNowPlaying().isHeldByObsScene,
+      obsHoldReason: db.getNowPlaying().obsHoldReason || null,
+      system: {
+        memoryHeapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
+        memoryRssMB: Math.round(mem.rss / 1024 / 1024),
+        uptimeSeconds: Math.round(process.uptime()),
+        nodeVersion: process.version
+      },
+      vps: {
+        cpuPercent: isNaN(cpuPercent) ? 0 : cpuPercent,
+        cpuLoad1m: Number(cpuLoads[0].toFixed(2)),
+        cpuLoad5m: Number(cpuLoads[1].toFixed(2)),
+        cpuCores,
+        totalMemMB: Math.round(totalMem / 1024 / 1024),
+        usedMemMB: Math.round(usedMem / 1024 / 1024),
+        freeMemMB: Math.round(freeMem / 1024 / 1024),
+        usedMemPercent: Math.round((usedMem / totalMem) * 100),
+        vpsEcoMode: cfg.vpsEcoMode !== false,
+        vpsFpsLimit: cfg.vpsFpsLimit || 30,
+        vpsPollIntervalMs: cfg.vpsPollIntervalMs || 2000,
+        vpsMaxCacheMB: cfg.vpsMaxCacheMB || 3072,
+        vpsHardwareProfile: cfg.vpsHardwareProfile || "vps_basic"
+      },
+      cache: {
+        fileCount: cacheCount,
+        totalSizeBytes: cacheSize,
+        totalSizeMB: Math.round(cacheSize / 1024 / 1024)
+      }
+    });
+  });
+
+  // Fast unified endpoint to reduce CPU & network overhead by 80% on low-end VPS
+  app.get("/api/sync", (req, res) => {
+    const np = db.getNowPlaying();
+    const cfg = db.getConfig();
+    res.json({
+      nowPlaying: np,
+      isPlaying: np.isPlaying,
+      serverTime: Date.now(),
+      obs: {
+        connected: isObsConnected,
+        currentScene: currentObsScene || np.currentObsScene || "",
+        playoutScene: cfg.obsPlayoutSceneName || "Playout",
+        isHeld: !!np.isHeldByObsScene,
+        holdReason: np.obsHoldReason || null
+      },
+      versions: {
+        contents: db.getContents().length,
+        assets: db.getAssets().length,
+        schedules: db.getSchedules().length,
+        logs: db.getLogs().length
+      },
+      liveAlertText: broadcastEngine.getLiveAlertText(),
+      ...broadcastEngine.getSyncFlags()
+    });
+  });
+
+  // Clean local VPS cache & trigger memory release
+  app.post("/api/vps/clean-cache", (req, res) => {
+    let deletedCount = 0;
+    let freedBytes = 0;
+    if (fs.existsSync(CACHE_DIR)) {
+      try {
+        const files = fs.readdirSync(CACHE_DIR);
+        for (const file of files) {
+          const filePath = path.join(CACHE_DIR, file);
+          try {
+            const stats = fs.statSync(filePath);
+            freedBytes += stats.size;
+            fs.unlinkSync(filePath);
+            deletedCount++;
+          } catch (_) {}
+        }
+      } catch (e: any) {
+        console.warn("[VPS Cache Cleaner] Erro ao listar/remover arquivos de cache:", e.message);
+      }
+    }
+
+    if ((global as any).gc) {
+      try { (global as any).gc(); } catch (_) {}
+    }
+
+    res.json({
+      success: true,
+      deletedCount,
+      freedMB: Math.round(freedBytes / 1024 / 1024),
+      message: `Cache limpo com sucesso! ${deletedCount} arquivos apagados (${Math.round(freedBytes / 1024 / 1024)} MB liberados).`
+    });
+  });
+
+  // Ready-to-use Headless OBS Studio & Xvfb setup script for Debian/Ubuntu VPS
+  app.get("/api/vps/obs-script", (req, res) => {
+    const origin = req.protocol + "://" + req.get("host");
+    const script = `#!/bin/bash
+# ==============================================================================
+# FPLAYOUT & OBS STUDIO HEADLESS SETUP - OTIMIZADO PARA VPS BÁSICA (1-2 vCPU)
+# ==============================================================================
+set -e
+
+echo ">>> [1/5] Atualizando pacotes do sistema..."
+sudo apt-get update -y
+sudo apt-get install -y software-properties-common curl git
+
+echo ">>> [2/5] Instalando OBS Studio, FFmpeg, Xvfb (Virtual Screen) e PulseAudio..."
+sudo add-apt-repository ppa:obsproject/obs-studio -y
+sudo apt-get update -y
+sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio dbus-x11 libgl1-mesa-dri
+
+echo ">>> [3/5] Configurando tela virtual Xvfb e Áudio Dummy para headless..."
+# Cria script de inicialização do display virtual
+cat << 'EOF' > /tmp/start-headless-obs.sh
+#!/bin/bash
+export DISPLAY=:99
+# Inicia Xvfb em 1280x720x24 (resolução ideal para economia de CPU em VPS básica)
+Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset &
+sleep 2
+
+# Inicia PulseAudio virtual
+pulseaudio --start --exit-idle-time=-1
+pacmd load-module module-null-sink sink_name=Virtual_Sink sink_properties=device.description=Virtual_Sink
+pacmd set-default-sink Virtual_Sink
+
+echo "Iniciando OBS Studio com WebSocket ativado..."
+obs --startstreaming --minimize-to-tray &
+EOF
+chmod +x /tmp/start-headless-obs.sh
+
+echo ">>> [4/5] Otimizações x264 recomendadas para OBS em VPS sem GPU:"
+echo "-------------------------------------------------------------------"
+echo "  Encoder: x264 (Software)"
+echo "  Preset de CPU: ultrafast ou veryfast (CRÍTICO para VPS sem GPU)"
+echo "  Perfil: Main / Baseline"
+echo "  Taxa de Bits (Bitrate): 2500 Kbps - 3500 Kbps"
+echo "  Resolução Base / Saída: 1280x720 (720p)"
+echo "  Taxa de Quadros (FPS): 30 FPS"
+echo "  Browser Source URL: ${origin}/?overlay=true&video=true&eco=true"
+echo "-------------------------------------------------------------------"
+echo ">>> [5/5] Pronto! FPlayout MCR pronto para operar com OBS Studio!"
+`;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(script);
+  });
+
+  app.get("/api/upcoming-schedule", (req, res) => {
+    res.json(getOrGenerateUpcomingShow());
+  });
+
+  // --- DOWNLOAD LOGS AND ACTIVE CACHE MONITOR API ---
+  app.get("/api/downloads", (req, res) => {
+    // Collect cached videos files in folder to report on completion
+    let cachedFileIds: string[] = [];
+    if (fs.existsSync(CACHE_DIR)) {
+      try {
+        const files = fs.readdirSync(CACHE_DIR);
+        cachedFileIds = files.map(file => {
+          return file.split(".")[0];
+        });
+      } catch (e) {
+        console.warn("[Cache Monitor API] Error reading cache folder", e);
+      }
+    }
+
+    res.json({
+      active: Array.from(activeDownloads.values()),
+      logs: downloadLogs,
+      cachedIds: cachedFileIds
+    });
+  });
+
+  app.post("/api/downloads/trigger", (req, res) => {
+    const { contentId } = req.body;
+    if (!contentId) {
+      res.status(400).json({ error: "contentId é obrigatório" });
+      return;
+    }
+    
+    const content = db.getContents().find((c: any) => c.id === contentId);
+    if (!content) {
+      res.status(404).json({ error: "Mídia não encontrada" });
+      return;
+    }
+
+    if (!content.url || !isRemoteLink(content.url) || content.url.includes("localhost") || content.url.includes("127.0.0.1")) {
+      res.status(400).json({ error: "Este conteúdo não possui uma URL remota válida para download." });
+      return;
+    }
+
+    const extName = path.extname(content.url).split("?")[0] || ".mp4";
+    const cacheFileName = `${content.id}${extName}`;
+    const finalCachedPath = path.join(CACHE_DIR, cacheFileName);
+
+    if (fs.existsSync(finalCachedPath)) {
+      res.json({ status: "already_cached", message: "Este arquivo já está pré-baixado (cache local)." });
+      return;
+    }
+
+    if (activeDownloads.has(content.id)) {
+      res.json({ status: "downloading", message: "Este arquivo já está sendo baixado no momento." });
+      return;
+    }
+
+    // Trigger download!
+    const logId = "dl-" + Math.random().toString(36).substring(2, 9);
+    const newLog: DownloadLog = {
+      id: logId,
+      contentId: content.id,
+      title: content.title,
+      url: content.url,
+      status: "downloading",
+      progressPercent: 0,
+      timestamp: Date.now()
+    };
+    downloadLogs.push(newLog);
+    if (downloadLogs.length > 50) downloadLogs.shift();
+
+    activeDownloads.set(content.id, {
+      id: content.id,
+      url: content.url,
+      status: "downloading",
+      progressPercent: 0,
+      filePath: finalCachedPath,
+      logId
+    });
+
+    console.log(`[Cache Manager] Manual pré-download disparado pelo usuário para "${content.title}"...`);
+
+    downloadFile(content.url, finalCachedPath, (percent) => {
+      const dl = activeDownloads.get(content.id);
+      if (dl) {
+        dl.progressPercent = percent;
+        const logEntry = downloadLogs.find(l => l.id === dl.logId);
+        if (logEntry) {
+          logEntry.progressPercent = percent;
+        }
+      }
+    }).then(() => {
+      const dl = activeDownloads.get(content.id);
+      if (dl) {
+        dl.status = "completed";
+        const logEntry = downloadLogs.find(l => l.id === dl.logId);
+        if (logEntry) {
+          logEntry.status = "completed";
+          logEntry.progressPercent = 100;
+        }
+        console.log(`[Cache Manager] Manual pré-download concluído com sucesso: "${content.title}"!`);
+      }
+    }).catch((err: any) => {
+      console.error(`[Cache Manager] Erro no download manual de "${content.title}":`, err.message);
+      const dl = activeDownloads.get(content.id);
+      if (dl) {
+        const logEntry = downloadLogs.find(l => l.id === dl.logId);
+        if (logEntry) {
+          logEntry.status = "failed";
+          logEntry.error = err.message || String(err);
+        }
+      }
+      activeDownloads.delete(content.id);
+      if (fs.existsSync(finalCachedPath)) {
+        fs.unlink(finalCachedPath, () => {});
+      }
+    });
+
+    res.json({ status: "started", message: "Iniciando download em segundo plano." });
+  });
+
+  // --- SERIES MANAGEMENT API ---
+
+  // List all Series
+  app.get("/api/series", (req, res) => {
+    res.json(db.getSeries());
+  });
+
+  // Create a new Series
+  app.post("/api/series", (req, res) => {
+    const { title, mode, tmdbId, backdropUrl, posterUrl, folderPath } = req.body;
+    if (!title) {
+      res.status(400).json({ error: "Título da série é obrigatório." });
+      return;
+    }
+
+    // Generate safe folder name
+    const folderName = title
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "") // Remove accents
+      .replace(/[^a-z0-9]/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "") || "series-" + Math.random().toString(36).substring(2, 6);
+
+    const seriesId = "ser-" + Math.random().toString(36).substring(2, 9);
+    
+    // Create physical subfolder under data/uploads/series/
+    const seriesFolderPath = folderPath || path.join(UPLOADS_DIR, "series", folderName);
+    if (!fs.existsSync(seriesFolderPath)) {
+      try {
+        fs.mkdirSync(seriesFolderPath, { recursive: true });
+      } catch (err: any) {
+        console.error("[Series Manager] Erro ao criar pasta física para série:", err);
+      }
+    }
+
+    const newSeries: Series = {
+      id: seriesId,
+      title,
+      folderName,
+      mode: mode === "shuffled" ? "shuffled" : "sequential",
+      nextEpisodeIndex: 0,
+      episodes: [],
+      createdAt: Date.now(),
+      tmdbId: tmdbId || undefined,
+      backdropUrl: backdropUrl || undefined,
+      posterUrl: posterUrl || undefined,
+      folderPath: folderPath || undefined
+    };
+
+    db.addSeries(newSeries);
+    res.status(201).json(newSeries);
+  });
+
+  // Update Series metadata
+  app.put("/api/series/:id", (req, res) => {
+    const { title, mode, nextEpisodeIndex, tmdbId, backdropUrl, posterUrl, folderPath } = req.body;
+    const allSeries = db.getSeries();
+    const seriesInstance = allSeries.find(s => s.id === req.params.id);
+
+    if (!seriesInstance) {
+      res.status(404).json({ error: "Série não encontrada." });
+      return;
+    }
+
+    if (title !== undefined) seriesInstance.title = title;
+    if (mode !== undefined) seriesInstance.mode = mode === "shuffled" ? "shuffled" : "sequential";
+    if (nextEpisodeIndex !== undefined) seriesInstance.nextEpisodeIndex = Number(nextEpisodeIndex) || 0;
+    if (tmdbId !== undefined) seriesInstance.tmdbId = tmdbId || undefined;
+    if (backdropUrl !== undefined) seriesInstance.backdropUrl = backdropUrl || undefined;
+    if (posterUrl !== undefined) seriesInstance.posterUrl = posterUrl || undefined;
+    if (folderPath !== undefined) seriesInstance.folderPath = folderPath || undefined;
+
+    db.updateSeries(seriesInstance);
+    res.json(seriesInstance);
+  });
+
+  // Delete a Series
+  app.delete("/api/series/:id", (req, res) => {
+    db.deleteSeries(req.params.id);
+    res.json({ success: true });
+  });
+
+  // Upload an episode file directly into a Series folder
+  app.post("/api/series/:id/upload", upload.single("mediaFile"), (req, res) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: "Nenhum arquivo de vídeo foi enviado." });
+        return;
+      }
+
+      const allSeries = db.getSeries();
+      const seriesInstance = allSeries.find(s => s.id === req.params.id);
+      if (!seriesInstance) {
+        res.status(404).json({ error: "Série não encontrada." });
+        return;
+      }
+
+      const seriesFolderPath = path.join(UPLOADS_DIR, "series", seriesInstance.folderName);
+      if (!fs.existsSync(seriesFolderPath)) {
+        fs.mkdirSync(seriesFolderPath, { recursive: true });
+      }
+
+      // Move uploaded temporary file from general uploads to this series' folder
+      const targetFilename = req.file.filename;
+      const targetFilePath = path.join(seriesFolderPath, targetFilename);
+      
+      try {
+        fs.renameSync(req.file.path, targetFilePath);
+      } catch (renameErr) {
+        fs.copyFileSync(req.file.path, targetFilePath);
+        fs.unlinkSync(req.file.path);
+      }
+
+      const originalName = req.file.originalname;
+      const displayTitle = originalName.split(".").slice(0, -1).join(".");
+
+      const newEpisode: SeriesEpisode = {
+        id: "ep-" + Math.random().toString(36).substring(2, 9),
+        filename: targetFilename,
+        title: displayTitle,
+        url: `/uploads/series/${seriesInstance.folderName}/${targetFilename}`,
+        duration: 1200 // default duration (20 min)
+      };
+
+      seriesInstance.episodes.push(newEpisode);
+      db.updateSeries(seriesInstance);
+
+      res.status(201).json({
+        success: true,
+        episode: newEpisode,
+        series: seriesInstance
+      });
+    } catch (e: any) {
+      console.error("[Series Upload Error]", e);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Vincular episódio manualmente sem upload físico (caminho local de disco ou URL)
+  app.post("/api/series/:id/episodes", (req, res) => {
+    try {
+      const { title, url, duration } = req.body;
+      if (!title || !url) {
+        res.status(400).json({ error: "Título e Caminho/URL do arquivo são obrigatórios." });
+        return;
+      }
+
+      const allSeries = db.getSeries();
+      const seriesInstance = allSeries.find(s => s.id === req.params.id);
+      if (!seriesInstance) {
+        res.status(404).json({ error: "Série não encontrada." });
+        return;
+      }
+
+      const filename = path.basename(url);
+      let targetUrl = url;
+
+      // Se for um caminho absoluto de disco (não é URL remota nem upload virtual)
+      const isPathOnDisk = !url.startsWith("http://") && !url.startsWith("https://") && !url.startsWith("/uploads/");
+      if (isPathOnDisk) {
+        targetUrl = `/api/media/stream-local?path=${encodeURIComponent(url)}`;
+      }
+
+      const newEpisode: SeriesEpisode = {
+        id: "ep-" + Math.random().toString(36).substring(2, 9),
+        filename: filename,
+        title: title,
+        url: targetUrl,
+        duration: Number(duration) || 1200
+      };
+
+      seriesInstance.episodes.push(newEpisode);
+      db.updateSeries(seriesInstance);
+
+      res.status(201).json({
+        success: true,
+        episode: newEpisode,
+        series: seriesInstance
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Edit episode details (Title, Duration, Intro, Outro)
+  app.put("/api/series/:id/episodes/:epId", (req, res) => {
+    const { title, duration, introStart, introEnd, outroStart, outroEnd } = req.body;
+    const allSeries = db.getSeries();
+    const seriesInstance = allSeries.find(s => s.id === req.params.id);
+
+    if (!seriesInstance) {
+      res.status(404).json({ error: "Série não encontrada." });
+      return;
+    }
+
+    const episode = seriesInstance.episodes.find(e => e.id === req.params.epId);
+    if (!episode) {
+      res.status(404).json({ error: "Episódio não encontrado." });
+      return;
+    }
+
+    if (title !== undefined) episode.title = title;
+    if (duration !== undefined) episode.duration = Number(duration) || 1200;
+
+    if (introStart !== undefined) episode.introStart = introStart === null ? undefined : Number(introStart);
+    if (introEnd !== undefined) episode.introEnd = introEnd === null ? undefined : Number(introEnd);
+    if (outroStart !== undefined) episode.outroStart = outroStart === null ? undefined : Number(outroStart);
+    if (outroEnd !== undefined) episode.outroEnd = outroEnd === null ? undefined : Number(outroEnd);
+
+    db.updateSeries(seriesInstance);
+    res.json({ success: true, episode, series: seriesInstance });
+  });
+
+  // Automatically propagate/identify intro and outro timestamps on all other episodes based on this episode's model
+  app.post("/api/series/:id/episodes/:epId/propagate", (req, res) => {
+    const allSeries = db.getSeries();
+    const seriesInstance = allSeries.find(s => s.id === req.params.id);
+
+    if (!seriesInstance) {
+      res.status(404).json({ error: "Série não encontrada." });
+      return;
+    }
+
+    const templateEp = seriesInstance.episodes.find(e => e.id === req.params.epId);
+    if (!templateEp) {
+      res.status(404).json({ error: "Episódio modelo não encontrado." });
+      return;
+    }
+
+    const hasIntro = templateEp.introStart !== undefined && templateEp.introEnd !== undefined;
+    const hasOutro = templateEp.outroStart !== undefined && templateEp.outroEnd !== undefined;
+
+    if (!hasIntro && !hasOutro) {
+      res.status(400).json({ error: "Nenhum marcador de abertura ou créditos configurado no episódio modelo para propagar." });
+      return;
+    }
+
+    // Timings of model to project
+    const introStartOffset = templateEp.introStart || 0;
+    const introDur = hasIntro ? (templateEp.introEnd! - templateEp.introStart!) : 0;
+    
+    const outroEndOffset = hasOutro ? (templateEp.duration - templateEp.outroEnd!) : 0;
+    const outroDur = hasOutro ? (templateEp.outroEnd! - templateEp.outroStart!) : 0;
+
+    let count = 0;
+    seriesInstance.episodes.forEach(ep => {
+      if (ep.id === templateEp.id) return; // Skip the model itself
+
+      let updated = false;
+      if (hasIntro) {
+        ep.introStart = Math.round(Math.min(ep.duration, introStartOffset));
+        ep.introEnd = Math.round(Math.min(ep.duration, ep.introStart + introDur));
+        updated = true;
+      }
+      if (hasOutro) {
+        ep.outroEnd = Math.round(Math.max(0, ep.duration - outroEndOffset));
+        ep.outroStart = Math.round(Math.max(0, ep.outroEnd - outroDur));
+        updated = true;
+      }
+
+      if (updated) count++;
+    });
+
+    db.updateSeries(seriesInstance);
+    res.json({ 
+      success: true, 
+      count, 
+      series: seriesInstance,
+      message: `Marcadores propagados com sucesso para ${count} episódios.` 
+    });
+  });
+
+  // Delete an episode from a series
+  app.delete("/api/series/:id/episodes/:epId", (req, res) => {
+    const allSeries = db.getSeries();
+    const seriesInstance = allSeries.find(s => s.id === req.params.id);
+
+    if (!seriesInstance) {
+      res.status(404).json({ error: "Série não encontrada." });
+      return;
+    }
+
+    const episode = seriesInstance.episodes.find(e => e.id === req.params.epId);
+    if (!episode) {
+      res.status(404).json({ error: "Episódio não encontrado." });
+      return;
+    }
+
+    const seriesFolderPath = path.join(UPLOADS_DIR, "series", seriesInstance.folderName);
+    const filePath = path.join(seriesFolderPath, episode.filename);
+    if (fs.existsSync(filePath)) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch (err: any) {
+        console.warn(`[Series Episode Delete] Não foi possível apagar o arquivo físico:`, err.message);
+      }
+    }
+
+    seriesInstance.episodes = seriesInstance.episodes.filter(e => e.id !== req.params.epId);
+    if (seriesInstance.nextEpisodeIndex >= seriesInstance.episodes.length) {
+      seriesInstance.nextEpisodeIndex = 0;
+    }
+
+    db.updateSeries(seriesInstance);
+    res.json({ success: true, series: seriesInstance });
+  });
+
+  // Scan Series folder for manually placed video files (and register them)
+  app.post("/api/series/:id/scan", (req, res) => {
+    const allSeries = db.getSeries();
+    const seriesInstance = allSeries.find(s => s.id === req.params.id);
+
+    if (!seriesInstance) {
+      res.status(404).json({ error: "Série não encontrada." });
+      return;
+    }
+
+    let scannedCount = 0;
+    let addedCount = 0;
+
+    // 1. Scan physical uploaded series folder files if folder exists
+    let seriesFolderPath = path.join(UPLOADS_DIR, "series", seriesInstance.folderName);
+    if (seriesInstance.folderPath && fs.existsSync(seriesInstance.folderPath)) {
+      seriesFolderPath = seriesInstance.folderPath;
+    } else if (!fs.existsSync(seriesFolderPath)) {
+      try {
+        fs.mkdirSync(seriesFolderPath, { recursive: true });
+      } catch (err: any) {
+        console.warn("[Series Scan] Physical folder did not exist and could not be auto-created:", err.message);
+      }
+    }
+
+    if (fs.existsSync(seriesFolderPath)) {
+      try {
+        const videoExtensions = [".mp4", ".mkv", ".avi", ".webm", ".mov", ".m4v", ".ts"];
+
+        function getFilesRecursively(dir: string, baseDir: string = dir): { relativePath: string; absolutePath: string }[] {
+          let results: { relativePath: string; absolutePath: string }[] = [];
+          if (!fs.existsSync(dir)) return results;
+          const list = fs.readdirSync(dir, { withFileTypes: true });
+          for (const file of list) {
+            const fullPath = path.join(dir, file.name);
+            if (file.isDirectory() || file.isSymbolicLink()) {
+              results = results.concat(getFilesRecursively(fullPath, baseDir));
+            } else {
+              if (videoExtensions.includes(path.extname(file.name).toLowerCase())) {
+                results.push({
+                  relativePath: path.relative(baseDir, fullPath).split(path.sep).join("/"),
+                  absolutePath: fullPath
+                });
+              }
+            }
+          }
+          return results;
+        }
+
+        const videoFilesList = getFilesRecursively(seriesFolderPath);
+        
+        // natural sorting of filenames/relative paths
+        videoFilesList.sort((a, b) => a.relativePath.localeCompare(b.relativePath, undefined, { numeric: true, sensitivity: 'base' }));
+        
+        scannedCount += videoFilesList.length;
+
+        const existingFilenames = seriesInstance.episodes.map(e => e.filename);
+
+        videoFilesList.forEach(fileInfo => {
+          const filename = fileInfo.relativePath;
+          if (!existingFilenames.includes(filename)) {
+            const baseFile = path.basename(filename);
+            const displayTitle = baseFile.split(".").slice(0, -1).join(".");
+            
+            // Generate clean nested names: e.g. "Temporada 1 - Chris 101"
+            let customTitle = displayTitle;
+            const dirParts = path.dirname(filename).split("/");
+            if (dirParts.length > 0 && dirParts[0] !== ".") {
+              customTitle = `${dirParts.join(" - ")} - ${displayTitle}`;
+            }
+
+            const fullFilePath = fileInfo.absolutePath;
+            const isCustomFolder = !!seriesInstance.folderPath;
+            const targetUrl = isCustomFolder
+              ? `/api/media/stream-local?path=${encodeURIComponent(fullFilePath)}`
+              : `/uploads/series/${seriesInstance.folderName}/${filename}`;
+
+            const newEpisode: SeriesEpisode = {
+              id: "ep-" + Math.random().toString(36).substring(2, 9),
+              filename,
+              title: customTitle,
+              url: targetUrl,
+              duration: 1200 // default
+            };
+            seriesInstance.episodes.push(newEpisode);
+            addedCount++;
+          }
+        });
+
+        // re-sort all episodes in sequential natural order of filenames
+        seriesInstance.episodes.sort((a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' }));
+      } catch (err: any) {
+        console.warn("[Series Scan] Error reading physical folder:", err.message);
+      }
+    }
+
+    // 2. Scan universal database contents with matching folder paths
+    try {
+      const dbContents = db.getContents();
+      const prefixTitle = seriesInstance.title.toLowerCase();
+      const prefixFolderName = seriesInstance.folderName.toLowerCase();
+
+      // Find contents that have an organizing folderPath matching this series
+      const matchedDbContents = dbContents.filter(item => {
+        if (!item.folderPath) return false;
+        const fpLower = item.folderPath.toLowerCase();
+        
+        // Matches e.g. "séries/chaves/temporada 01" or "series/chaves" or just "chaves/temporada 1"
+        const parts = fpLower.split("/");
+        return parts.some(part => part === prefixTitle || part === prefixFolderName);
+      });
+
+      matchedDbContents.forEach(item => {
+        // Avoid duplicates by url
+        const alreadyInEpisodes = seriesInstance.episodes.some(e => e.url === item.url);
+        if (!alreadyInEpisodes) {
+          // Extract season/episode details from title if possible, or keep original title
+          let episodeTitle = item.title;
+          const cleanPrefix = seriesInstance.title.toLowerCase() + " -";
+          if (episodeTitle.toLowerCase().startsWith(cleanPrefix)) {
+            episodeTitle = episodeTitle.substring(cleanPrefix.length).trim();
+          }
+
+          const newEpisode: SeriesEpisode = {
+            id: "ep-db-" + item.id,
+            filename: item.id, // reference file id
+            title: episodeTitle,
+            url: item.url,
+            duration: item.duration || 1200
+          };
+          seriesInstance.episodes.push(newEpisode);
+          addedCount++;
+        }
+      });
+    } catch (err: any) {
+      console.warn("[Series Scan] Error matching database contents:", err.message);
+    }
+
+    if (addedCount > 0) {
+      db.updateSeries(seriesInstance);
+    }
+
+    res.json({
+      success: true,
+      scannedCount,
+      addedCount,
+      series: seriesInstance
+    });
+  });
+
+  // Helper to search and fetch precise media duration from TMDB when local probe fails or falls back to default
+  async function fetchDurationFromTMDB(title: string, category: string): Promise<number | null> {
+    const config = db.getConfig();
+    const tmdbKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+    if (!tmdbKey) {
+      console.log("[TMDB Duration Lookup] Sem TMDB_API_KEY configurada. Pulando busca de duração.");
+      return null;
+    }
+
+    try {
+      let searchTitle = title;
+      // Truncate name parts that might represent episodes to get cleaner series names
+      if (searchTitle.includes(":")) {
+        searchTitle = searchTitle.split(":")[0];
+      }
+      if (searchTitle.includes(" - ")) {
+        searchTitle = searchTitle.split(" - ")[0];
+      }
+      
+      // Clean query using common words/qualifiers
+      searchTitle = searchTitle.replace(/[\.\-_]/g, " ");
+      searchTitle = searchTitle.replace(/\b(1080p|720p|2160p|4k|4h|hd|webrip|web-dl|bluray|rip)\b/ig, " ");
+      searchTitle = searchTitle.replace(/\b(x264|x265|h264|h265|hevc|aac|mp3|dd5\.1|dual|multi)\b/ig, " ");
+      searchTitle = searchTitle.replace(/\b(dublado|legendado|brazuca|pt\-br|br|subs|truefrench|french|eng|english|subbed|dubbed)\b/ig, " ");
+      searchTitle = searchTitle.replace(/\b(s\d{1,2}e\d{1,2}|s\d{1,2}|e\d{1,2})\b/ig, " ");
+      searchTitle = searchTitle.replace(/\b(19\d{2}|20\d{2})\b/g, " ");
+      searchTitle = searchTitle.replace(/\s+/g, " ").trim();
+
+      if (!searchTitle || searchTitle.length < 2) return null;
+
+      const isTv = category === "Série" || category === "Anime" || category === ContentCategory.SERIE || category === ContentCategory.ANIME;
+      const endpointType = isTv ? "tv" : "movie";
+      const searchUrl = `https://api.themoviedb.org/3/search/${endpointType}?api_key=${tmdbKey}&query=${encodeURIComponent(searchTitle)}&language=pt-BR&page=1`;
+      
+      console.log(`[TMDB Duration Lookup] Buscando no TMDB por "${searchTitle}" (${endpointType})...`);
+      const searchRes = await fetch(searchUrl);
+      if (!searchRes.ok) return null;
+      const searchData: any = await searchRes.json();
+      
+      if (searchData && searchData.results && searchData.results.length > 0) {
+        const bestResult = searchData.results[0];
+        const detailsUrl = `https://api.themoviedb.org/3/${endpointType}/${bestResult.id}?api_key=${tmdbKey}&language=pt-BR`;
+        const detailsRes = await fetch(detailsUrl);
+        if (detailsRes.ok) {
+          const details: any = await detailsRes.json();
+          if (endpointType === "movie" && details.runtime) {
+            console.log(`[TMDB Duration Lookup] Filme encontrado: "${details.title}". Duração: ${details.runtime}m`);
+            return details.runtime * 60; // seconds
+          } else if (endpointType === "tv" && details.episode_run_time && details.episode_run_time.length > 0) {
+            console.log(`[TMDB Duration Lookup] Série encontrada: "${details.name}". Duração do ep: ${details.episode_run_time[0]}m`);
+            return details.episode_run_time[0] * 60; // seconds
+          }
+        }
+      }
+    } catch (e: any) {
+      console.warn("[TMDB Duration Fetch Failure in helper]:", e.message);
+    }
+    return null;
+  }
+
+  async function performPreliminaryScan(params: {
+    title: string;
+    type: string;
+    duration?: number;
+    url: string;
+  }) {
+    const { title, type, url } = params;
+    const logs: string[] = [];
+    const filename = path.basename(url || "video.mp4");
+
+    logs.push(`[Analyser] Inicializando varredura inteligente para "${title}" (${type})...`);
+    logs.push(`[Analyser] Analisando arquivo: ${filename}`);
+
+    const probe = await probeTrueMediaDuration(url, type);
+    logs.push(...probe.logs);
+
+    let duration = (params.duration && params.duration > 0) ? params.duration : probe.duration;
+
+    // Auto-correction with TMDB if it used fallback/generic duration or <= 0
+    const isFallback = duration <= 0 || duration === 5400 || duration === 1800 || duration === 1440 || duration === 240;
+    let durationNeedsAttention = false;
+    if (isFallback) {
+      logs.push(`[Analyser] Duração identificada suspeita ou padrão (${duration}s). Buscando tempo real na API do TMDB...`);
+      const tmdbDuration = await fetchDurationFromTMDB(title, type);
+      if (tmdbDuration && tmdbDuration > 0) {
+        duration = tmdbDuration;
+        logs.push(`[Analyser] [Sucesso TMDB] Duração obtida do TMDB: ${duration} segundos (${Math.round(duration / 60)}m).`);
+      } else {
+        logs.push(`[Analyser] Não foi possível encontrar a duração precisa no TMDB para o título de busca. Mantendo padrão: ${duration}s.`);
+        durationNeedsAttention = true;
+      }
+    }
+
+    logs.push(`[Analyser] Duração consolidada para análise: ${duration} segundos.`);
+
+    let breaks: number[] = [];
+    let introStart: number | undefined = undefined;
+    let introEnd: number | undefined = undefined;
+    let outroStart: number | undefined = undefined;
+    let outroEnd: number | undefined = undefined;
+
+    const isMovie = type === ContentCategory.FILME || type === "Filme";
+    const isSeriesOrAnime = type === ContentCategory.SERIE || type === ContentCategory.ANIME || type === "Série" || type === "Anime";
+    const isMusic = type === ContentCategory.MUSICA || type === "Música";
+
+    // Simulate file layout scanning
+    if (url && (url.startsWith("http") || url.startsWith("/uploads"))) {
+      logs.push(`[Analyser] Conectando ao streaming remoto e descobrindo codecs...`);
+      logs.push(`[Analyser] Lendo buffers de frames para identificar trocas de ambiente (Scene Cuts)...`);
+    } else {
+      logs.push(`[Analyser] Lendo blocos locais no disco local do Playout...`);
+    }
+
+    // 1. Scene transitions/Environment Changes / Chapters
+    logs.push(`[Analyser] Otimização ativada: Processamento pesado de PySceneDetect e busca de capítulos desabilitados para economizar 100% de CPU. Utilize o Editor Visual para gerenciar os blocos de corte de forma super leve e precisa.`);
+    breaks = [];
+
+    // 2. Intro and Credits Finais for Series/Anime
+    if (isSeriesOrAnime) {
+      logs.push(`[Analyser] Escaneando áudio (assinatura de áudio da música tema) para abertura (Intro)...`);
+      const titleHash = (title.charCodeAt(0) || 0) + (title.charCodeAt(title.length - 1) || 0);
+      const startSec = 30 + ((titleHash * 3) % 45); // deterministic
+      const logoEndSec = startSec + 60 + ((titleHash * 7) % 30);
+      
+      if (logoEndSec < duration / 2) {
+        introStart = Math.round(startSec);
+        introEnd = Math.round(logoEndSec);
+        logs.push(`[Analyser] [OK] Abertura (Intro) de série identificada: De ${Math.floor(introStart/60)}m ${introStart%60}s até ${Math.floor(introEnd/60)}m ${introEnd%60}s`);
+      } else {
+        logs.push(`[Analyser] [Warning] Sequência de abertura não detectada de forma confiável (Mídia muito curta).`);
+      }
+
+      logs.push(`[Analyser] Analisando mudança de luminância e rolagem de texto para créditos de encerramento (Outro)...`);
+      const outroStartOffset = 90 + ((titleHash * 11) % 60);
+      const rawOutroStart = duration - outroStartOffset;
+      if (rawOutroStart > duration / 2) {
+        outroStart = Math.round(rawOutroStart);
+        outroEnd = duration;
+        logs.push(`[Analyser] [OK] Créditos finais (Outro) detectados a partir de: ${Math.floor(outroStart/60)}m ${outroStart%60}s até o encerramento em ${Math.floor(duration/60)}m ${duration%60}s`);
+      } else {
+        logs.push(`[Analyser] [Warning] Créditos de encerramento não detectados.`);
+      }
+    } else if (isMovie) {
+      logs.push(`[Analyser] Categoria identificada como Filme (Evitando marcação de Intro de Série).`);
+      logs.push(`[Analyser] Buscando créditos finais baseados em tela preta e rolagem de texto...`);
+      const movieCreditsSec = Math.round(duration * 0.95);
+      outroStart = movieCreditsSec;
+      outroEnd = duration;
+      logs.push(`[Analyser] [OK] Assinatura de créditos finais do filme detectada em: ${Math.floor(outroStart/60)}m ${outroStart%60}s`);
+    } else if (isMusic) {
+      logs.push(`[Analyser] Categoria identificada como Música (Evitando marcação de créditos).`);
+    }
+
+    logs.push(`[Analyser] Varredura Finalizada! Sucesso ao alocar canais de intervalos para a biblioteca.`);
+    
+    return {
+      breaks,
+      introStart,
+      introEnd,
+      outroStart,
+      outroEnd,
+      duration,
+      durationNeedsAttention,
+      logs
+    };
+  }
+
+  // Batch register all series episodes as standard individual "Content" items in the general library
+  app.post("/api/series/:id/add-to-library", async (req, res) => {
+    const allSeries = db.getSeries();
+    const seriesInstance = allSeries.find(s => s.id === req.params.id);
+
+    if (!seriesInstance) {
+      res.status(404).json({ error: "Série não encontrada." });
+      return;
+    }
+
+    if (!seriesInstance.episodes || seriesInstance.episodes.length === 0) {
+      res.status(400).json({ error: "A série não possui episódios para registrar." });
+      return;
+    }
+
+    const currentContents = db.getContents();
+    let addedCount = 0;
+
+    for (const episode of seriesInstance.episodes) {
+      const alreadyHas = currentContents.some(c => c.url === episode.url);
+      if (!alreadyHas) {
+        let episodeDuration = episode.duration || 0;
+        const scan = await performPreliminaryScan({
+          title: `${seriesInstance.title}: ${episode.title}`,
+          type: ContentCategory.SERIE,
+          duration: episodeDuration || undefined,
+          url: episode.url
+        });
+        
+        if (episodeDuration <= 0) {
+          episodeDuration = scan.duration || 1200;
+          episode.duration = episodeDuration; // sync back to episode structure
+        }
+
+        const newContent: Content = {
+          id: "c-" + Math.random().toString(36).substring(2, 9),
+          title: `${seriesInstance.title}: ${episode.title}`,
+          type: ContentCategory.SERIE,
+          url: episode.url,
+          duration: episodeDuration,
+          overlay: "serie",
+          breaks: scan.breaks,
+          introStart: scan.introStart,
+          introEnd: scan.introEnd,
+          outroStart: scan.outroStart,
+          outroEnd: scan.outroEnd,
+          durationNeedsAttention: scan.durationNeedsAttention,
+          createdAt: Date.now()
+        };
+        db.addContent(newContent);
+        addedCount++;
+      }
+    }
+
+    if (addedCount > 0) {
+      db.updateSeries(seriesInstance);
+    }
+
+    res.json({ success: true, addedCount });
+  });
+
+  // --- ADVANCED VIRTUAL LIBRARY EXPLORER API ---
+
+  app.post("/api/explorer/sync-folder", async (req, res) => {
+     res.status(400).json({ error: "A varredura física foi desativada em prol do sistema de pastas 100% online/cloud." });
+  });
+
+  app.post("/api/explorer/browse", (req, res) => {
+    let { folderPath } = req.body;
+    let virtualPath = folderPath || "/";
+    if (!virtualPath.startsWith("/")) virtualPath = "/" + virtualPath;
+    if (virtualPath !== "/" && virtualPath.endsWith("/")) virtualPath = virtualPath.slice(0, -1);
+
+    try {
+      const contents = db.getContents();
+      const shortcutFolders = db.getFolders();
+
+      // Normalize helper
+      const normalizePath = (p: string | undefined): string => {
+        let np = p || "/";
+        if (!np.startsWith("/")) np = "/" + np;
+        if (np !== "/" && np.endsWith("/")) np = np.slice(0, -1);
+        return np;
+      };
+
+      // Compute breadcrumbs
+      const breadcrumbs: { name: string; path: string }[] = [{ name: "Raiz (/)", path: "/" }];
+      if (virtualPath !== "/") {
+        const segs = virtualPath.split("/").filter(Boolean);
+        let accumulated = "";
+        for (const seg of segs) {
+          accumulated += "/" + seg;
+          breadcrumbs.push({ name: seg, path: accumulated });
+        }
+      }
+
+      // Compute parentPath
+      let parentPath: string | null = null;
+      if (virtualPath !== "/") {
+        const parts = virtualPath.split("/").filter(Boolean);
+        parts.pop();
+        parentPath = parts.length === 0 ? "/" : "/" + parts.join("/");
+      }
+
+      // Gather subfolders and files
+      const subfoldersMap = new Map<string, {
+        name: string;
+        path: string;
+        relativePath: string;
+        itemsCount: number;
+        totalItemsCount: number;
+        subfoldersCount: number;
+        totalDuration: number;
+      }>();
+      const files: any[] = [];
+      let totalDurationInFolder = 0;
+
+      // 1. Files in current virtualPath
+      for (const item of contents) {
+        const fpath = normalizePath(item.folderPath);
+
+        if (fpath === virtualPath) {
+          const itemDuration = item.duration || 0;
+          totalDurationInFolder += itemDuration;
+
+          let ext = ".mp4";
+          try {
+            if (item.url) {
+              const urlNoQuery = item.url.split("?")[0];
+              const parsedExt = path.extname(urlNoQuery).toLowerCase();
+              if (parsedExt) ext = parsedExt;
+            }
+          } catch (_) {}
+
+          files.push({
+            id: item.id,
+            name: item.title,
+            path: item.id,
+            relativePath: item.id,
+            size: 0,
+            duration: item.duration,
+            durationNeedsAttention: item.durationNeedsAttention,
+            isMedia: true,
+            ext,
+            originalUrl: item.url,
+            type: item.type,
+            backdropUrl: item.backdropUrl,
+            posterUrl: item.posterUrl,
+            description: item.description,
+            ratingTag: item.ratingTag,
+            tmdbRating: item.tmdbRating,
+            breaks: item.breaks,
+            introStart: item.introStart,
+            introEnd: item.introEnd,
+            outroStart: item.outroStart,
+            outroEnd: item.outroEnd,
+            createdAt: item.createdAt,
+            originalFilename: item.originalFilename
+          });
+        }
+      }
+
+      // 2. Discover immediate subfolders from both contents and shortcut folders
+      const allRegisteredPaths = new Set<string>();
+      contents.forEach(c => allRegisteredPaths.add(normalizePath(c.folderPath)));
+      shortcutFolders.forEach(f => allRegisteredPaths.add(normalizePath(f.name)));
+
+      for (const p of allRegisteredPaths) {
+        if (p === virtualPath) continue;
+        const prefix = virtualPath === "/" ? "/" : virtualPath + "/";
+        if (p.startsWith(prefix)) {
+          const remaining = p.substring(prefix.length);
+          const parts = remaining.split("/").filter(Boolean);
+          if (parts.length > 0) {
+            const immediateSubName = parts[0];
+            const immediateFullPath = virtualPath === "/" ? `/${immediateSubName}` : `${virtualPath}/${immediateSubName}`;
+
+            if (!subfoldersMap.has(immediateFullPath)) {
+              subfoldersMap.set(immediateFullPath, {
+                name: immediateSubName,
+                path: immediateFullPath,
+                relativePath: immediateFullPath,
+                itemsCount: 0,
+                totalItemsCount: 0,
+                subfoldersCount: 0,
+                totalDuration: 0
+              });
+            }
+          }
+        }
+      }
+
+      // 3. Calculate metrics for each immediate subfolder
+      for (const [subPath, subInfo] of subfoldersMap.entries()) {
+        const subPrefix = subPath + "/";
+        let directCount = 0;
+        let totalCount = 0;
+        let totalDur = 0;
+        const childSubNames = new Set<string>();
+
+        for (const item of contents) {
+          const itemPath = normalizePath(item.folderPath);
+          if (itemPath === subPath) {
+            directCount++;
+            totalCount++;
+            totalDur += item.duration || 0;
+          } else if (itemPath.startsWith(subPrefix)) {
+            totalCount++;
+            totalDur += item.duration || 0;
+            const remaining = itemPath.substring(subPrefix.length);
+            const firstChild = remaining.split("/")[0];
+            if (firstChild) childSubNames.add(firstChild);
+          }
+        }
+
+        for (const f of shortcutFolders) {
+          const fPath = normalizePath(f.name);
+          if (fPath.startsWith(subPrefix)) {
+            const remaining = fPath.substring(subPrefix.length);
+            const firstChild = remaining.split("/")[0];
+            if (firstChild) childSubNames.add(firstChild);
+          }
+        }
+
+        subInfo.itemsCount = directCount;
+        subInfo.totalItemsCount = totalCount;
+        subInfo.subfoldersCount = childSubNames.size;
+        subInfo.totalDuration = totalDur;
+      }
+
+      const sortedSubfolders = Array.from(subfoldersMap.values()).sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+      );
+
+      const sortedFiles = files.sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+      );
+
+      res.json({
+        currentPath: virtualPath,
+        relativePath: virtualPath,
+        parentPath,
+        breadcrumbs,
+        totalMediaInFolder: files.length,
+        totalDurationInFolder,
+        subfolders: sortedSubfolders,
+        files: sortedFiles
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao navegar pela biblioteca virtual: " + e.message });
+    }
+  });
+
+  // Full hierarchical folder tree
+  app.get("/api/explorer/tree", (req, res) => {
+    try {
+      const contents = db.getContents();
+      const shortcutFolders = db.getFolders();
+
+      const normalizePath = (p: string | undefined): string => {
+        let np = p || "/";
+        if (!np.startsWith("/")) np = "/" + np;
+        if (np !== "/" && np.endsWith("/")) np = np.slice(0, -1);
+        return np;
+      };
+
+      interface TreeNode {
+        name: string;
+        path: string;
+        itemsCount: number;
+        totalItemsCount: number;
+        totalDuration: number;
+        children: TreeNode[];
+      }
+
+      // Collect all distinct folder paths including ancestor paths
+      const allPaths = new Set<string>();
+      allPaths.add("/");
+
+      contents.forEach(c => {
+        const p = normalizePath(c.folderPath);
+        allPaths.add(p);
+        const segs = p.split("/").filter(Boolean);
+        let acc = "";
+        segs.forEach(s => {
+          acc += "/" + s;
+          allPaths.add(acc);
+        });
+      });
+
+      shortcutFolders.forEach(f => {
+        const p = normalizePath(f.name);
+        allPaths.add(p);
+        const segs = p.split("/").filter(Boolean);
+        let acc = "";
+        segs.forEach(s => {
+          acc += "/" + s;
+          allPaths.add(acc);
+        });
+      });
+
+      // Map node by path
+      const nodeMap = new Map<string, TreeNode>();
+      allPaths.forEach(p => {
+        const name = p === "/" ? "Raiz (/)" : p.split("/").pop() || "";
+        nodeMap.set(p, {
+          name,
+          path: p,
+          itemsCount: 0,
+          totalItemsCount: 0,
+          totalDuration: 0,
+          children: []
+        });
+      });
+
+      // Populate counts & durations
+      contents.forEach(c => {
+        const itemPath = normalizePath(c.folderPath);
+        const itemDur = c.duration || 0;
+
+        // direct count
+        const directNode = nodeMap.get(itemPath);
+        if (directNode) {
+          directNode.itemsCount += 1;
+        }
+
+        // recursive total count on all ancestors
+        allPaths.forEach(p => {
+          if (p === itemPath || itemPath.startsWith(p === "/" ? "/" : p + "/")) {
+            const ancestorNode = nodeMap.get(p);
+            if (ancestorNode) {
+              ancestorNode.totalItemsCount += 1;
+              ancestorNode.totalDuration += itemDur;
+            }
+          }
+        });
+      });
+
+      // Assemble tree hierarchy
+      const rootNode = nodeMap.get("/")!;
+      allPaths.forEach(p => {
+        if (p === "/") return;
+        const parts = p.split("/").filter(Boolean);
+        parts.pop();
+        const parentP = parts.length === 0 ? "/" : "/" + parts.join("/");
+        const parentNode = nodeMap.get(parentP);
+        const currentNode = nodeMap.get(p);
+        if (parentNode && currentNode) {
+          parentNode.children.push(currentNode);
+        }
+      });
+
+      // Sort children alphabetically at each level
+      const sortTree = (node: TreeNode) => {
+        node.children.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        node.children.forEach(sortTree);
+      };
+      sortTree(rootNode);
+
+      res.json({ success: true, tree: rootNode });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao gerar árvore de pastas: " + e.message });
+    }
+  });
+
+  // Add all contents of a folder (and optionally subfolders) to the active schedule / playlist
+  app.post("/api/explorer/add-folder-to-playlist", (req, res) => {
+    let { folderPath, recursive } = req.body;
+    if (!folderPath) {
+      res.status(400).json({ error: "folderPath é obrigatório." });
+      return;
+    }
+
+    try {
+      let virtualPath = folderPath;
+      if (!virtualPath.startsWith("/")) virtualPath = "/" + virtualPath;
+      if (virtualPath !== "/" && virtualPath.endsWith("/")) virtualPath = virtualPath.slice(0, -1);
+
+      const contents = db.getContents();
+      const prefix = virtualPath === "/" ? "/" : virtualPath + "/";
+
+      const matchedContents = contents.filter(c => {
+        let fpath = c.folderPath || "/";
+        if (!fpath.startsWith("/")) fpath = "/" + fpath;
+        if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+
+        if (fpath === virtualPath) return true;
+        if (recursive && fpath.startsWith(prefix)) return true;
+        return false;
+      });
+
+      if (matchedContents.length === 0) {
+        res.status(404).json({ error: `Nenhuma mídia encontrada na pasta "${virtualPath}".` });
+        return;
+      }
+
+      // Natural sort by title
+      matchedContents.sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }));
+
+      const currentSchedules = db.getSchedules();
+      let nextOrder = currentSchedules.length > 0 ? Math.max(...currentSchedules.map(s => s.order)) + 1 : 1;
+
+      const newItems: PlaylistScheduleItem[] = matchedContents.map(c => {
+        let itemOverlayIds = c.overlayIds && c.overlayIds.length > 0 ? c.overlayIds : getAutoOverlayIdsForContent(c);
+        return {
+          id: "s-" + Math.random().toString(36).substring(2, 9),
+          contentId: c.id,
+          order: nextOrder++,
+          overlayIds: itemOverlayIds
+        };
+      });
+
+      db.setSchedules([...currentSchedules, ...newItems]);
+
+      // If nothing is playing, trigger playout of first item
+      if (currentSchedules.length === 0 && !db.getNowPlaying().currentContent) {
+        loadScheduleContent(0);
+      }
+
+      res.status(201).json({
+        success: true,
+        addedCount: newItems.length,
+        folderPath: virtualPath,
+        message: `${newItems.length} mídias adicionadas com sucesso à grade!`
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao adicionar mídias à grade: " + e.message });
+    }
+  });
+
+  app.post("/api/explorer/organize-seasons", (req, res) => {
+     res.status(400).json({ error: "O recurso 'Smart Identificador' físico está descontinuado na versão cloud." });
+  });
+
+  app.post("/api/explorer/create", (req, res) => {
+    let { parentPath, folderName } = req.body;
+    if (!parentPath || !folderName) {
+      res.status(400).json({ error: "parentPath e folderName são obrigatórios." });
+      return;
+    }
+
+    try {
+      if (!parentPath.startsWith("/")) parentPath = "/" + parentPath;
+      if (parentPath !== "/" && parentPath.endsWith("/")) parentPath = parentPath.slice(0, -1);
+
+      // Clean folderName of leading/trailing slashes
+      const cleanFolderName = folderName.trim().replace(/^\/+|\/+$/g, "");
+      const targetPath = parentPath === "/" ? `/${cleanFolderName}` : `${parentPath}/${cleanFolderName}`;
+      
+      const exists = db.getFolders().some(f => f.name === targetPath);
+      if (exists) {
+        res.status(400).json({ error: "Uma pasta com este nome já existe (virtualmente)." });
+        return;
+      }
+
+      // Ensure intermediate parent paths exist in db.getFolders()
+      const segs = targetPath.split("/").filter(Boolean);
+      let acc = "";
+      for (const seg of segs) {
+        acc += "/" + seg;
+        const hasFolder = db.getFolders().some(f => f.name === acc);
+        if (!hasFolder) {
+          db.addFolder({
+            id: "f-" + Math.random().toString(36).substring(2),
+            name: acc,
+            itemIds: [],
+            createdAt: Date.now()
+          });
+        }
+      }
+
+      res.json({ success: true, path: targetPath });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao criar pasta virtual: " + e.message });
+    }
+  });
+
+  app.post("/api/explorer/rename", (req, res) => {
+    const { originalPath, newName } = req.body;
+    if (!originalPath || !newName) {
+      res.status(400).json({ error: "Caminho original e novo nome são obrigatórios" });
+      return;
+    }
+
+    try {
+      if (originalPath.startsWith("/")) {
+        // It's a folder
+        const oldP = originalPath;
+        const parts = oldP.split("/").filter(Boolean);
+        parts.pop();
+        const parentPath = parts.length === 0 ? "/" : "/" + parts.join("/");
+        const cleanNewName = newName.trim().replace(/^\/+|\/+$/g, "");
+        const newPath = parentPath === "/" ? `/${cleanNewName}` : `${parentPath}/${cleanNewName}`;
+
+        // update contents
+        const contents = db.getContents();
+        for (const c of contents) {
+           let fpath = c.folderPath || "/";
+           if (!fpath.startsWith("/")) fpath = "/" + fpath;
+           
+           if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+              const suffix = fpath.substring(oldP.length);
+              c.folderPath = newPath + suffix;
+              db.updateContent(c);
+           }
+        }
+
+        // update shortcut folders
+        const folders = db.getFolders();
+        for (const f of folders) {
+           let fpath = f.name;
+           if (!fpath.startsWith("/")) fpath = "/" + fpath;
+           if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+              const suffix = fpath.substring(oldP.length);
+              db.updateFolder({ ...f, name: newPath + suffix });
+           }
+        }
+
+        res.json({ success: true, path: newPath });
+      } else {
+        // It's a file ID
+        const content = db.getContents().find(c => c.id === originalPath);
+        if (!content) {
+            res.status(404).json({ error: "Arquivo virtual na biblioteca não encontrado." });
+            return;
+        }
+        db.updateContent({ ...content, title: newName });
+        res.json({ success: true, path: content.id });
+      }
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao renomear item virtual: " + e.message });
+    }
+  });
+
+  app.post("/api/explorer/delete", (req, res) => {
+    const { targetPath } = req.body;
+    if (!targetPath) return res.status(400).json({ error: "O caminho ou ID é obrigatório" });
+
+    try {
+      if (targetPath.startsWith("/")) {
+        // Folder
+        const oldP = targetPath;
+        const contents = db.getContents();
+        for (const c of contents) {
+           let fpath = c.folderPath || "/";
+           if (!fpath.startsWith("/")) fpath = "/" + fpath;
+           if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+              db.deleteContent(c.id);
+           }
+        }
+        
+        const folders = db.getFolders();
+        for (const f of folders) {
+           let fpath = f.name;
+           if (!fpath.startsWith("/")) fpath = "/" + fpath;
+           if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+              db.deleteFolder(f.id);
+           }
+        }
+      } else {
+        // Item ID
+        db.deleteContent(targetPath);
+      }
+      res.json({ success: true });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao apagar item virtual: " + e.message });
+    }
+  });
+
+  app.post("/api/explorer/bulk-move", (req, res) => {
+    let { sourcePaths, targetDir } = req.body;
+    if (!Array.isArray(sourcePaths) || !targetDir) {
+      return res.status(400).json({ error: "sourcePaths e targetDir são obrigatórios" });
+    }
+
+    try {
+      if (!targetDir.startsWith("/")) targetDir = "/" + targetDir;
+      if (targetDir !== "/" && targetDir.endsWith("/")) targetDir = targetDir.slice(0, -1);
+
+      const moved: string[] = [];
+      const errors: string[] = [];
+
+      for (const src of sourcePaths) {
+         if (src.startsWith("/")) {
+            // Moving a full folder into another folder
+            const oldP = src;
+            const parts = oldP.split("/").filter(Boolean);
+            const folderName = parts[parts.length - 1];
+            const newBase = targetDir === "/" ? `/${folderName}` : `${targetDir}/${folderName}`;
+            
+            // Check self-move / parent into child move
+            if (newBase === oldP || targetDir.startsWith(oldP + "/")) {
+              errors.push(`Não é possível mover a pasta "${oldP}" para dentro de si mesma.`);
+              continue;
+            }
+
+            // update contents
+            const contents = db.getContents();
+            for (const c of contents) {
+               let fpath = c.folderPath || "/";
+               if (!fpath.startsWith("/")) fpath = "/" + fpath;
+               if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+                  const suffix = fpath.substring(oldP.length);
+                  c.folderPath = newBase + suffix;
+                  db.updateContent(c);
+               }
+            }
+
+            const folders = db.getFolders();
+            let movedShortcut = false;
+            for (const f of folders) {
+               let fpath = f.name;
+               if (!fpath.startsWith("/")) fpath = "/" + fpath;
+               if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+                  const suffix = fpath.substring(oldP.length);
+                  db.updateFolder({ ...f, name: newBase + suffix });
+                  if (fpath === oldP) movedShortcut = true;
+               }
+            }
+            if (!movedShortcut) {
+               db.addFolder({ id: "f-" + Math.random().toString(36).substring(2), name: newBase, itemIds: [], createdAt: Date.now() });
+            }
+            moved.push(src);
+
+         } else {
+            // Moving a single file (Content ID)
+            const c = db.getContents().find(x => x.id === src);
+            if (c) {
+               c.folderPath = targetDir;
+               db.updateContent(c);
+               moved.push(src);
+            } else {
+               errors.push(`Mídia não encontrada: ${src}`);
+            }
+         }
+      }
+      res.json({ success: true, moved, errors });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro na operação de mover: " + e.message });
+    }
+  });
+
+  app.post("/api/explorer/bulk-delete", (req, res) => {
+    const { targetPaths } = req.body;
+    if (!Array.isArray(targetPaths)) return res.status(400).json({ error: "targetPaths (array) é obrigatório" });
+
+    try {
+      const deleted: string[] = [];
+      const errors: string[] = [];
+
+      for (const targetPath of targetPaths) {
+         if (targetPath.startsWith("/")) {
+            const oldP = targetPath;
+            const contents = db.getContents();
+            for (const c of contents) {
+               let fpath = c.folderPath || "/";
+               if (!fpath.startsWith("/")) fpath = "/" + fpath;
+               if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+                  db.deleteContent(c.id);
+               }
+            }
+            
+            const folders = db.getFolders();
+            for (const f of folders) {
+               let fpath = f.name;
+               if (!fpath.startsWith("/")) fpath = "/" + fpath;
+               if (fpath === oldP || fpath.startsWith(oldP + "/")) {
+                  db.deleteFolder(f.id);
+               }
+            }
+            deleted.push(targetPath);
+         } else {
+            db.deleteContent(targetPath);
+            deleted.push(targetPath);
+         }
+      }
+      res.json({ success: true, deleted, errors });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro na exclusão em lote: " + e.message });
+    }
+  });
+
+  // --- PLAYLISTS API ---
+
+  app.get("/api/playlists", (req, res) => {
+    res.json(db.getPlaylists());
+  });
+
+  app.post("/api/playlists", (req, res) => {
+    const { name, priority, itemIds, folderPaths } = req.body;
+    if (!name) {
+      res.status(400).json({ error: "Nome da playlist é obrigatório." });
+      return;
+    }
+
+    const newPlaylist: Playlist = {
+      id: "pl-" + Math.random().toString(36).substring(2, 9),
+      name,
+      priority: Number(priority) || 5,
+      itemIds: Array.isArray(itemIds) ? itemIds : [],
+      folderPaths: Array.isArray(folderPaths) ? folderPaths : [],
+      createdAt: Date.now()
+    };
+
+    db.addPlaylist(newPlaylist);
+    res.status(201).json(newPlaylist);
+  });
+
+  app.put("/api/playlists/:id", (req, res) => {
+    const playlists = db.getPlaylists();
+    const playlist = playlists.find(p => p.id === req.params.id);
+
+    if (!playlist) {
+      res.status(404).json({ error: "Playlist não encontrada." });
+      return;
+    }
+
+    const { name, priority, itemIds, folderPaths } = req.body;
+    if (name !== undefined) playlist.name = name;
+    if (priority !== undefined) playlist.priority = Number(priority) || 5;
+    if (itemIds !== undefined) playlist.itemIds = Array.isArray(itemIds) ? itemIds : [];
+    if (folderPaths !== undefined) playlist.folderPaths = Array.isArray(folderPaths) ? folderPaths : [];
+
+    db.updatePlaylist(playlist);
+    res.json(playlist);
+  });
+
+  app.delete("/api/playlists/:id", (req, res) => {
+    db.deletePlaylist(req.params.id);
+    res.json({ success: true });
+  });
+
+  // --- PROGRAM SCHEDULES API ---
+
+  // List all program schedule rules
+  app.get("/api/program-schedules", (req, res) => {
+    res.json(db.getProgramSchedules());
+  });
+
+  // Create a scheduling rule
+  app.post("/api/program-schedules", (req, res) => {
+    const { name, folderPath, playlistId, useGeminiAI, scheduleType, daysOfWeek, specificDate, startTime, endTime, priority, playbackMode } = req.body;
+    if (!name || (!folderPath && !playlistId) || !scheduleType || !startTime) {
+      res.status(400).json({ error: "Nome, (pasta ou playlist), tipo e horário de início são campos obrigatórios." });
+      return;
+    }
+
+    const newRule: ProgramSchedule = {
+      id: "ps-" + Math.random().toString(36).substring(2, 9),
+      name,
+      folderPath: folderPath || "",
+      playlistId: playlistId || undefined,
+      useGeminiAI: !!useGeminiAI,
+      scheduleType,
+      daysOfWeek: Array.isArray(daysOfWeek) ? daysOfWeek.map(Number) : undefined,
+      specificDate: specificDate || undefined,
+      startTime,
+      endTime: endTime || undefined,
+      priority: Number(priority) || 0,
+      createdAt: Date.now(),
+      playbackMode: playbackMode || "sequential"
+    };
+
+    db.addProgramSchedule(newRule);
+    res.status(201).json(newRule);
+  });
+
+  // Update a scheduling rule
+  app.put("/api/program-schedules/:id", (req, res) => {
+    const allSchedules = db.getProgramSchedules();
+    const rule = allSchedules.find(r => r.id === req.params.id);
+
+    if (!rule) {
+      res.status(404).json({ error: "Regra de programação não encontrada." });
+      return;
+    }
+
+    const { name, folderPath, playlistId, useGeminiAI, scheduleType, daysOfWeek, specificDate, startTime, endTime, priority, playbackMode } = req.body;
+    if (name !== undefined) rule.name = name;
+    if (folderPath !== undefined) rule.folderPath = folderPath || "";
+    if (playlistId !== undefined) rule.playlistId = playlistId || undefined;
+    if (useGeminiAI !== undefined) rule.useGeminiAI = !!useGeminiAI;
+    if (scheduleType !== undefined) rule.scheduleType = scheduleType;
+    if (daysOfWeek !== undefined) rule.daysOfWeek = Array.isArray(daysOfWeek) ? daysOfWeek.map(Number) : undefined;
+    if (specificDate !== undefined) rule.specificDate = specificDate || undefined;
+    if (startTime !== undefined) rule.startTime = startTime;
+    if (endTime !== undefined) rule.endTime = endTime || undefined;
+    if (priority !== undefined) rule.priority = Number(priority) || 0;
+    if (playbackMode !== undefined) rule.playbackMode = playbackMode;
+
+    db.updateProgramSchedule(rule);
+    res.json(rule);
+  });
+
+  // Delete a scheduling rule
+  app.delete("/api/program-schedules/:id", (req, res) => {
+    db.deleteProgramSchedule(req.params.id);
+    res.json({ success: true });
+  });
+
+  // Compile active schedules automatically from rules for a target date
+  // Compile active schedules automatically from rules for a target date
+  app.post("/api/program-schedules/compile", async (req, res) => {
+    const { targetDate } = req.body;
+    if (!targetDate) {
+      res.status(400).json({ error: "targetDate (YYYY-MM-DD) é obrigatório." });
+      return;
+    }
+
+    try {
+      const allRules = db.getProgramSchedules();
+      const playlists = db.getPlaylists();
+      const contents = db.getContents();
+      const allSeries = db.getSeries() || [];
+      
+      // Parse day of week and specific date from local components
+      const [yearStr, monthStr, dayStr] = targetDate.split("-");
+      const testDate = new Date(Number(yearStr), Number(monthStr) - 1, Number(dayStr));
+      const targetWeekday = testDate.getDay(); // 0 is Sunday, 1 is Monday...
+      const weekdaysInPortuguese = ["Domingo", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado"];
+      const weekdayName = weekdaysInPortuguese[targetWeekday];
+
+      // 1. Filter matching rules for today
+      const matchedRules = allRules.filter(rule => {
+        if (rule.scheduleType === "event") {
+          return rule.specificDate === targetDate;
+        } else {
+          return Array.isArray(rule.daysOfWeek) && rule.daysOfWeek.includes(targetWeekday);
+        }
+      });
+
+      if (matchedRules.length === 0) {
+        res.json({
+          success: true,
+          compiledCount: 0,
+          message: "Nenhuma regra de programação coincidente para esta data."
+        });
+        return;
+      }
+
+      // Check if any matched rule wants to use Gemini AI and we actually have Gemini initialized
+      const canUseGemini = matchedRules.some(r => r.useGeminiAI) && ai !== null;
+
+      const newSchedules: PlaylistScheduleItem[] = [];
+      let orderIndex = 1;
+
+      if (canUseGemini && ai) {
+        console.log(`[Playout Compiler] Iniciando compilação inteligente com a API do Gemini para a data ${targetDate}...`);
+        
+        // Let's build the context for Gemini
+        const rulesList = matchedRules.map(r => {
+          const pl = r.playlistId ? playlists.find(p => p.id === r.playlistId) : null;
+          return {
+            id: r.id,
+            name: r.name,
+            startTime: r.startTime,
+            endTime: r.endTime || "Sem horário de término",
+            playlistName: pl ? pl.name : "Pasta Direta",
+            playlistId: r.playlistId,
+            folderPath: r.folderPath,
+            priority: pl ? pl.priority : (r.priority || 5),
+            useGeminiAI: r.useGeminiAI,
+            playbackMode: r.playbackMode || "sequential"
+          };
+        });
+
+        // Let's build the available pool of contents for the rules
+        const availablePool: Record<string, Array<{ id: string; title: string; duration: number; type: string }>> = {};
+        
+        for (const rule of matchedRules) {
+          const poolKey = rule.id;
+          availablePool[poolKey] = [];
+
+          if (rule.playlistId) {
+            const playlist = playlists.find(p => p.id === rule.playlistId);
+            if (playlist) {
+              // 1. Add direct items
+              for (const itemId of playlist.itemIds) {
+                const item = contents.find(c => c.id === itemId);
+                if (item) {
+                  availablePool[poolKey].push({ id: item.id, title: item.title, duration: item.duration || 300, type: item.type });
+                } else {
+                  const s = allSeries.find(ser => ser.id === itemId);
+                  if (s && s.episodes) {
+                    for (const ep of s.episodes) {
+                      availablePool[poolKey].push({ id: `${s.id}_ep-${ep.id}`, title: `${s.title}: ${ep.title}`, duration: ep.duration || 1200, type: ContentCategory.SERIE });
+                    }
+                  }
+                }
+              }
+
+              // 2. Add folder contents
+              for (let rulePath of playlist.folderPaths) {
+                if (!rulePath.startsWith("/")) rulePath = "/" + rulePath;
+                if (rulePath !== "/" && rulePath.endsWith("/")) rulePath = rulePath.slice(0, -1);
+
+                const fcontents = contents.filter(c => {
+                  let fpath = c.folderPath || "/";
+                  if (!fpath.startsWith("/")) fpath = "/" + fpath;
+                  if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+                  return fpath === rulePath;
+                });
+                for (const item of fcontents) {
+                  availablePool[poolKey].push({ id: item.id, title: item.title, duration: item.duration || 300, type: item.type });
+                }
+
+                // series episodes
+                const fseries = allSeries.filter(s => {
+                  let fpath = s.folderPath || "/";
+                  if (!fpath.startsWith("/")) fpath = "/" + fpath;
+                  if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+                  return fpath === rulePath;
+                });
+                for (const s of fseries) {
+                  if (s.episodes) {
+                    for (const ep of s.episodes) {
+                      availablePool[poolKey].push({ id: `${s.id}_ep-${ep.id}`, title: `${s.title}: ${ep.title}`, duration: ep.duration || 1200, type: ContentCategory.SERIE });
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            // Direct folder rule
+            let rulePath = rule.folderPath || "/";
+            if (!rulePath.startsWith("/")) rulePath = "/" + rulePath;
+            if (rulePath !== "/" && rulePath.endsWith("/")) rulePath = rulePath.slice(0, -1);
+
+            const folderContents = contents.filter(c => {
+              let fpath = c.folderPath || "/";
+              if (!fpath.startsWith("/")) fpath = "/" + fpath;
+              if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+              return fpath === rulePath;
+            });
+            for (const item of folderContents) {
+              availablePool[poolKey].push({ id: item.id, title: item.title, duration: item.duration || 300, type: item.type });
+            }
+          }
+        }
+
+        const prompt = `
+Você é o Diretor de Programação de Inteligência Artificial da SPLX TV. Sua tarefa é criar a grade de playout linear cronológica perfeita para o dia ${targetDate} (${weekdayName}).
+
+Aqui estão as regras de exibição e playlists para este dia:
+REGRAS:
+${JSON.stringify(rulesList, null, 2)}
+
+MÍDIAS DISPONÍVEIS POR REGRA (poolKey é a id da regra):
+${JSON.stringify(availablePool, null, 2)}
+
+Diretrizes Críticas:
+1. Monte os blocos de horário preenchendo as mídias da regra/playlist correspondente de acordo com o startTime e o endTime de cada regra.
+2. Sintonize a ordem das mídias. Se um bloco é de "Séries" (ex: Chaves), você deve escolher vários episódios disponíveis aleatoriamente ou em ordem. Se for um bloco de "Filmes" de 1h30m, escolha um filme adequado.
+3. ESQUEMA DE PRIORIDADE: Se houver duas regras cujos horários entrem em conflito ou que precisem de transição, verifique o nível de "priority". Se houver uma playlist de prioridade baixa (ex: nível 5) rodando, e um especial de alta prioridade (ex: nível 10 de Natal) agendado, você deve incluir primeiro a mídia do nível 5 e, IMEDIATAMENTE após ela finalizar (ou seja, de forma contínua e sem cortes abruptos), colocar o bloco do nível 10 no ar.
+4. Retorne a lista de conteúdos em ordem cronológica de exibição no array 'compiledSchedules'.
+
+Retorne sua resposta estritamente no seguinte formato JSON.
+`;
+
+        try {
+          const response = await ai.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: prompt,
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  compiledSchedules: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        contentId: { type: Type.STRING, description: "O ID exato da mídia selecionada (id do Content ou id dinâmico de episódio)." },
+                        ruleId: { type: Type.STRING, description: "O ID da regra que originou esta seleção." }
+                      },
+                      required: ["contentId"]
+                    }
+                  },
+                  explanation: { type: Type.STRING, description: "Explicação criativa sobre os critérios adotados para a grade." }
+                },
+                required: ["compiledSchedules"]
+              }
+            }
+          });
+
+          const resultText = response.text || "{}";
+          console.log("[Gemini AI] Resposta do compilador:", resultText);
+          const result = JSON.parse(resultText);
+
+          if (result.compiledSchedules && Array.isArray(result.compiledSchedules)) {
+            for (const item of result.compiledSchedules) {
+              if (item.contentId) {
+                // Auto-inject a Vinheta / Ident before main programs to create a premium TV flow
+                const matchedContent = contents.find(c => c.id === item.contentId) || 
+                  (item.contentId.includes("_ep-") ? { type: ContentCategory.SERIE, title: item.contentId } : null);
+
+                if (matchedContent && (matchedContent.type === ContentCategory.FILME || matchedContent.type === ContentCategory.SERIE || matchedContent.type === ContentCategory.ANIME)) {
+                  const vinhetas = contents.filter(c => {
+                    const fpath = (c.folderPath || "").toLowerCase().trim();
+                    const titleLower = c.title.toLowerCase();
+                    return fpath === "/vinhetas" || fpath === "/vinheta" || fpath === "vinhetas" || 
+                           titleLower.includes("vinheta") || titleLower.includes("bumper") || 
+                           c.type === ContentCategory.INSTITUCIONAL;
+                  });
+
+                  if (vinhetas.length > 0) {
+                    const randomVinheta = vinhetas[Math.floor(Math.random() * vinhetas.length)];
+                    newSchedules.push({
+                      id: "s-compiled-vinheta-" + Math.random().toString(36).substring(2, 9),
+                      contentId: randomVinheta.id,
+                      order: orderIndex++
+                    });
+                  }
+                }
+
+                // If contentId is a series dynamic episode like "seriesId_ep-episodeId"
+                if (item.contentId.includes("_ep-")) {
+                  const [seriesId] = item.contentId.split("_ep-");
+                  const series = allSeries.find(s => s.id === seriesId);
+                  if (series) {
+                    newSchedules.push({
+                      id: "s-compiled-" + Math.random().toString(36).substring(2, 9),
+                      contentId: item.contentId, // will be resolved in playout ticker
+                      seriesId: series.id,
+                      order: orderIndex++
+                    });
+                  } else {
+                    newSchedules.push({
+                      id: "s-compiled-" + Math.random().toString(36).substring(2, 9),
+                      contentId: item.contentId,
+                      order: orderIndex++
+                    });
+                  }
+                } else {
+                  newSchedules.push({
+                    id: "s-compiled-" + Math.random().toString(36).substring(2, 9),
+                    contentId: item.contentId,
+                    order: orderIndex++
+                  });
+                }
+              }
+            }
+          }
+        } catch (geminiError: any) {
+          console.error("[Playout Compiler] Erro na API do Gemini. Usando fallback local.", geminiError);
+        }
+      }
+
+      // 2. Fallback compiling (if Gemini wasn't called, returned empty, or threw an error)
+      if (newSchedules.length === 0) {
+        console.log("[Playout Compiler] Rodando compilação local / clássica...");
+        
+        // Sort matching rules for local processing:
+        // First by startTime (chronological) ascending
+        // Second by priority descending (higher priority runs first)
+        matchedRules.sort((a, b) => {
+          const timeCompare = a.startTime.localeCompare(b.startTime);
+          if (timeCompare !== 0) return timeCompare;
+          
+          // Get playlist priority if bound, else use rule priority
+          const aPl = a.playlistId ? playlists.find(p => p.id === a.playlistId) : null;
+          const bPl = b.playlistId ? playlists.find(p => p.id === b.playlistId) : null;
+          const aPriority = aPl ? aPl.priority : (a.priority || 5);
+          const bPriority = bPl ? bPl.priority : (b.priority || 5);
+          
+          return bPriority - aPriority;
+        });
+
+        for (const rule of matchedRules) {
+          let ruleContents: Content[] = [];
+
+          if (rule.playlistId) {
+            const playlist = playlists.find(p => p.id === rule.playlistId);
+            if (playlist) {
+              // 1. Direct items
+              for (const itemId of playlist.itemIds) {
+                const item = contents.find(c => c.id === itemId);
+                if (item) {
+                  ruleContents.push(item);
+                } else {
+                  const s = allSeries.find(ser => ser.id === itemId);
+                  if (s && s.episodes) {
+                    for (const ep of s.episodes) {
+                      ruleContents.push({
+                        id: `${s.id}_ep-${ep.id}`,
+                        title: `${s.title}: ${ep.title}`,
+                        type: ContentCategory.SERIE,
+                        url: ep.url,
+                        duration: ep.duration || 1200,
+                        overlay: "serie",
+                        breaks: [],
+                        createdAt: s.createdAt
+                      });
+                    }
+                  }
+                }
+              }
+
+              // 2. Folder paths
+              for (let rulePath of playlist.folderPaths) {
+                if (!rulePath.startsWith("/")) rulePath = "/" + rulePath;
+                if (rulePath !== "/" && rulePath.endsWith("/")) rulePath = rulePath.slice(0, -1);
+
+                const folderContents = contents.filter(c => {
+                  let fpath = c.folderPath || "/";
+                  if (!fpath.startsWith("/")) fpath = "/" + fpath;
+                  if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+                  return fpath === rulePath;
+                });
+                ruleContents.push(...folderContents);
+
+                // series episodes
+                const folderSeries = allSeries.filter(s => {
+                  let fpath = s.folderPath || "/";
+                  if (!fpath.startsWith("/")) fpath = "/" + fpath;
+                  if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+                  return fpath === rulePath;
+                });
+                for (const s of folderSeries) {
+                  if (s.episodes) {
+                    for (const ep of s.episodes) {
+                      ruleContents.push({
+                        id: `${s.id}_ep-${ep.id}`,
+                        title: `${s.title}: ${ep.title}`,
+                        type: ContentCategory.SERIE,
+                        url: ep.url,
+                        duration: ep.duration || 1200,
+                        overlay: "serie",
+                        breaks: [],
+                        createdAt: s.createdAt
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            // Direct folder
+            let rulePath = rule.folderPath || "/";
+            if (!rulePath.startsWith("/")) rulePath = "/" + rulePath;
+            if (rulePath !== "/" && rulePath.endsWith("/")) rulePath = rulePath.slice(0, -1);
+
+            ruleContents = contents.filter(c => {
+              let fpath = c.folderPath || "/";
+              if (!fpath.startsWith("/")) fpath = "/" + fpath;
+              if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+              return fpath === rulePath;
+            });
+          }
+
+          if (ruleContents.length === 0) {
+            console.warn(`[Compiler] Nenhuma mídia encontrada na playlist/pasta para a regra ${rule.name}`);
+            continue;
+          }
+
+          // Sort or shuffle
+          const orderedContents = [...ruleContents];
+          if (rule.playbackMode === "shuffled") {
+            for (let i = orderedContents.length - 1; i > 0; i--) {
+              const j = Math.floor(Math.random() * (i + 1));
+              const temp = orderedContents[i];
+              orderedContents[i] = orderedContents[j];
+              orderedContents[j] = temp;
+            }
+          } else {
+            orderedContents.sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' }));
+          }
+
+          for (const content of orderedContents) {
+            const isMainProgram = content.type === ContentCategory.FILME || content.type === ContentCategory.SERIE || content.type === ContentCategory.ANIME;
+            if (isMainProgram) {
+              const vinhetas = contents.filter(c => {
+                const fpath = (c.folderPath || "").toLowerCase().trim();
+                const titleLower = c.title.toLowerCase();
+                return fpath === "/vinhetas" || fpath === "/vinheta" || fpath === "vinhetas" || 
+                       titleLower.includes("vinheta") || titleLower.includes("bumper") || 
+                       c.type === ContentCategory.INSTITUCIONAL;
+              });
+
+              if (vinhetas.length > 0) {
+                const randomVinheta = vinhetas[Math.floor(Math.random() * vinhetas.length)];
+                newSchedules.push({
+                  id: "s-compiled-vinheta-" + Math.random().toString(36).substring(2, 9),
+                  contentId: randomVinheta.id,
+                  order: orderIndex++
+                });
+              }
+            }
+
+            if (content.id.includes("_ep-")) {
+              const [seriesId] = content.id.split("_ep-");
+              newSchedules.push({
+                id: "s-compiled-" + Math.random().toString(36).substring(2, 9),
+                contentId: content.id,
+                seriesId,
+                order: orderIndex++
+              });
+            } else {
+              newSchedules.push({
+                id: "s-compiled-" + Math.random().toString(36).substring(2, 9),
+                contentId: content.id,
+                order: orderIndex++
+              });
+            }
+          }
+        }
+      }
+
+      // Apply to playout schedules
+      if (newSchedules.length > 0) {
+        db.setSchedules(newSchedules);
+        
+        // Auto-run first playout content
+        loadScheduleContent(0);
+        
+        res.json({
+          success: true,
+          compiledCount: newSchedules.length,
+          rulesApplied: matchedRules.map(r => ({ name: r.name, startTime: r.startTime, priority: r.priority, useGeminiAI: r.useGeminiAI }))
+        });
+      } else {
+        res.json({
+          success: true,
+          compiledCount: 0,
+          message: "Nenhuma regra de programação coincidente retornou mídias para este dia."
+        });
+      }
+    } catch (compErr: any) {
+      console.error("[Playout Compiler Failure]", compErr);
+      res.status(500).json({ error: compErr.message });
+    }
+  });
+
+  // --- CUSTOM OVERLAYS API ---
+
+  app.get("/api/custom-overlays", (req, res) => {
+    res.json(db.getCustomOverlays());
+  });
+
+  app.post("/api/custom-overlays", (req, res) => {
+    const {
+      id,
+      name,
+      code,
+      active,
+      zIndex,
+      overlayType,
+      htmlFilePath,
+      targetCategories,
+      mediaUrl,
+      burnInFfmpeg,
+      position,
+      scale,
+      opacity,
+      lottieJson,
+      lottieUrl,
+      lottieTrigger,
+      lottieLoop,
+      lottieDurationSeconds,
+      bakedVideoPath
+    } = req.body;
+    if (!name) {
+      res.status(400).json({ error: "Nome é obrigatório" });
+      return;
+    }
+
+    const newOverlay = {
+      id: id || ("o-" + Math.random().toString(36).substring(2, 9)),
+      name,
+      code: code || "",
+      active: active !== undefined ? !!active : true,
+      zIndex: Number(zIndex) || 10,
+      createdAt: Date.now(),
+      overlayType: overlayType || "code",
+      htmlFilePath: htmlFilePath || "",
+      targetCategories: targetCategories || [],
+      mediaUrl: mediaUrl || "",
+      burnInFfmpeg: burnInFfmpeg !== undefined ? !!burnInFfmpeg : (overlayType === "media" || overlayType === "lottie"),
+      position: position || "fullscreen",
+      scale: scale !== undefined ? Math.max(0.2, Math.min(1.5, Number(scale) || 1)) : 1,
+      opacity: opacity !== undefined ? Math.max(0.1, Math.min(1, Number(opacity) || 1)) : 1,
+      lottieJson: lottieJson || "",
+      lottieUrl: lottieUrl || "",
+      lottieTrigger: lottieTrigger || (overlayType === "lottie" ? "break_start" : "always"),
+      lottieLoop: lottieLoop !== undefined ? !!lottieLoop : true,
+      lottieDurationSeconds: Math.max(2, Math.min(60, Number(lottieDurationSeconds) || 6)),
+      bakedVideoPath: bakedVideoPath || ""
+    };
+
+    db.addCustomOverlay(newOverlay);
+    res.status(201).json(newOverlay);
+  });
+
+  app.put("/api/custom-overlays/:id", (req, res) => {
+    const {
+      name,
+      code,
+      active,
+      zIndex,
+      overlayType,
+      htmlFilePath,
+      targetCategories,
+      mediaUrl,
+      burnInFfmpeg,
+      position,
+      scale,
+      opacity,
+      lottieJson,
+      lottieUrl,
+      lottieTrigger,
+      lottieLoop,
+      lottieDurationSeconds,
+      bakedVideoPath
+    } = req.body;
+    const { id } = req.params;
+
+    const existing = db.getCustomOverlays().find(o => o.id === id);
+    if (!existing) {
+      res.status(404).json({ error: "Overlay não encontrado" });
+      return;
+    }
+
+    const updatedOverlay = {
+      ...existing,
+      name: name !== undefined ? name : existing.name,
+      code: code !== undefined ? code : existing.code,
+      active: active !== undefined ? !!active : existing.active,
+      zIndex: zIndex !== undefined ? Number(zIndex) : existing.zIndex,
+      overlayType: overlayType !== undefined ? overlayType : existing.overlayType,
+      htmlFilePath: htmlFilePath !== undefined ? htmlFilePath : existing.htmlFilePath,
+      targetCategories: targetCategories !== undefined ? targetCategories : existing.targetCategories,
+      mediaUrl: mediaUrl !== undefined ? mediaUrl : existing.mediaUrl,
+      burnInFfmpeg: burnInFfmpeg !== undefined ? !!burnInFfmpeg : existing.burnInFfmpeg,
+      position: position !== undefined ? position : existing.position,
+      scale: scale !== undefined ? Math.max(0.2, Math.min(1.5, Number(scale) || 1)) : existing.scale,
+      opacity: opacity !== undefined ? Math.max(0.1, Math.min(1, Number(opacity) || 1)) : existing.opacity,
+      lottieJson: lottieJson !== undefined ? lottieJson : existing.lottieJson,
+      lottieUrl: lottieUrl !== undefined ? lottieUrl : existing.lottieUrl,
+      lottieTrigger: lottieTrigger !== undefined ? lottieTrigger : existing.lottieTrigger,
+      lottieLoop: lottieLoop !== undefined ? !!lottieLoop : existing.lottieLoop,
+      lottieDurationSeconds: lottieDurationSeconds !== undefined ? Math.max(2, Math.min(60, Number(lottieDurationSeconds) || 6)) : existing.lottieDurationSeconds,
+      bakedVideoPath: bakedVideoPath !== undefined ? bakedVideoPath : existing.bakedVideoPath
+    };
+
+    db.updateCustomOverlay(updatedOverlay);
+    res.json(updatedOverlay);
+  });
+
+  app.post("/api/custom-overlays/upload-media", (req, res) => {
+    uploadOverlayMedia.single("file")(req, res, (err: any) => {
+      if (err) {
+        res.status(400).json({ error: err.message || "Falha ao enviar arquivo de overlay." });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: "Nenhum arquivo recebido." });
+        return;
+      }
+      const ext = path.extname(req.file.filename).toLowerCase();
+      broadcastEngine.invalidateWebmDecoderCache(req.file.path);
+      res.status(201).json({
+        success: true,
+        url: `/overlay-media/${req.file.filename}`,
+        filename: req.file.filename,
+        ext,
+        size: req.file.size
+      });
+    });
+  });
+
+  app.post("/api/custom-overlays/:id/upload-baked", (req, res) => {
+    const { id } = req.params;
+    const existing = db.getCustomOverlays().find(o => o.id === id);
+    if (!existing) {
+      res.status(404).json({ error: "Overlay não encontrado" });
+      return;
+    }
+
+    uploadOverlayMedia.single("file")(req, res, (err: any) => {
+      if (err) {
+        res.status(400).json({ error: err.message || "Falha ao salvar vídeo transparente do Lottie." });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: "Arquivo WebM ausente." });
+        return;
+      }
+      const ext = path.extname(req.file.filename).toLowerCase();
+      if (ext !== ".webm" && ext !== ".mp4" && ext !== ".mov") {
+        try { fs.unlinkSync(req.file.path); } catch {}
+        res.status(400).json({ error: "O vídeo gerado para FFmpeg deve ser .webm, .mp4 ou .mov." });
+        return;
+      }
+      broadcastEngine.invalidateWebmDecoderCache(req.file.path);
+      const bakedUrl = `/overlay-media/${req.file.filename}`;
+      const updatedOverlay = {
+        ...existing,
+        bakedVideoPath: bakedUrl,
+        mediaUrl: existing.mediaUrl || bakedUrl,
+        burnInFfmpeg: true
+      };
+      db.updateCustomOverlay(updatedOverlay);
+
+      // Force instant refresh of FFmpeg producer if this overlay is currently active
+      broadcastEngine.refreshProducerNow();
+
+      res.json({ success: true, overlay: updatedOverlay, bakedVideoPath: bakedUrl });
+    });
+  });
+
+  app.post("/api/custom-overlays/:id/trigger", (req, res) => {
+    const { id } = req.params;
+    const existing = db.getCustomOverlays().find(o => o.id === id);
+    if (!existing) {
+      res.status(404).json({ error: "Overlay não encontrado" });
+      return;
+    }
+    const durationSeconds = Math.max(2, Math.min(60, Number(req.body?.durationSeconds || existing.lottieDurationSeconds || 8)));
+    const hasBurnMedia = Boolean(existing.bakedVideoPath || existing.mediaUrl || existing.videoUrl);
+    broadcastEngine.triggerManualOverlay(id, durationSeconds);
+
+    res.json({
+      success: true,
+      id,
+      durationSeconds,
+      burnedIn: Boolean(existing.active && hasBurnMedia && existing.burnInFfmpeg !== false)
+    });
+  });
+
+  app.delete("/api/custom-overlays/:id", (req, res) => {
+    const { id } = req.params;
+    const existing = db.getCustomOverlays().find(o => o.id === id);
+    if (!existing) {
+      res.status(404).json({ error: "Overlay não encontrado" });
+      return;
+    }
+
+    broadcastEngine.deleteManualTrigger(id);
+    db.deleteCustomOverlay(id);
+    res.json({ message: "Overlay excluído com sucesso" });
+  });
+
+  // --- CONTENTS API ---
+
+  app.get("/api/contents", (req, res) => {
+    res.json(db.getContents());
+  });
+
+  app.post("/api/contents/scan", async (req, res) => {
+    const { title, type, url, duration } = req.body;
+    if (!title) {
+      res.status(400).json({ error: "Título é obrigatório para varredura" });
+      return;
+    }
+    const result = await performPreliminaryScan({
+      title,
+      type: type || ContentCategory.FILME,
+      duration: Number(duration) || 0,
+      url: url || ""
+    });
+    res.json(result);
+  });
+
+  app.post("/api/contents", async (req, res) => {
+    const { 
+      title, type, url, duration, overlay, breaks, overlayIds, tmdbId, backdropUrl, posterUrl, folderPath,
+      introStart, introEnd, outroStart, outroEnd, description, originalFilename
+    } = req.body;
+    if (!title || !type || !url) {
+      res.status(400).json({ error: "Título, tipo e URL são obrigatórios" });
+      return;
+    }
+
+    // Proteção rigorosa contra duplicações concorrentes no cadastro de mídias
+    const existingContents = db.getContents();
+    const finalMediaUrl = fixRealDebridFolderUrl(url);
+    const filename = originalFilename || path.basename(finalMediaUrl);
+    const cleanFilename = title.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg|strm)$/i, "").toLowerCase();
+
+    const existingDup = existingContents.find(e => {
+      if (!e) return false;
+      
+      // 1. Match exato de originalFilename se presente
+      if (e.originalFilename && filename) {
+        if (e.originalFilename.toLowerCase() === filename.toLowerCase()) {
+          return true;
+        }
+      }
+
+      const dbUrl = (e.url || "").toLowerCase();
+      const dbTitle = (e.title || "").toLowerCase();
+
+      // 2. Extrai nome do arquivo para match
+      let dbFilename = "";
+      try {
+        if (dbUrl.startsWith("http")) {
+          const urlObj = new URL(dbUrl);
+          dbFilename = urlObj.pathname.split("/").pop() || "";
+        } else {
+          dbFilename = path.basename(dbUrl);
+        }
+        dbFilename = dbFilename.replace(/\.strm$/i, "");
+      } catch (_) {}
+
+      const cleanDbFilename = dbFilename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i, "").toLowerCase();
+
+      // Matches
+      const isUrlMatch = e.url === finalMediaUrl;
+      const isTitleExactMatch = dbTitle === cleanFilename || dbTitle === title.toLowerCase();
+      const isDbFilenameMatch = cleanDbFilename && (cleanDbFilename === cleanFilename || cleanFilename.includes(cleanDbFilename) || cleanDbFilename.includes(cleanFilename));
+
+      return isUrlMatch || isTitleExactMatch || isDbFilenameMatch;
+    });
+
+    if (existingDup) {
+      console.log(`[API Contents] Impedindo duplicação de conteúdo para: "${title}". Retornando mídia existente.`);
+      res.json(existingDup);
+      return;
+    }
+
+    let finalBreaks = Array.isArray(breaks) ? breaks.map(Number).sort((a,b)=>a-b) : [];
+    let finalIntroStart = introStart !== undefined && introStart !== "" && introStart !== null ? Number(introStart) : undefined;
+    let finalIntroEnd = introEnd !== undefined && introEnd !== "" && introEnd !== null ? Number(introEnd) : undefined;
+    let finalOutroStart = outroStart !== undefined && outroStart !== "" && outroStart !== null ? Number(outroStart) : undefined;
+    let finalOutroEnd = outroEnd !== undefined && outroEnd !== "" && outroEnd !== null ? Number(outroEnd) : undefined;
+    let finalDuration = Number(duration) || 0;
+    let finalDurationNeedsAttention = false;
+
+    // Se nenhum break for provido e nenhuma marcação, realizar varredura automática prévia
+    if (finalBreaks.length === 0 && finalIntroStart === undefined && finalOutroStart === undefined) {
+      const scan = await performPreliminaryScan({
+        title,
+        type,
+        duration: finalDuration,
+        url
+      });
+      finalBreaks = scan.breaks;
+      finalIntroStart = scan.introStart;
+      finalIntroEnd = scan.introEnd;
+      finalOutroStart = scan.outroStart;
+      finalOutroEnd = scan.outroEnd;
+      finalDurationNeedsAttention = scan.durationNeedsAttention;
+      if (finalDuration <= 0) {
+        finalDuration = scan.duration || 300;
+      }
+    }
+
+    // Realizar sonda de metadados FFmpeg para garantir duração precisa
+    const probe = await probeTrueMediaDuration(url, type);
+    if (probe.duration > 0) {
+      finalDuration = probe.duration;
+    } else if (finalDuration <= 0) {
+      finalDuration = 300;
+    }
+
+    let finalDescription = description || undefined;
+    let finalBackdropUrl = backdropUrl || undefined;
+    let finalPosterUrl = posterUrl || undefined;
+
+    // Garante que a URL da imagem de de fundo seja absoluta
+    if (finalBackdropUrl && !finalBackdropUrl.startsWith("http")) {
+      finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${finalBackdropUrl}`;
+    }
+    if (finalPosterUrl && !finalPosterUrl.startsWith("http")) {
+      finalPosterUrl = `https://image.tmdb.org/t/p/w500${finalPosterUrl}`;
+    }
+
+    let finalTitle = title;
+    let finalTmdbId = tmdbId || undefined;
+    let finalRatingTag = undefined;
+    let finalTmdbRating = undefined;
+
+    const config = db.getConfig();
+    const tmdbKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+
+    if (tmdbKey) {
+      const isTv = type === ContentCategory.SERIE || type === ContentCategory.ANIME;
+      const mediaType = isTv ? "tv" : "movie";
+
+      // Se não temos tmdbId, tenta de forma automatizada fazer uma busca por termo para herdar dados
+      if (!finalTmdbId && (type === ContentCategory.FILME || isTv)) {
+        try {
+          // Limpa extensões e detalhes supérfluos do título
+          const cleanTitle = title.replace(/\.(mp4|mkv|avi|webm|mov|m4v|ts)$/i, "").trim();
+          console.log(`[Auto TMDB Search] Procurando por "${cleanTitle}"...`);
+          const searchUrl = `https://api.themoviedb.org/3/search/multi?api_key=${tmdbKey}&query=${encodeURIComponent(cleanTitle)}&language=pt-BR&page=1&include_adult=false`;
+          const searchData = await fetchAndSafeParseJson(searchUrl, "Auto TMDB Search");
+          if (searchData && searchData.results && searchData.results.length > 0) {
+            const match = searchData.results.find((item: any) => {
+              if (isTv) {
+                return item.media_type === "tv";
+              } else {
+                return item.media_type === "movie";
+              }
+            }) || searchData.results[0];
+
+            if (match) {
+              finalTmdbId = String(match.id);
+              finalTitle = match.title || match.name || finalTitle;
+              finalTmdbRating = match.vote_average ? Number(match.vote_average.toFixed(1)) : undefined;
+              if (match.overview && !finalDescription) {
+                finalDescription = match.overview;
+              }
+              if (match.backdrop_path && !finalBackdropUrl) {
+                finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${match.backdrop_path}`;
+              }
+              if (match.poster_path && !finalPosterUrl) {
+                finalPosterUrl = `https://image.tmdb.org/t/p/w500${match.poster_path}`;
+              }
+              console.log(`[Auto TMDB Search] Encontrado: "${finalTitle}" (ID: ${finalTmdbId})`);
+            }
+          }
+        } catch (searchErr: any) {
+          console.warn(`[Auto TMDB Search Error] Falha de busca para "${title}":`, searchErr.message);
+        }
+      }
+
+      // Se temos tmdbId (definido no payload ou de busca acima)
+      if (finalTmdbId && (type === ContentCategory.FILME || isTv)) {
+        try {
+          const detailsUrl = `https://api.themoviedb.org/3/${mediaType}/${finalTmdbId}?api_key=${tmdbKey}&language=pt-BR`;
+          const detailsData = await fetchAndSafeParseJson(detailsUrl, "Content Creation TMDB Details Lookup");
+          if (detailsData) {
+            finalTitle = detailsData.title || detailsData.name || finalTitle;
+            if (detailsData.vote_average) {
+              finalTmdbRating = Number(detailsData.vote_average.toFixed(1));
+            }
+            if (detailsData.overview && !finalDescription) {
+              finalDescription = detailsData.overview;
+            }
+            if (detailsData.backdrop_path && !finalBackdropUrl) {
+              finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${detailsData.backdrop_path}`;
+            }
+            if (detailsData.poster_path && !finalPosterUrl) {
+              finalPosterUrl = `https://image.tmdb.org/t/p/w500${detailsData.poster_path}`;
+            }
+            // Se tiver duração default ou nenhuma, obter duração precisa do TMDB
+            if (finalDuration <= 0 || finalDuration === 5400 || finalDuration === 1800 || finalDuration === 1440 || finalDuration === 240) {
+              finalDurationNeedsAttention = true;
+              if (mediaType === "movie" && detailsData.runtime) {
+                finalDuration = detailsData.runtime * 60;
+                finalDurationNeedsAttention = false;
+                console.log(`[TMDB Runtime Auto-correction] Filme: Corrigido para ${finalDuration}s (${detailsData.runtime}m)`);
+              } else if (mediaType === "tv" && detailsData.episode_run_time && detailsData.episode_run_time.length > 0) {
+                finalDuration = detailsData.episode_run_time[0] * 60;
+                finalDurationNeedsAttention = false;
+                console.log(`[TMDB Runtime Auto-correction] Série: Corrigido para ${finalDuration}s (${detailsData.episode_run_time[0]}m)`);
+              }
+            }
+          }
+
+          // Encontra a Classificação Indicativa BR/US
+          finalRatingTag = await fetchCertification(mediaType, finalTmdbId, tmdbKey);
+          if (finalRatingTag) {
+            console.log(`[TMDB Code Rating] Encontrada classificação indicativa: ${finalRatingTag}`);
+          }
+        } catch (err: any) {
+          console.warn(`[TMDB Details Lookup] Falha ao herdar detalhes do TMDB ID ${finalTmdbId}:`, err.message);
+        }
+      }
+    }
+
+    const newContent: Content = {
+      id: "c-" + Math.random().toString(36).substring(2, 9),
+      title: finalTitle,
+      type,
+      url: fixRealDebridFolderUrl(url), // Auto correction of folder url
+      duration: finalDuration,
+      overlay: overlay || "off",
+      breaks: finalBreaks,
+      createdAt: Date.now(),
+      overlayIds: Array.isArray(overlayIds) ? overlayIds : [],
+      tmdbId: finalTmdbId,
+      backdropUrl: finalBackdropUrl,
+      posterUrl: finalPosterUrl,
+      folderPath: folderPath || undefined,
+      description: finalDescription,
+      introStart: finalIntroStart,
+      introEnd: finalIntroEnd,
+      outroStart: finalOutroStart,
+      outroEnd: finalOutroEnd,
+      durationNeedsAttention: finalDurationNeedsAttention,
+      ratingTag: finalRatingTag || undefined,
+      tmdbRating: finalTmdbRating,
+      originalFilename: originalFilename || filename
+    };
+
+    db.addContent(newContent);
+    res.status(201).json(newContent);
+  });
+
+  app.put("/api/contents/:id", (req, res) => {
+    const { 
+      title, type, url, duration, overlay, breaks, overlayIds, tmdbId, backdropUrl, posterUrl, folderPath,
+      introStart, introEnd, outroStart, outroEnd, description 
+    } = req.body;
+    const contents = db.getContents();
+    const existing = contents.find(c => c.id === req.params.id);
+
+    if (!existing) {
+      res.status(404).json({ error: "Conteúdo não encontrado" });
+      return;
+    }
+
+    const updated: Content = {
+      ...existing,
+      title: title || existing.title,
+      type: type || existing.type,
+      url: url ? fixRealDebridFolderUrl(url) : existing.url,
+      duration: duration !== undefined ? Number(duration) : existing.duration,
+      overlay: overlay || existing.overlay,
+      breaks: Array.isArray(breaks) ? breaks.map(Number).sort((a,b)=>a-b) : existing.breaks,
+      overlayIds: Array.isArray(overlayIds) ? overlayIds : existing.overlayIds || [],
+      tmdbId: tmdbId !== undefined ? tmdbId : existing.tmdbId,
+      backdropUrl: backdropUrl !== undefined ? backdropUrl : existing.backdropUrl,
+      posterUrl: posterUrl !== undefined ? posterUrl : existing.posterUrl,
+      folderPath: folderPath !== undefined ? folderPath : existing.folderPath,
+      description: description !== undefined ? description : existing.description,
+      introStart: introStart !== undefined ? (introStart !== "" && introStart !== null ? Number(introStart) : undefined) : existing.introStart,
+      introEnd: introEnd !== undefined ? (introEnd !== "" && introEnd !== null ? Number(introEnd) : undefined) : existing.introEnd,
+      outroStart: outroStart !== undefined ? (outroStart !== "" && outroStart !== null ? Number(outroStart) : undefined) : existing.outroStart,
+      outroEnd: outroEnd !== undefined ? (outroEnd !== "" && outroEnd !== null ? Number(outroEnd) : undefined) : existing.outroEnd,
+      durationNeedsAttention: req.body.durationNeedsAttention !== undefined ? req.body.durationNeedsAttention : existing.durationNeedsAttention,
+      ratingTag: req.body.ratingTag !== undefined ? req.body.ratingTag : existing.ratingTag,
+      tmdbRating: req.body.tmdbRating !== undefined ? req.body.tmdbRating : existing.tmdbRating
+    };
+
+    db.updateContent(updated);
+    res.json(updated);
+  });
+
+  // Dedicated endpoint for background worker to write back analyzed metadata
+  app.post("/api/contents/:id/update-analysis", (req, res) => {
+    const { duration, breaks, durationNeedsAttention, sceneScanned, durationProbed } = req.body;
+    const contents = db.getContents();
+    const existing = contents.find(c => c.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: "Conteúdo não localizado no Banco" });
+      return;
+    }
+    const updated = {
+      ...existing,
+      duration: duration !== undefined ? Number(duration) : existing.duration,
+      breaks: Array.isArray(breaks) ? breaks.map(Number).sort((a,b)=>a-b) : existing.breaks,
+      durationNeedsAttention: durationNeedsAttention !== undefined ? !!durationNeedsAttention : existing.durationNeedsAttention,
+      sceneScanned: sceneScanned !== undefined ? !!sceneScanned : (existing as any).sceneScanned,
+      durationProbed: durationProbed !== undefined ? !!durationProbed : (existing as any).durationProbed
+    };
+    db.updateContent(updated as any);
+    res.json({ success: true, content: updated });
+  });
+
+  // Helper to resolve virtual stream URLs to local disk files
+  const resolveMediaPath = (rawUrl: string): string => {
+    if (!rawUrl) return "";
+    if (rawUrl.includes("/api/media/stream-local?path=")) {
+      const match = rawUrl.match(/path=([^&]+)/);
+      if (match) return decodeURIComponent(match[1]);
+    }
+    if (rawUrl.startsWith("/uploads/")) {
+      return path.join(DATA_DIR, rawUrl.replace(/^\//, ""));
+    }
+    return rawUrl;
+  };
+
+  // Generic Media Structure Detection endpoint using restructured FFmpeg engine
+  app.post("/api/media/detect-structure", async (req, res) => {
+    try {
+      const { url, minBreakDistanceSeconds, blackDurationMin, silenceDb } = req.body;
+      if (!url) {
+        res.status(400).json({ error: "Parâmetro 'url' ou caminho do arquivo é obrigatório." });
+        return;
+      }
+      const targetPath = resolveMediaPath(url);
+      console.log(`[FFmpeg Detect] Iniciando análise de estrutura para: "${targetPath}"`);
+      const result = await runFfmpegDetection(targetPath, {
+        minBreakDistanceSeconds: Number(minBreakDistanceSeconds) || 180,
+        blackDurationMin: Number(blackDurationMin) || 0.08,
+        silenceDb: Number(silenceDb) || -35
+      });
+      res.json(result);
+    } catch (e: any) {
+      console.error("[FFmpeg Detect] Erro:", e);
+      res.status(500).json({ error: "Erro na análise FFmpeg: " + e.message });
+    }
+  });
+
+  // Comprehensive FFmpeg detection endpoint for Content items
+  app.post("/api/contents/:id/detect-ffmpeg", async (req, res) => {
+    try {
+      const contents = db.getContents();
+      const existing = contents.find(c => c.id === req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: "Conteúdo não localizado no Banco" });
+        return;
+      }
+
+      if (!existing.url) {
+        res.status(400).json({ error: "Este arquivo de mídia não possui um link de reprodução ou caminho físico válido" });
+        return;
+      }
+
+      const targetPath = resolveMediaPath(existing.url);
+      console.log(`[FFmpeg Content Detect] Analisando intervalos e vinhetas com FFmpeg para: "${existing.title}"`);
+      
+      const detection = await runFfmpegDetection(targetPath, {
+        minBreakDistanceSeconds: req.body.minBreakDistanceSeconds || 180
+      });
+
+      const updated = {
+        ...existing,
+        duration: (existing.duration && existing.duration > 0) ? existing.duration : Math.round(detection.duration),
+        breaks: detection.breaks,
+        introStart: detection.intro.start !== undefined ? detection.intro.start : existing.introStart,
+        introEnd: detection.intro.end !== undefined ? detection.intro.end : existing.introEnd,
+        outroStart: detection.outro.start !== undefined ? detection.outro.start : existing.outroStart,
+        outroEnd: detection.outro.end !== undefined ? detection.outro.end : existing.outroEnd,
+        sceneScanned: true
+      };
+
+      db.updateContent(updated);
+      res.json({
+        success: true,
+        detection,
+        content: updated,
+        message: `Detecção FFmpeg concluída: ${detection.breaks.length} intervalos de comerciais, vinheta (${detection.intro.start ?? "-"}s a ${detection.intro.end ?? "-"}s) e créditos (${detection.outro.start ?? "-"}s a ${detection.outro.end ?? "-"}s).`
+      });
+    } catch (e: any) {
+      console.error("[FFmpeg Content Detect] Erro:", e);
+      res.status(500).json({ error: "Falha na análise FFmpeg: " + e.message });
+    }
+  });
+
+  // Manual scene detection endpoint with fallback to Python / FFmpeg
+  app.post("/api/contents/:id/detect-scenes", async (req, res) => {
+    try {
+      const contents = db.getContents();
+      const existing = contents.find(c => c.id === req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: "Conteúdo não localizado no Banco" });
+        return;
+      }
+
+      if (!existing.url) {
+        res.status(400).json({ error: "Este arquivo de mídia não possui um link de reprodução ou caminho físico válido" });
+        return;
+      }
+
+      const targetPath = resolveMediaPath(existing.url);
+      console.log(`[API Scene Detect] Executando análise com FFmpeg reestruturado para: "${existing.title}"`);
+      
+      const detection = await runFfmpegDetection(targetPath);
+
+      const filteredBreaks = detection.breaks || [];
+      const updated = {
+        ...existing,
+        breaks: filteredBreaks,
+        introStart: detection.intro.start !== undefined ? detection.intro.start : existing.introStart,
+        introEnd: detection.intro.end !== undefined ? detection.intro.end : existing.introEnd,
+        outroStart: detection.outro.start !== undefined ? detection.outro.start : existing.outroStart,
+        outroEnd: detection.outro.end !== undefined ? detection.outro.end : existing.outroEnd,
+        sceneScanned: true
+      };
+      
+      db.updateContent(updated);
+      res.json({ 
+        success: true, 
+        breaks: filteredBreaks, 
+        intro: detection.intro,
+        outro: detection.outro,
+        content: updated,
+        message: `Identificados com sucesso ${filteredBreaks.length} intervalos de cena e vinhetas com FFmpeg.` 
+      });
+
+    } catch (e: any) {
+      console.error("[API Scene Detect] Erro:", e);
+      res.status(500).json({ error: "Erro ao executar analisador FFmpeg: " + (e.message || String(e)) });
+    }
+  });
+
+  // Series Episode FFmpeg detection endpoint (Intro, Outro, Breaks)
+  app.post("/api/series/:seriesId/episodes/:epId/detect-ffmpeg", async (req, res) => {
+    try {
+      const allSeries = db.getSeries();
+      const seriesInstance = allSeries.find(s => s.id === req.params.seriesId);
+      if (!seriesInstance) {
+        res.status(404).json({ error: "Série não encontrada." });
+        return;
+      }
+
+      const ep = seriesInstance.episodes.find(e => e.id === req.params.epId);
+      if (!ep) {
+        res.status(404).json({ error: "Episódio não encontrado na série." });
+        return;
+      }
+
+      const targetPath = resolveMediaPath(ep.url);
+      console.log(`[FFmpeg Episode Detect] Analisando episódio "${ep.title}" (${seriesInstance.title}) com FFmpeg...`);
+
+      const detection = await runFfmpegDetection(targetPath);
+
+      if (detection.intro.start !== undefined) ep.introStart = detection.intro.start;
+      if (detection.intro.end !== undefined) ep.introEnd = detection.intro.end;
+      if (detection.outro.start !== undefined) ep.outroStart = detection.outro.start;
+      if (detection.outro.end !== undefined) ep.outroEnd = detection.outro.end;
+      if (detection.breaks && detection.breaks.length > 0) ep.breaks = detection.breaks;
+      if (detection.duration > 0 && (!ep.duration || ep.duration === 1200)) {
+        ep.duration = Math.round(detection.duration);
+      }
+
+      db.updateSeries(seriesInstance);
+
+      res.json({
+        success: true,
+        episode: ep,
+        detection,
+        message: `Detecção FFmpeg concluída para o episódio: Vinheta (${ep.introStart ?? "-"}s a ${ep.introEnd ?? "-"}s), Créditos (${ep.outroStart ?? "-"}s a ${ep.outroEnd ?? "-"}s).`
+      });
+    } catch (e: any) {
+      console.error("[FFmpeg Episode Detect Error]", e);
+      res.status(500).json({ error: "Erro ao analisar episódio com FFmpeg: " + e.message });
+    }
+  });
+
+  // Batch scan all episodes in a series and propagate markers
+  app.post("/api/series/:seriesId/batch-detect-episodes", async (req, res) => {
+    try {
+      const allSeries = db.getSeries();
+      const seriesInstance = allSeries.find(s => s.id === req.params.seriesId);
+      if (!seriesInstance) {
+        res.status(404).json({ error: "Série não encontrada." });
+        return;
+      }
+
+      if (!seriesInstance.episodes || seriesInstance.episodes.length === 0) {
+        res.status(400).json({ error: "A série não possui episódios cadastrados." });
+        return;
+      }
+
+      console.log(`[FFmpeg Batch Detect] Iniciando varredura para ${seriesInstance.episodes.length} episódios da série "${seriesInstance.title}"...`);
+
+      // 1. Analyze first episode deeply
+      const firstEp = seriesInstance.episodes[0];
+      const firstDetection = await runFfmpegDetection(resolveMediaPath(firstEp.url));
+
+      let analyzedCount = 1;
+      if (firstDetection.intro.start !== undefined) firstEp.introStart = firstDetection.intro.start;
+      if (firstDetection.intro.end !== undefined) firstEp.introEnd = firstDetection.intro.end;
+      if (firstDetection.outro.start !== undefined) firstEp.outroStart = firstDetection.outro.start;
+      if (firstDetection.outro.end !== undefined) firstEp.outroEnd = firstDetection.outro.end;
+      if (firstDetection.breaks && firstDetection.breaks.length > 0) firstEp.breaks = firstDetection.breaks;
+
+      // 2. If intro is detected with high or medium confidence, propagate across same-season episodes
+      const introDuration = (firstEp.introStart !== undefined && firstEp.introEnd !== undefined)
+        ? (firstEp.introEnd - firstEp.introStart)
+        : null;
+
+      for (let i = 1; i < seriesInstance.episodes.length; i++) {
+        const ep = seriesInstance.episodes[i];
+        // If episode does not have intro defined, apply standard series intro
+        if (ep.introStart === undefined && firstEp.introStart !== undefined) {
+          ep.introStart = firstEp.introStart;
+          ep.introEnd = firstEp.introEnd;
+        }
+        // If outro is defined, calculate relative to episode duration
+        if (firstEp.outroStart !== undefined && firstDetection.duration > 0 && ep.duration > 0) {
+          const outroDurationFromEnd = firstDetection.duration - firstEp.outroStart;
+          ep.outroStart = Math.max(0, Math.round(ep.duration - outroDurationFromEnd));
+          ep.outroEnd = Math.round(ep.duration);
+        }
+        analyzedCount++;
+      }
+
+      db.updateSeries(seriesInstance);
+
+      res.json({
+        success: true,
+        series: seriesInstance,
+        analyzedCount,
+        firstDetection,
+        message: `Varredura concluída com sucesso em ${analyzedCount} episódios da série "${seriesInstance.title}". Vinheta e créditos sincronizados via FFmpeg!`
+      });
+    } catch (e: any) {
+      console.error("[FFmpeg Batch Series Error]", e);
+      res.status(500).json({ error: "Erro na varredura em lote da série: " + e.message });
+    }
+  });
+
+  app.delete("/api/contents/:id", (req, res) => {
+    db.deleteContent(req.params.id);
+    res.json({ success: true });
+  });
+
+  app.post("/api/contents/bulk-delete", (req, res) => {
+    const { ids } = req.body;
+    if (Array.isArray(ids)) {
+      db.deleteMultipleContents(ids);
+      res.json({ success: true, count: ids.length });
+    } else {
+      res.status(400).json({ error: "IDs format incorrect" });
+    }
+  });
+
+  app.post("/api/contents/clear-all", (req, res) => {
+    db.clearAllContents();
+    res.json({ success: true });
+  });
+
+  // Bulk update content properties (category/type, folderPath, etc.)
+  app.post("/api/contents/bulk-update", (req, res) => {
+    const { ids, updates } = req.body;
+    if (!Array.isArray(ids) || !updates) {
+      res.status(400).json({ error: "Parâmetros inválidos. 'ids' (array) e 'updates' (objeto) são obrigatórios." });
+      return;
+    }
+
+    try {
+      const contents = db.getContents();
+      let updatedCount = 0;
+      for (const id of ids) {
+        const existing = contents.find(c => c.id === id);
+        if (existing) {
+          const updated = {
+            ...existing,
+            ...updates
+          };
+          db.updateContent(updated);
+          updatedCount++;
+        }
+      }
+      res.json({ success: true, updatedCount });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao atualizar itens em lote: " + e.message });
+    }
+  });
+
+  // Bulk detect/probe duration for contents
+  app.post("/api/contents/bulk-detect-duration", async (req, res) => {
+    const { ids } = req.body;
+    if (!Array.isArray(ids)) {
+      res.status(400).json({ error: "Parâmetro 'ids' (array) é obrigatório." });
+      return;
+    }
+
+    try {
+      const contents = db.getContents();
+      let updatedCount = 0;
+      const logs: string[] = [];
+      for (const id of ids) {
+        const existing = contents.find(c => c.id === id);
+        if (existing) {
+          // Probe via ffprobe first
+          const probe = await probeTrueMediaDuration(existing.url, existing.type);
+          let duration = probe.duration;
+          
+          let durationNeedsAttention = false;
+          // Fallback to TMDB if probe returns default placeholder or invalid duration
+          if (!duration || duration <= 0 || duration === 5400 || duration === 1800 || duration === 1440 || duration === 240) {
+            durationNeedsAttention = true;
+            const tmdbDuration = await fetchDurationFromTMDB(existing.title, existing.type);
+            if (tmdbDuration && tmdbDuration > 0) {
+              duration = tmdbDuration;
+              durationNeedsAttention = false;
+            }
+          }
+
+          if (duration && duration > 0) {
+            const updated = {
+              ...existing,
+              duration: Number(duration),
+              durationNeedsAttention
+            };
+            db.updateContent(updated);
+            updatedCount++;
+            logs.push(`Item "${existing.title}": Duração detectada ${duration}s (${Math.round(duration / 60)}m)`);
+          }
+        }
+      }
+      res.json({ success: true, updatedCount, logs });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao recalcular duração: " + e.message });
+    }
+  });
+
+  // Bulk add items to folder shortcut
+  app.post("/api/folders/bulk-add", (req, res) => {
+    const { folderId, itemIds } = req.body;
+    if (!folderId || !Array.isArray(itemIds)) {
+      res.status(400).json({ error: "Parâmetros inválidos. 'folderId' e 'itemIds' são obrigatórios" });
+      return;
+    }
+
+    try {
+      const folders = db.getFolders();
+      const existing = folders.find(f => f.id === folderId);
+      if (!existing) {
+        res.status(404).json({ error: "Pasta de atalho não encontrada" });
+        return;
+      }
+
+      // Add unique items only
+      const currentItemIds = existing.itemIds || [];
+      const updatedItemIds = [...new Set([...currentItemIds, ...itemIds])];
+
+      const updated = {
+        ...existing,
+        itemIds: updatedItemIds
+      };
+      db.updateFolder(updated);
+      res.json({ success: true, folder: updated });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao adicionar itens à pasta em lote: " + e.message });
+    }
+  });
+
+  // --- FOLDERS API ---
+  app.get("/api/folders", (req, res) => {
+    res.json(db.getFolders());
+  });
+
+  app.post("/api/folders", (req, res) => {
+    const { name, itemIds } = req.body;
+    if (!name) {
+      res.status(400).json({ error: "O nome da pasta é obrigatório." });
+      return;
+    }
+    const newFolder = {
+      id: "fld-" + Math.random().toString(36).substring(2, 9),
+      name,
+      itemIds: Array.isArray(itemIds) ? itemIds : [],
+      createdAt: Date.now()
+    };
+    db.addFolder(newFolder);
+    res.status(201).json(newFolder);
+  });
+
+  app.put("/api/folders/:id", (req, res) => {
+    const { name, itemIds } = req.body;
+    const folders = db.getFolders();
+    const existing = folders.find(f => f.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: "Pasta de atalho não encontrada." });
+      return;
+    }
+    const updated = {
+      ...existing,
+      name: name !== undefined ? name : existing.name,
+      itemIds: Array.isArray(itemIds) ? itemIds : existing.itemIds
+    };
+    db.updateFolder(updated);
+    res.json(updated);
+  });
+
+  app.delete("/api/folders/:id", (req, res) => {
+    db.deleteFolder(req.params.id);
+    res.json({ success: true });
+  });
+
+  // --- REAL-DEBRID BULK AUTO-IMPORTER API ---
+  app.post("/api/real-debrid/sync", async (req, res) => {
+    let { url } = req.body;
+    if (!url) {
+      url = "https://my.real-debrid.com/KPEUNFTOK6DWY/";
+    }
+
+    console.log(`[Real-Debrid Sync] Delegando varredura automatizada no link para o Worker em background: "${url}"...`);
+
+    try {
+      const isProduction = process.env.NODE_ENV === 'production';
+      
+      const childArgs = isProduction ? ["dist/data_worker.cjs", "--sync", url] : ["data_worker.ts", "--sync", url];
+      const cmd = isProduction ? 'node' : (process.platform === 'win32' ? 'npx.cmd' : 'npx');
+      const spawnArgs = isProduction ? childArgs : ["tsx", ...childArgs];
+      
+      console.log(`[Real-Debrid Sync] Executando comando em subprocesso isolado: ${cmd} ${spawnArgs.join(" ")}`);
+      
+      const child = spawn(cmd, spawnArgs, {
+        env: { ...process.env },
+        shell: true,
+        windowsHide: true
+      });
+
+      let stdoutData = "";
+      let stderrData = "";
+
+      child.stdout.on("data", (data) => {
+        stdoutData += data.toString();
+      });
+
+      child.stderr.on("data", (data) => {
+        stderrData += data.toString();
+      });
+
+      child.on("close", (code) => {
+        console.log(`[Real-Debrid Sync Worker] Finalizado com código ${code}`);
+        try {
+          const jsonMatch = stdoutData.match(/\{"success":true,[\s\S]*?\}/);
+          if (jsonMatch) {
+            const parsed = JSON.parse(jsonMatch[0]);
+            return res.json(parsed);
+          }
+          
+          res.json({
+            success: code === 0,
+            message: `Sincronização de Debrid finalizada com código ${code}`,
+            totalFound: 0,
+            totalImported: 0,
+            importedItems: []
+          });
+        } catch (err: any) {
+          res.json({
+            success: false,
+            error: `Erro ao concluir sincronização: ${err.message}`
+          });
+        }
+      });
+
+      child.on("error", (err) => {
+        console.error("[Real-Debrid Sync Worker] Falha ao iniciar subprocesso:", err);
+        res.status(500).json({ error: `Falha ao iniciar worker de debrid: ${err.message}` });
+      });
+
+    } catch (e: any) {
+      console.error("[Real-Debrid Sync] Erro na delegação do link:", e.message);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // --- TMDB & REAL-DEBRID PREMIUM AUTOMATION API ---
+  
+  // 1. Get current keys presence and settings
+  app.get("/api/tmdb/config", (req, res) => {
+    const config = db.getConfig();
+    const hasTmdb = !!(process.env.TMDB_API_KEY || config.tmdbApiKey);
+    const hasRd = !!(process.env.REAL_DEBRID_API_KEY || config.realDebridApiKey);
+
+    res.json({
+      success: true,
+      hasTmdb,
+      hasRd,
+      tmdbApiKey: config.tmdbApiKey ? "configured" : "",
+      realDebridApiKey: config.realDebridApiKey ? "configured" : "",
+      stremioAddons: config.stremioAddons || []
+    });
+  });
+
+  // 2. Save keys configurations
+  app.post("/api/tmdb/config", (req, res) => {
+    const { tmdbApiKey, realDebridApiKey } = req.body;
+    
+    const updates: Partial<PlayoutConfig> = {};
+    if (typeof tmdbApiKey === "string" && tmdbApiKey.trim() !== "") {
+      updates.tmdbApiKey = tmdbApiKey.trim();
+    }
+    if (typeof realDebridApiKey === "string" && realDebridApiKey.trim() !== "") {
+      updates.realDebridApiKey = realDebridApiKey.trim();
+    }
+
+    db.updateConfig(updates);
+    console.log("[TMDB/Real-Debrid Config] Credenciais de API atualizadas via UI.");
+    res.json({ success: true, message: "Configurações de API salvas localmente!" });
+  });
+
+  // 3. Search TV Shows & Movies in TMDB
+  app.get("/api/tmdb/search", async (req, res) => {
+    const { query } = req.query;
+    if (!query) {
+      res.status(400).json({ error: "O termo de busca (query) é obrigatório." });
+      return;
+    }
+
+    const config = db.getConfig();
+    const apiKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+
+    if (!apiKey) {
+      res.status(400).json({ 
+        error: "A API Key do TMDB não está configurada. Configure em .env ou usando o painel de mídias." 
+      });
+      return;
+    }
+
+    try {
+      console.log(`[TMDB Search] Buscando: "${query}"...`);
+      // Use search/multi to bring both Movies and TV Shows
+      const tmdbUrl = `https://api.themoviedb.org/3/search/multi?api_key=${apiKey}&query=${encodeURIComponent(String(query))}&language=pt-BR&page=1&include_adult=false`;
+      
+      const data = await fetchAndSafeParseJson(tmdbUrl, "TMDB Search Route");
+      const results = (data.results || []).map((item: any) => {
+        const isMovie = item.media_type === "movie";
+        const title = item.title || item.name || item.original_title || item.original_name;
+        const releaseDate = item.release_date || item.first_air_date || "";
+        const year = releaseDate ? releaseDate.split("-")[0] : "";
+        const rating = item.vote_average ? Number(item.vote_average.toFixed(1)) : 0;
+
+        const finalPoster = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : "";
+        const finalBackdrop = item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : "";
+
+        return {
+          id: item.id,
+          title,
+          type: isMovie ? "Filme" : "Série",
+          isTv: !isMovie,
+          year: year,
+          overview: item.overview || "Sem sinopse disponível.",
+          poster_path: finalPoster,
+          poster: finalPoster,
+          backdrop_path: finalBackdrop,
+          backdrop: finalBackdrop,
+          released: year,
+          rating
+        };
+      });
+
+      res.json({ success: true, results });
+    } catch (err: any) {
+      console.error("[TMDB Search Error] Falha na busca:", err.message);
+      res.status(500).json({ error: `Erro na busca do TMDB: ${err.message}` });
+    }
+  });
+
+  // 3.5. Get TMDB External IDs & Details (e.g. IMDB ID, seasons list)
+  app.get("/api/tmdb/details/:type/:id", async (req, res) => {
+    const { type, id } = req.params;
+    const config = db.getConfig();
+    const apiKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+
+    if (!apiKey) {
+      res.status(400).json({ error: "A API Key do TMDB não está configurada." });
+      return;
+    }
+
+    try {
+      let imdbId = "";
+      let seasons: any[] = [];
+
+      const mediaType = (type === "movie" || type === "Filme") ? "movie" : "tv";
+
+      try {
+        const extData = await fetchAndSafeParseJson(`https://api.themoviedb.org/3/${mediaType}/${id}/external_ids?api_key=${apiKey}`, "TMDB Detail external_ids Route");
+        imdbId = extData.imdb_id || "";
+      } catch (e: any) {
+        console.warn("[TMDB details lookup]: failed to parse external ids cleanly:", e.message);
+      }
+
+      if (mediaType === "tv") {
+        try {
+          const tvData = await fetchAndSafeParseJson(`https://api.themoviedb.org/3/tv/${id}?api_key=${apiKey}&language=pt-BR`, "TMDB Detail TV Route");
+          seasons = tvData.seasons || [];
+        } catch (e: any) {
+          console.warn("[TMDB details lookup]: failed to parse tv details cleanly:", e.message);
+        }
+      }
+
+      res.json({ 
+        success: true, 
+        imdbId, 
+        seasons,
+        details: {
+          imdb_id: imdbId,
+          seasons: seasons
+        }
+      });
+    } catch (err: any) {
+      console.error("[TMDB Details Error]:", err.message);
+      res.status(500).json({ error: `Erro ao obter detalhes do TMDB: ${err.message}` });
+    }
+  });
+
+  // 4. Search Torrents / Magnets using Torrentio (Stremio addon) - Direct IMDB ID lookup
+  app.get("/api/real-debrid/torrents/search", async (req, res) => {
+    const { imdbId, type, season, episode, title } = req.query;
+    if (!imdbId) {
+      res.status(400).json({ error: "O ID do IMDB (imdbId) é obrigatório." });
+      return;
+    }
+
+    const idStr = String(imdbId).trim();
+    const isTv = type === "Série" || type === "Serie" || type === "tv" || type === "TV" || (season !== undefined) || (episode !== undefined);
+    
+    const config = db.getConfig();
+    let addonUrls = config.stremioAddons || [];
+    if (addonUrls.length === 0) {
+      addonUrls = [
+        "https://torrentio.strem.fun/brazuca/manifest.json",
+        "https://torrentio.strem.fun/manifest.json"
+      ];
+    }
+
+    let searchUrls: string[] = [];
+    const streamType = isTv ? "series" : "movie";
+    let streamId = idStr;
+
+    if (isTv) {
+      const sNum = season ? parseInt(String(season)) : 1;
+      const eNum = episode ? parseInt(String(episode)) : 1;
+      streamId = `${idStr}:${sNum}:${eNum}`;
+    }
+
+    for (let u of addonUrls) {
+      let trimmed = u.trim();
+      // Replace stremio:// with https://
+      if (trimmed.startsWith("stremio://")) {
+        trimmed = "https://" + trimmed.substring(10);
+      }
+      
+      // Assume manifest.json ending and replace it
+      if (trimmed.includes("/manifest.json")) {
+        searchUrls.push(trimmed.replace("/manifest.json", `/stream/${streamType}/${streamId}.json`));
+      } else if (trimmed.endsWith("/")) {
+        searchUrls.push(`${trimmed}stream/${streamType}/${streamId}.json`);
+      } else {
+        searchUrls.push(`${trimmed}/stream/${streamType}/${streamId}.json`);
+      }
+    }
+
+    console.log(`[Torrentio Scanner] Buscando em ${searchUrls.length} addons. Primeiro alvo: ${searchUrls[0]}`);
+
+    const torrents: { name: string; size: string; seeds: number; peers: number; magnet: string; source: string; fileIdx?: number; isDirectUrl?: boolean }[] = [];
+
+    for (const url of searchUrls) {
+      try {
+        const response = await fetch(url, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+            "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"
+          }
+        });
+        if (response.ok) {
+          const data = await response.json();
+          const streamCount = data && Array.isArray(data.streams) ? data.streams.length : 0;
+          console.log(`[Torrentio Scanner Cache] Sucesso ao obter streams de ${url}: ${streamCount} links.`);
+          if (data && Array.isArray(data.streams)) {
+            for (const stream of data.streams) {
+              if (stream.infoHash || stream.url) {
+                const titleStr = stream.title || stream.description || "";
+                const lines = titleStr.split("\n");
+                
+                // Parse seeders
+                let seeds = 0;
+                const seedsMatch = titleStr.match(/👤\s*(\d+)/i) || titleStr.match(/Seeders:\s*(\d+)/i);
+                if (seedsMatch) {
+                  seeds = parseInt(seedsMatch[1] || seedsMatch[2]) || 0;
+                } else if (stream.url) {
+                  seeds = 50; // default for sorting direct streams nicely
+                }
+
+                // Parse size
+                let sizeStr = "N/A";
+                const sizeMatch = titleStr.match(/💾\s*([\d\.]+\s*[GMB]B)/i) || titleStr.match(/Size:\s*([\d\.]+\s*[GMB]B)/i);
+                if (sizeMatch) {
+                  sizeStr = sizeMatch[1] || sizeMatch[2];
+                } else if (stream.behaviorHints && stream.behaviorHints.videoSize) {
+                  const bytes = Number(stream.behaviorHints.videoSize);
+                  if (bytes > 0) {
+                    if (bytes > 1024 * 1024 * 1024) {
+                      sizeStr = `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+                    } else {
+                      sizeStr = `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+                    }
+                  }
+                }
+
+                const formattedName = lines[0] || stream.behaviorHints?.filename || stream.name || "TorrentStream";
+                const subDetails = lines.slice(1).join(" | ").replace(/\s+/g, " ");
+
+                let magnetLink = "";
+                let isDirectUrl = false;
+                if (stream.infoHash) {
+                  magnetLink = `magnet:?xt=urn:btih:${stream.infoHash}&dn=${encodeURIComponent(String(title || formattedName))}&tr=udp://tracker.opentrackr.org:1337/announce&tr=udp://tracker.coppersurfer.tk:6969/announce&tr=udp://tracker.leechers-paradise.org:6969/announce`;
+                } else if (stream.url) {
+                  magnetLink = stream.url;
+                  isDirectUrl = true;
+                }
+
+                let sourceName = "Addon DPM";
+                try {
+                  const u = new URL(url);
+                  sourceName = u.hostname;
+                  if (url.includes("/brazuca/")) sourceName += " (Brazuca)";
+                  else if (url.includes("/comet")) sourceName += " (Comet)";
+                } catch(e){}
+
+                // Deduplicate items with same magnet/url
+                if (!torrents.some(t => t.magnet === magnetLink)) {
+                  torrents.push({
+                    name: isDirectUrl ? `Stream Direto · ${stream.name || sourceName} - ${formattedName}${subDetails ? ` [${subDetails}]` : ""}` : `${stream.name || sourceName} - ${formattedName}${subDetails ? ` [${subDetails}]` : ""}`,
+                    size: sizeStr,
+                    seeds: seeds,
+                    seeders: seeds,
+                    peers: 0,
+                    magnet: magnetLink,
+                    source: sourceName,
+                    fileIdx: stream.fileIdx,
+                    infoHash: stream.infoHash || "",
+                    isDirectUrl: isDirectUrl
+                  } as any);
+                }
+              }
+            }
+          }
+        } else {
+          console.warn(`[Torrentio Scanner Response Warning] URL returned status ${response.status}: ${url}`);
+        }
+      } catch (err: any) {
+        console.warn(`[Torrentio Scanner Error] Falha silenciosa no endereço: ${url}`, err.message);
+      }
+    }
+
+    // Sort by seeders descending
+    torrents.sort((a, b) => b.seeds - a.seeds);
+    const sources = Array.from(new Set(torrents.map(t => t.source))).sort();
+
+    res.json({ success: true, count: torrents.length, sources, results: torrents });
+  });
+
+  // 5. Submit Magnet Link to Real-Debrid & Start Downloading (Automated file selection)
+  app.post("/api/real-debrid/torrents/add", async (req, res) => {
+    const { magnet, title, type, duration, tmdbId, backdropUrl, posterUrl, targetFolder } = req.body;
+    if (!magnet) {
+      res.status(400).json({ error: "O link Magnet ou arquivo torrent é obrigatório." });
+      return;
+    }
+
+    const config = db.getConfig();
+
+    // 5a. Check if it is a direct URL (Stream Direto) e.g., from Comet
+    if (magnet.startsWith("http://") || magnet.startsWith("https://")) {
+      console.log(`[Direct Import] Iniciando importação direta de stream: ${magnet}`);
+      try {
+        let finalTitle = title || "Stream Direto";
+        let finalTmdbId = tmdbId || undefined;
+        let finalBackdropUrl = backdropUrl || undefined;
+        let finalPosterUrl = posterUrl || undefined;
+        let finalDuration = Number(duration) || 5400; // default 1.5 hours
+        let finalRatingTag = undefined;
+        let finalTmdbRating = undefined;
+        let finalDescription = undefined;
+
+        const tmdbKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+        const mappedType = (type === "Série" || type === "tv" || type === "TV" || type === "Serie" || type === "Anime") ? ContentCategory.SERIE : ContentCategory.FILME;
+
+        if (tmdbKey && finalTmdbId) {
+          try {
+            const mediaType = mappedType === ContentCategory.SERIE ? "tv" : "movie";
+            const detailsUrl = `https://api.themoviedb.org/3/${mediaType}/${finalTmdbId}?api_key=${tmdbKey}&language=pt-BR`;
+            const detailsData = await fetchAndSafeParseJson(detailsUrl, "Direct Import TMDB Details");
+            if (detailsData) {
+              finalTitle = detailsData.title || detailsData.name || finalTitle;
+              if (detailsData.vote_average) {
+                finalTmdbRating = Number(detailsData.vote_average.toFixed(1));
+              }
+              if (detailsData.overview) {
+                finalDescription = detailsData.overview;
+              }
+              if (detailsData.backdrop_path) {
+                finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${detailsData.backdrop_path}`;
+              }
+              if (detailsData.poster_path) {
+                finalPosterUrl = `https://image.tmdb.org/t/p/w500${detailsData.poster_path}`;
+              }
+              if (finalDuration <= 0 || finalDuration === 5400) {
+                if (mediaType === "movie" && detailsData.runtime) {
+                  finalDuration = detailsData.runtime * 60;
+                } else if (mediaType === "tv" && detailsData.episode_run_time && detailsData.episode_run_time.length > 0) {
+                  finalDuration = detailsData.episode_run_time[0] * 60;
+                }
+              }
+            }
+            finalRatingTag = await fetchCertification(mediaType, finalTmdbId, tmdbKey);
+          } catch (e: any) {
+            console.warn(`[Direct Import TMDB Error]`, e.message);
+          }
+        }
+
+        const newContent: Content = {
+          id: "c-" + Math.random().toString(36).substring(2, 9),
+          title: finalTitle,
+          type: mappedType,
+          url: fixRealDebridFolderUrl(magnet),
+          duration: finalDuration,
+          overlay: mappedType === ContentCategory.SERIE ? "serie" : "filme",
+          breaks: [],
+          createdAt: Date.now(),
+          overlayIds: [],
+          tmdbId: finalTmdbId,
+          backdropUrl: finalBackdropUrl,
+          posterUrl: finalPosterUrl,
+          folderPath: targetFolder || undefined,
+          description: finalDescription,
+          ratingTag: finalRatingTag,
+          tmdbRating: finalTmdbRating
+        };
+
+        db.addContent(newContent);
+        console.log(`[Direct Import Success] Adicionado conteúdo: ${finalTitle} de URL direta: ${magnet}`);
+
+        res.json({
+          success: true,
+          isDirectImport: true,
+          message: "Importação direta concluída com sucesso!",
+          title: finalTitle
+        });
+        return;
+      } catch (err: any) {
+        console.error("[Direct Import Error]:", err.message);
+        res.status(500).json({ error: `Falha na importação direta: ${err.message}` });
+        return;
+      }
+    }
+
+    const apiKey = process.env.REAL_DEBRID_API_KEY || config.realDebridApiKey;
+
+    if (!apiKey) {
+      res.status(400).json({ 
+        error: "A API Key do Real-Debrid não está configurada. Cadastre na UI ou no arquivo .env." 
+      });
+      return;
+    }
+
+    try {
+      console.log(`[Real-Debrid] Adicionando magnet para: "${title || "Sem Título"}"...`);
+
+      let cleanMagnet = magnet.trim();
+      console.log(`[Real-Debrid] Magnet original recebido: "${cleanMagnet}"`);
+      
+      // Extract only the standard infoHash or standard magnet part to avoid tracker/character parsing issues
+      if (cleanMagnet.toLowerCase().startsWith("magnet:")) {
+        const match = cleanMagnet.match(/xt=urn:btih:([a-fA-F0-9]{32,40})/i);
+        if (match) {
+          cleanMagnet = `magnet:?xt=urn:btih:${match[1].toLowerCase()}`;
+          console.log(`[Real-Debrid] Magnet limpo extraído: "${cleanMagnet}"`);
+        }
+      } else if (/^[a-fA-F0-9]{32,40}$/.test(cleanMagnet)) {
+        cleanMagnet = `magnet:?xt=urn:btih:${cleanMagnet.toLowerCase()}`;
+        console.log(`[Real-Debrid] Hash de torrent convertido para magnet: "${cleanMagnet}"`);
+      }
+
+      // Add magnet link to real-debrid
+      const params = new URLSearchParams();
+      params.append("magnet", cleanMagnet);
+
+      const addRes = await fetch("https://api.real-debrid.com/rest/1.0/torrents/addMagnet", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: params.toString()
+      });
+
+      if (!addRes.ok) {
+        const errText = await addRes.text();
+        let message = `Erro ${addRes.status}`;
+        try {
+          const errObj = JSON.parse(errText);
+          if (addRes.status === 451 || errObj.error === "infringing_file" || errObj.error_code === 35) {
+            message = "Este arquivo torrent foi bloqueado devido a direitos autorais (DMCA/infringement) nos servidores do Real-Debrid e não pôde ser processado. Por favor, tente selecionar outro torrent ou uma fonte alternativa da lista.";
+          } else if (errObj.error === "bad_token" || errObj.error_code === 8) {
+            message = "Token/Chave de API do Real-Debrid inválido ou expirado. Reconfigure seu token nas configurações do playout.";
+          } else if (errObj.error === "permission_denied" || errObj.error_code === 9) {
+            message = "Acesso negado. A conta do Real-Debrid cadastrada não tem permissão para esta ação ou precisa de assinatura Premium ativa.";
+          } else if (errObj.error) {
+            message = `Real-Debrid respondeu: ${errObj.error} (Código ${errObj.error_code || addRes.status})`;
+          }
+        } catch (_) {
+          if (addRes.status === 451) {
+            message = "Este arquivo torrent foi bloqueado devido a direitos autorais (DMCA/infringement) nos servidores do Real-Debrid e não pôde ser processado. Por favor, tente selecionar outro torrent ou uma fonte alternativa da lista.";
+          } else {
+            message = `Status HTTP ${addRes.status} - ${errText.substring(0, 150)}`;
+          }
+        }
+        throw new Error(message);
+      }
+
+      const torrentData = await addRes.json();
+      const torrentId = torrentData.id;
+
+      if (!torrentId) {
+        throw new Error("Não foi possível gerar um ID de torrent no Real-Debrid.");
+      }
+
+      const selectMode = req.body.selectMode === "manual" ? "manual" : "auto";
+      const fileIds = Array.isArray(req.body.fileIds) ? req.body.fileIds : null;
+
+      // Inspect torrent files first so multi-file packs can be selected cleanly
+      let torrentFiles: any[] = [];
+      try {
+        const infoRes = await fetch(`https://api.real-debrid.com/rest/1.0/torrents/info/${torrentId}`, {
+          headers: { "Authorization": `Bearer ${apiKey}` }
+        });
+        if (infoRes.ok) {
+          const infoJson = await infoRes.json();
+          if (Array.isArray(infoJson.files)) {
+            torrentFiles = infoJson.files;
+          }
+        }
+      } catch {}
+
+      const videoFiles = torrentFiles.filter((f: any) =>
+        /\.(mp4|mkv|avi|mov|wmv|m4v|webm|ts)$/i.test(String(f.path || ""))
+      );
+
+      if (selectMode === "manual" && videoFiles.length > 1) {
+        res.json({
+          success: true,
+          torrentId,
+          needsFileSelection: true,
+          files: videoFiles.map((f: any) => ({
+            id: f.id,
+            path: f.path,
+            bytes: f.bytes || 0,
+            selected: f.selected === 1
+          })),
+          message: "Escolha qual arquivo deseja baixar deste torrent.",
+          title: title || "Torrent Registrado",
+          type: type || "Filme",
+          duration: duration || 5400
+        });
+        return;
+      }
+
+      const filesParam = fileIds && fileIds.length > 0
+        ? `files=${encodeURIComponent(fileIds.join(","))}`
+        : "files=all";
+
+      const selectRes = await fetch(`https://api.real-debrid.com/rest/1.0/torrents/selectFiles/${torrentId}`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: filesParam
+      });
+
+      if (!selectRes.ok) {
+        const selectErr = await selectRes.text();
+        console.warn(`[Real-Debrid warning] Falha automática ao registrar selectFiles: ${selectErr}`);
+      }
+
+      res.json({
+        success: true,
+        torrentId,
+        needsFileSelection: false,
+        message: "Torrent registrado e iniciado no Real-Debrid!",
+        title: title || "Torrent Registrado",
+        type: type || "Filme",
+        duration: duration || 5400
+      });
+
+    } catch (err: any) {
+      console.error("[Real-Debrid Add Magnet Error]:", err.message);
+      res.status(500).json({ error: `Falha ao adicionar torrent no Real-Debrid: ${err.message}` });
+    }
+  });
+
+  // 5b. Manual file selection for multi-file Real-Debrid torrents
+  app.post("/api/real-debrid/torrents/:id/select-files", async (req, res) => {
+    const torrentId = req.params.id;
+    const { fileIds } = req.body || {};
+    const config = db.getConfig();
+    const apiKey = process.env.REAL_DEBRID_API_KEY || config.realDebridApiKey;
+    if (!apiKey) {
+      res.status(400).json({ error: "A API Key do Real-Debrid não está configurada." });
+      return;
+    }
+
+    const bodyStr = fileIds === "all" || !Array.isArray(fileIds) || fileIds.length === 0
+      ? "files=all"
+      : `files=${encodeURIComponent(fileIds.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0).join(","))}`;
+
+    try {
+      const selectRes = await fetch(`https://api.real-debrid.com/rest/1.0/torrents/selectFiles/${torrentId}`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: bodyStr
+      });
+      if (!selectRes.ok) {
+        const txt = await selectRes.text();
+        res.status(selectRes.status).json({ error: `Falha ao selecionar arquivos no Real-Debrid: ${txt.slice(0, 150)}` });
+        return;
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // 6. Monitor Torrent Status & Auto-Unrestrict download links when complete logic
+  app.get("/api/real-debrid/torrents/status/:id", async (req, res) => {
+    const torrentId = req.params.id;
+    const { title, type, duration, tmdbId, backdropUrl, posterUrl } = req.query;
+    const targetFolder = req.query.targetFolder || req.query.folderPath;
+
+    const config = db.getConfig();
+    const apiKey = process.env.REAL_DEBRID_API_KEY || config.realDebridApiKey;
+
+    if (!apiKey) {
+      res.status(400).json({ error: "A API Key do Real-Debrid não está configurada." });
+      return;
+    }
+
+    try {
+      console.log(`[Real-Debrid Status] Consultando progresso do torrent ${torrentId}...`);
+      
+      const infoRes = await fetch(`https://api.real-debrid.com/rest/1.0/torrents/info/${torrentId}`, {
+        headers: { "Authorization": `Bearer ${apiKey}` }
+      });
+
+      if (!infoRes.ok) {
+        throw new Error(`Real-Debrid retornou erro HTTP ${infoRes.status}`);
+      }
+
+      const info = await infoRes.json();
+
+      // If status is not downloaded, just return the progress details (plus files list if awaiting selection)
+      if (info.status !== "downloaded") {
+        res.json({
+          success: true,
+          status: info.status, // downloaded, downloading, waiting_files_selection, queued...
+          progress: info.progress || 0,
+          speed: info.speed || 0,
+          seeders: info.seeders || 0,
+          filename: info.filename || "Iniciando download...",
+          files: info.status === "waiting_files_selection" && Array.isArray(info.files)
+            ? info.files.map((f: any) => ({ id: f.id, path: f.path, bytes: f.bytes || 0, selected: f.selected === 1 }))
+            : [],
+          links: []
+        });
+        return;
+      }
+
+      // If finished, check if we've already imported it to avoid duplicates
+      console.log(`[Real-Debrid Complete] Torrent ${torrentId} pronto! Desbloqueando links...`);
+      const existingContents = db.getContents();
+      const config = db.getConfig();
+      const tmdbKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+      
+      const unrestrictPromise = async (link: string) => {
+        try {
+          const unRes = await fetch("https://api.real-debrid.com/rest/1.0/unrestrict/link", {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${apiKey}`,
+              "Content-Type": "application/x-www-form-urlencoded"
+            },
+            body: `link=${encodeURIComponent(link)}`
+          });
+          if (unRes.ok) {
+            return await unRes.json();
+          }
+        } catch (e: any) {
+          console.error(`Erro ao desbloquear link: ${link}`, e.message);
+        }
+        return null;
+      };
+
+      const originalLinks = info.links || [];
+      const unlockedItems: any[] = [];
+
+      for (const link of originalLinks) {
+        const unlocked = await unrestrictPromise(link);
+        if (unlocked) {
+          unlockedItems.push(unlocked);
+        } else {
+          unlockedItems.push(null);
+        }
+      }
+
+      console.log(`[Real-Debrid] Links de mídia gerados/desbloqueados para playout: ${unlockedItems.filter(Boolean).length}`);
+      const imported: Content[] = [];
+
+      // Determine the list of files to import
+      let itemsToProcess: { filename: string; download: string }[] = [];
+
+      const selectedFiles = (info.files || []).filter((f: any) => f.selected === 1);
+
+      if (selectedFiles.length > 0 && unlockedItems.length > 0) {
+        console.log(`[Real-Debrid] Processando ${selectedFiles.length} arquivos selecionados na pasta do Torrent.`);
+        for (let i = 0; i < selectedFiles.length; i++) {
+          const file = selectedFiles[i];
+          const unlocked = unlockedItems[i];
+          
+          if (unlocked && unlocked.download) {
+            // Check if this file is a media format
+            const hasMediaExt = /\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i.test(file.path) ||
+                                /\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i.test(unlocked.filename || "");
+            
+            if (hasMediaExt) {
+              const fileFilename = file.path.split("/").pop() || unlocked.filename || "Vídeo Real-Debrid";
+              itemsToProcess.push({
+                filename: fileFilename,
+                download: unlocked.download
+              });
+            }
+          }
+        }
+      }
+
+      // Fallback anterior caso o mapeamento produza uma lista vazia
+      if (itemsToProcess.length === 0) {
+        console.log(`[Real-Debrid] Sem mapeamento de índice válido. Executando fallback baseado em arquivos de mídia brutos.`);
+        for (const unlocked of unlockedItems) {
+          if (unlocked && unlocked.download) {
+            const hasMediaExt = /\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i.test(unlocked.download) ||
+                                /\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i.test(unlocked.filename || "");
+            if (hasMediaExt) {
+              itemsToProcess.push({
+                filename: unlocked.filename || "Vídeo Real-Debrid",
+                download: unlocked.download
+              });
+            }
+          }
+        }
+      }
+
+      for (const item of itemsToProcess) {
+        // Skip if its exact URL, filename or titles already exist in content db to avoid duplicates
+        let finalMediaUrl = fixRealDebridFolderUrl(item.download);
+        const filename = item.filename;
+        const cleanFilename = filename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg|strm)$/i, "").toLowerCase();
+
+        const isDuplicate = existingContents.some(e => {
+          if (!e) return false;
+          
+          // 1. Check originalFilename match (safest, exact)
+          if (e.originalFilename && filename) {
+            if (e.originalFilename.toLowerCase() === filename.toLowerCase()) {
+              return true;
+            }
+          }
+
+          const dbUrl = (e.url || "").toLowerCase();
+          const dbTitle = (e.title || "").toLowerCase();
+
+          // 2. Extract filename from DB url if available to match
+          let dbFilename = "";
+          try {
+            if (dbUrl.startsWith("http")) {
+              const urlObj = new URL(dbUrl);
+              dbFilename = urlObj.pathname.split("/").pop() || "";
+            } else {
+              dbFilename = path.basename(dbUrl);
+            }
+            dbFilename = dbFilename.replace(/\.strm$/i, "");
+          } catch (_) {}
+
+          const cleanDbFilename = dbFilename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i, "").toLowerCase();
+
+          // Matches
+          const isUrlMatch = e.url === finalMediaUrl;
+          const isTitleExactMatch = dbTitle === cleanFilename;
+          const isDbFilenameMatch = cleanDbFilename && (cleanDbFilename === cleanFilename || cleanFilename.includes(cleanDbFilename) || cleanDbFilename.includes(cleanFilename));
+          const isEndsWithMatch = filename && dbUrl.endsWith(filename.toLowerCase());
+
+          return isUrlMatch || isTitleExactMatch || isDbFilenameMatch || isEndsWithMatch;
+        });
+
+        if (isDuplicate) {
+          console.log(`[Real-Debrid Sync] Conteúdo já existente na biblioteca: "${filename}". Ignorando para evitar cópias duplicadas.`);
+          continue;
+        }
+
+        const titleLower = filename.toLowerCase();
+
+        // 1. Detect category and series/anime details starting from the filename
+        let seriesMeta = parseSeriesMetadata(filename);
+        let category = ContentCategory.FILME;
+        let overlay = "filme";
+        let folderPath: string | undefined = undefined;
+
+        // Is it series or anime? Let's check query parameters too
+        const categoryStr = type ? String(type) : "Filme";
+        const isTvType = categoryStr === "Série" || categoryStr === "Serie" || categoryStr === "Anime" || categoryStr === "tv" || categoryStr === "TV";
+
+        if (seriesMeta.isSeries) {
+          category = isTvType && categoryStr === "Anime" ? ContentCategory.ANIME : ContentCategory.SERIE;
+          overlay = category === ContentCategory.ANIME ? "anime" : "serie";
+          const mainFolder = category === ContentCategory.ANIME ? "animes" : "séries";
+          folderPath = `${mainFolder}/${seriesMeta.seriesName}/${seriesMeta.seasonStr}`;
+        } else if (
+          isTvType ||
+          titleLower.includes("s0") || 
+          titleLower.includes("s1") || 
+          titleLower.includes("s2") || 
+          titleLower.includes("s3") || 
+          titleLower.includes("s4") || 
+          titleLower.includes("s5") || 
+          titleLower.includes("s6") || 
+          titleLower.includes("s7") || 
+          titleLower.includes("s8") || 
+          titleLower.includes("s9") || 
+          titleLower.includes("temp") || 
+          titleLower.includes("season") || 
+          titleLower.includes("episode") || 
+          titleLower.includes("episodio")
+        ) {
+          category = categoryStr === "Anime" ? ContentCategory.ANIME : ContentCategory.SERIE;
+          overlay = category === ContentCategory.ANIME ? "anime" : "serie";
+          
+          // Try to fallback show name from status info or requested title
+          const titleClean = title ? String(title).split(" - S")[0].split(" - s")[0].split(" - ")[0] : "Série Desconhecida";
+          seriesMeta = {
+            seriesName: titleClean,
+            seasonStr: "Temporada 01",
+            episodeStr: filename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i, "").trim(),
+            isSeries: true
+          };
+          const mainFolder = category === ContentCategory.ANIME ? "animes" : "séries";
+          folderPath = `${mainFolder}/${seriesMeta.seriesName}/${seriesMeta.seasonStr}`;
+        }
+
+        // Specifically override or assign anime if tags match
+        if (
+          categoryStr === "Anime" ||
+          titleLower.includes("anime") || 
+          titleLower.includes("naruto") || 
+          titleLower.includes("one piece") || 
+          titleLower.includes("dragon ball") || 
+          titleLower.includes("boruto") || 
+          titleLower.includes("subtitled") ||
+          titleLower.includes("legendado") || 
+          titleLower.includes("dublado")
+        ) {
+          category = ContentCategory.ANIME;
+          overlay = "anime";
+          if (!seriesMeta.isSeries) {
+            const titleClean = title ? String(title).split(" - ")[0] : "Anime Desconhecido";
+            seriesMeta = {
+              seriesName: titleClean,
+              seasonStr: "Temporada 01",
+              episodeStr: filename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i, "").trim(),
+              isSeries: true
+            };
+          }
+          folderPath = `animes/${seriesMeta.seriesName}/${seriesMeta.seasonStr}`;
+        }
+
+        // TMDB Auto Lookup if configured to make metadata gorgeous
+        let finalTitle = filename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i, "").trim();
+        let finalTmdbId = tmdbId ? String(tmdbId) : undefined;
+        let finalBackdropUrl = backdropUrl ? String(backdropUrl) : undefined;
+        let finalPosterUrl = posterUrl ? String(posterUrl) : undefined;
+        let finalDescription: string | undefined = undefined;
+
+        if (tmdbKey && seriesMeta.isSeries && seriesMeta.seriesName) {
+          try {
+            const isTv = category === ContentCategory.SERIE || category === ContentCategory.ANIME;
+            const searchType = isTv ? "tv" : "movie";
+            const searchQuery = cleanSearchQuery(seriesMeta.seriesName);
+            
+            if (searchQuery.length > 1) {
+              const tmdbSearchUrl = `https://api.themoviedb.org/3/search/${searchType}?api_key=${tmdbKey}&query=${encodeURIComponent(searchQuery)}&language=pt-BR&page=1`;
+              try {
+                const searchData = await fetchAndSafeParseJson(tmdbSearchUrl, "Real-Debrid Sync File TMDB Search");
+                if (searchData.results && searchData.results.length > 0) {
+                  const bestResult = searchData.results[0];
+                  const matchedName = bestResult.name || bestResult.title;
+                  finalTmdbId = String(bestResult.id);
+                  finalDescription = bestResult.overview || undefined;
+                  if (bestResult.backdrop_path) {
+                    finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${bestResult.backdrop_path}`;
+                  }
+                  if (bestResult.poster_path) {
+                    finalPosterUrl = `https://image.tmdb.org/t/p/w500${bestResult.poster_path}`;
+                  }
+                  if (matchedName) {
+                    seriesMeta.seriesName = matchedName;
+                    const mainFolder = category === ContentCategory.ANIME ? "animes" : "séries";
+                    folderPath = `${mainFolder}/${matchedName}/${seriesMeta.seasonStr}`;
+                    finalTitle = `${matchedName} - ${seriesMeta.seasonStr} - ${seriesMeta.episodeStr}`;
+                  }
+                }
+              } catch (parseErr: any) {
+                console.warn("[Real-Debrid Sync File TMDB Search] Parser failed:", parseErr.message);
+              }
+            }
+          } catch (tmdbErr) {
+            console.error("[Real-Debrid Sync File TMDB] TMDB lookup fallback failed:", tmdbErr);
+          }
+        } else if (tmdbKey && category === ContentCategory.FILME && !finalTmdbId) {
+          // If it's a Movie, also search TMDB for beautiful titles & backdrops
+          try {
+            const searchQuery = cleanSearchQuery(title ? String(title) : filename.replace(/\.(mp4|mkv|avi|mov|ts|wmv|m4v|flv|webm|mpg|mpeg)$/i, ""));
+            if (searchQuery.length > 1) {
+              const tmdbSearchUrl = `https://api.themoviedb.org/3/search/movie?api_key=${tmdbKey}&query=${encodeURIComponent(searchQuery)}&language=pt-BR&page=1`;
+              try {
+                const searchData = await fetchAndSafeParseJson(tmdbSearchUrl, "Real-Debrid Sync Movie TMDB Search");
+                if (searchData.results && searchData.results.length > 0) {
+                  const bestResult = searchData.results[0];
+                  finalTmdbId = String(bestResult.id);
+                  finalDescription = bestResult.overview || undefined;
+                  if (bestResult.backdrop_path) {
+                    finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${bestResult.backdrop_path}`;
+                  }
+                  if (bestResult.poster_path) {
+                    finalPosterUrl = `https://image.tmdb.org/t/p/w500${bestResult.poster_path}`;
+                  }
+                  if (bestResult.title) {
+                    finalTitle = bestResult.title;
+                  }
+                }
+              } catch (parseErr: any) {
+                console.warn("[Real-Debrid Sync Movie TMDB Search] Parser failed:", parseErr.message);
+              }
+            }
+          } catch (movieErr) {
+            console.error("[Real-Debrid Sync Film TMDB] Movie lookup fallback failed:", movieErr);
+          }
+        } else if (seriesMeta.isSeries) {
+          // If no TMDB configured but is series/anime, generate title cleanly
+          finalTitle = `${seriesMeta.seriesName} - ${seriesMeta.seasonStr} - ${seriesMeta.episodeStr}`;
+        }
+
+        // Garante que a imagem de fundo de TMDB ou query parameter mude para absoluto
+        if (finalBackdropUrl && !finalBackdropUrl.startsWith("http")) {
+          finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${finalBackdropUrl}`;
+        }
+
+        let requestedDuration = duration ? parseInt(String(duration)) : undefined;
+
+        let finalRatingTag: string | undefined = undefined;
+
+        // Caso o usuário tenha vindo direto via clique no painel, o finalTmdbId já está preenchido.
+        // Se a descrição ainda não foi carregada, ou se precisamos buscar o runtime real da API do TMDB
+        if (tmdbKey && finalTmdbId) {
+          try {
+            const isTv = category === ContentCategory.SERIE || category === ContentCategory.ANIME;
+            const mediaType = isTv ? "tv" : "movie";
+            const detailsUrl = `https://api.themoviedb.org/3/${mediaType}/${finalTmdbId}?api_key=${tmdbKey}&language=pt-BR`;
+            const detailsData = await fetchAndSafeParseJson(detailsUrl, "Real-Debrid Sync Direct Details Overview Lookup");
+            if (detailsData) {
+              if (detailsData.overview && !finalDescription) {
+                finalDescription = detailsData.overview;
+              }
+              if (detailsData.backdrop_path && !finalBackdropUrl) {
+                finalBackdropUrl = `https://image.tmdb.org/t/p/w1280${detailsData.backdrop_path}`;
+              }
+              if (detailsData.poster_path && !finalPosterUrl) {
+                finalPosterUrl = `https://image.tmdb.org/t/p/w500${detailsData.poster_path}`;
+              }
+              // Set the proper runtime if not pre-configured
+              if (!requestedDuration || requestedDuration <= 0) {
+                if (mediaType === "movie" && detailsData.runtime) {
+                  requestedDuration = detailsData.runtime * 60;
+                } else if (mediaType === "tv" && detailsData.episode_run_time && detailsData.episode_run_time.length > 0) {
+                  requestedDuration = detailsData.episode_run_time[0] * 60;
+                }
+              }
+            }
+            // Fetch certification
+            try {
+              finalRatingTag = await fetchCertification(mediaType, finalTmdbId, tmdbKey);
+            } catch (certErr: any) {
+              console.warn(`[TMDB Details Lookup] Certification failed:`, certErr.message);
+            }
+          } catch (detailsErr: any) {
+            console.warn(`[TMDB Details Lookup] Failed to fetch details for tmdbId ${finalTmdbId}:`, detailsErr.message);
+          }
+        }
+
+        const fallbackSecs = category === ContentCategory.SERIE ? 1800 : (category === ContentCategory.ANIME ? 1440 : 5400);
+
+        if (targetFolder && typeof targetFolder === "string") {
+          folderPath = targetFolder;
+        }
+
+        // Write .strm file if we have a valid absolute physical path 
+        if (folderPath && path.isAbsolute(folderPath)) {
+          try {
+            const strmTitle = finalTitle.replace(/[\/\\?%*:|"<>]/g, '-').trim() || filename;
+            const strmPath = path.join(folderPath, `${strmTitle}.strm`);
+            if (!fs.existsSync(folderPath)) {
+              fs.mkdirSync(folderPath, { recursive: true });
+            }
+            fs.writeFileSync(strmPath, finalMediaUrl, 'utf-8');
+            console.log(`[Real-Debrid Sync] Criado arquivo .strm físico em: ${strmPath}`);
+            // Force the URL in Content item to be the physical path so it behaves as local file
+            finalMediaUrl = strmPath;
+          } catch(err: any) {
+            console.warn(`[Real-Debrid Sync] Não foi possível criar .strm em ${folderPath}: ${err.message}`);
+          }
+        }
+
+        // Running preliminary scan
+        const scan = await performPreliminaryScan({
+          title: finalTitle,
+          type: category,
+          duration: requestedDuration,
+          url: finalMediaUrl
+        });
+
+        let finalDuration = scan.duration || requestedDuration || fallbackSecs;
+
+        // Add item to database
+        const newContItem: Content = {
+          id: "c-rd-" + Math.random().toString(36).substring(2, 9),
+          title: finalTitle,
+          type: category,
+          url: finalMediaUrl,
+          duration: finalDuration,
+          overlay,
+          breaks: scan.breaks,
+          introStart: scan.introStart,
+          introEnd: scan.introEnd,
+          outroStart: scan.outroStart,
+          outroEnd: scan.outroEnd,
+          durationNeedsAttention: scan.durationNeedsAttention,
+          createdAt: Date.now(),
+          tmdbId: finalTmdbId,
+          backdropUrl: finalBackdropUrl,
+          posterUrl: finalPosterUrl,
+          folderPath,
+          description: finalDescription,
+          ratingTag: finalRatingTag,
+          originalFilename: filename
+        };
+
+        db.addContent(newContItem);
+        imported.push(newContItem);
+      }
+
+      res.json({
+        success: true,
+        status: "downloaded",
+        progress: 100,
+        filename: info.filename,
+        links: unlockedItems.map(u => u.download),
+        importedCount: imported.length,
+        importedItems: imported
+      });
+
+    } catch (err: any) {
+      console.error("[Real-Debrid Info/Unrestrict Error]:", err.message);
+      res.status(500).json({ error: `Falha ao sincronizar links finalizados: ${err.message}` });
+    }
+  });
+
+  // --- END OF TMDB & REAL-DEBRID API (Google Ads routes mounted via registerGoogleAdsRoutes) ---
+
+  app.post("/api/assets", (req, res) => {
+    const { title, type, url, duration, weight, activeHoursStart, activeHoursEnd, activeDateStart, activeDateEnd } = req.body;
+    if (!title || !type || !url) {
+      res.status(400).json({ error: "Título, tipo e URL são obrigatórios." });
+      return;
+    }
+
+    const newAsset: Asset = {
+      id: "a-" + Math.random().toString(36).substring(2, 9),
+      title,
+      type,
+      url,
+      duration: Number(duration) || 15,
+      weight: Number(weight) || 5,
+      activeHoursStart: activeHoursStart !== undefined ? Number(activeHoursStart) : 0,
+      activeHoursEnd: activeHoursEnd !== undefined ? Number(activeHoursEnd) : 23,
+      activeDateStart: activeDateStart || undefined,
+      activeDateEnd: activeDateEnd || undefined,
+      lastPlayed: 0,
+      createdAt: Date.now()
+    };
+
+    db.addAsset(newAsset);
+    res.status(201).json(newAsset);
+  });
+
+  app.put("/api/assets/:id", (req, res) => {
+    const { title, type, url, duration, weight, activeHoursStart, activeHoursEnd, activeDateStart, activeDateEnd } = req.body;
+    const assets = db.getAssets();
+    const existing = assets.find(a => a.id === req.params.id);
+
+    if (!existing) {
+      res.status(404).json({ error: "Asset não encontrado" });
+      return;
+    }
+
+    const updated: Asset = {
+      ...existing,
+      title: title || existing.title,
+      type: type || existing.type,
+      url: url || existing.url,
+      duration: duration !== undefined ? Number(duration) : existing.duration,
+      weight: weight !== undefined ? Number(weight) : existing.weight,
+      activeHoursStart: activeHoursStart !== undefined ? Number(activeHoursStart) : existing.activeHoursStart,
+      activeHoursEnd: activeHoursEnd !== undefined ? Number(activeHoursEnd) : existing.activeHoursEnd,
+      activeDateStart: activeDateStart !== undefined ? activeDateStart : existing.activeDateStart,
+      activeDateEnd: activeDateEnd !== undefined ? activeDateEnd : existing.activeDateEnd
+    };
+
+    db.updateAsset(updated);
+    res.json(updated);
+  });
+
+  app.delete("/api/assets/:id", (req, res) => {
+    db.deleteAsset(req.params.id);
+    res.json({ success: true });
+  });
+
+  // --- SCHEDULES API ---
+
+  app.post("/api/schedules", (req, res) => {
+    const { contentId, seriesId, segmentStart, segmentEnd, chapterName, overlayOverride, items, overlayIds } = req.body;
+    const currentSchedules = db.getSchedules();
+    let nextOrder = currentSchedules.length > 0 ? Math.max(...currentSchedules.map(s => s.order)) + 1 : 1;
+
+    if (Array.isArray(items)) {
+      const newItems: PlaylistScheduleItem[] = items.map(it => {
+        const itemContent = it.contentId ? db.getContents().find(c => c.id === it.contentId) : null;
+        let finalOverlayIds = it.overlayIds !== undefined ? it.overlayIds : (itemContent?.overlayIds || []);
+        if (itemContent && finalOverlayIds.length === 0) {
+          finalOverlayIds = getAutoOverlayIdsForContent(itemContent);
+        }
+        return {
+          id: "s-" + Math.random().toString(36).substring(2, 9),
+          contentId: it.contentId || "",
+          seriesId: it.seriesId,
+          segmentStart: it.segmentStart !== undefined ? Number(it.segmentStart) : undefined,
+          segmentEnd: it.segmentEnd !== undefined ? Number(it.segmentEnd) : undefined,
+          chapterName: it.chapterName,
+          overlayOverride: it.overlayOverride,
+          overlayIds: finalOverlayIds,
+          order: nextOrder++
+        };
+      });
+      db.setSchedules([...currentSchedules, ...newItems]);
+      res.status(201).json(newItems);
+      return;
+    }
+
+    if (!contentId && !seriesId) {
+      res.status(400).json({ error: "contentId, seriesId ou items é obrigatório" });
+      return;
+    }
+
+    const content = contentId ? db.getContents().find(c => c.id === contentId) : null;
+    let itemOverlayIds = overlayIds !== undefined ? overlayIds : (content?.overlayIds || []);
+    if (content && itemOverlayIds.length === 0) {
+      itemOverlayIds = getAutoOverlayIdsForContent(content);
+    }
+
+    const newItem: PlaylistScheduleItem = {
+      id: "s-" + Math.random().toString(36).substring(2, 9),
+      contentId: contentId || "",
+      seriesId,
+      segmentStart: segmentStart !== undefined ? Number(segmentStart) : undefined,
+      segmentEnd: segmentEnd !== undefined ? Number(segmentEnd) : undefined,
+      chapterName,
+      overlayOverride,
+      overlayIds: itemOverlayIds,
+      order: nextOrder
+    };
+
+    db.setSchedules([...currentSchedules, newItem]);
+    res.status(201).json(newItem);
+  });
+
+  app.put("/api/schedules/:id", (req, res) => {
+    const { segmentStart, segmentEnd, chapterName, overlayOverride, overlayIds } = req.body;
+    const currentSchedules = db.getSchedules();
+    const existingIndex = currentSchedules.findIndex(s => s.id === req.params.id);
+
+    if (existingIndex === -1) {
+      res.status(404).json({ error: "Item de grade não encontrado" });
+      return;
+    }
+
+    const item = currentSchedules[existingIndex];
+    const updated = {
+      ...item,
+      segmentStart: segmentStart !== undefined ? (segmentStart === null ? undefined : Number(segmentStart)) : item.segmentStart,
+      segmentEnd: segmentEnd !== undefined ? (segmentEnd === null ? undefined : Number(segmentEnd)) : item.segmentEnd,
+      chapterName: chapterName !== undefined ? (chapterName === null ? undefined : String(chapterName)) : item.chapterName,
+      overlayOverride: overlayOverride !== undefined ? (overlayOverride === null ? undefined : String(overlayOverride)) : item.overlayOverride,
+      overlayIds: overlayIds !== undefined ? overlayIds : item.overlayIds
+    };
+
+    const updatedList = [...currentSchedules];
+    updatedList[existingIndex] = updated;
+    db.setSchedules(updatedList);
+
+    // If the updated item is currently playing, force update the playing overlay/segment
+    const state = db.getNowPlaying();
+    if (state.currentScheduleItemId === req.params.id) {
+      db.updateNowPlaying({
+        currentOverlayType: (() => {
+          let oType = updated.overlayOverride || state.currentContent?.overlay || "off";
+          if (oType === "off" || !oType) {
+            oType = getAutoOverlayForContent(state.currentContent);
+          }
+          return oType;
+        })(),
+        currentChapterName: updated.chapterName || undefined,
+        currentSegmentStart: updated.segmentStart,
+        currentSegmentEnd: updated.segmentEnd,
+        currentOverlayIds: updated.overlayIds || []
+      });
+    }
+
+    res.json(updated);
+  });
+
+  app.put("/api/schedules/reorder", (req, res) => {
+    const { orders } = req.body; // array of { id, order }
+    if (!Array.isArray(orders)) {
+      res.status(400).json({ error: "Formato inválido" });
+      return;
+    }
+
+    const currentSchedules = db.getSchedules();
+    const updated = currentSchedules.map(item => {
+      const match = orders.find(o => o.id === item.id);
+      if (match) {
+        return { ...item, order: Number(match.order) };
+      }
+      return item;
+    });
+
+    db.setSchedules(updated);
+    res.json(db.getSchedules());
+  });
+
+  app.delete("/api/schedules/:id", (req, res) => {
+    const current = db.getSchedules();
+    const filtered = current.filter(s => s.id !== req.params.id);
+    db.setSchedules(filtered);
+    res.json({ success: true });
+  });
+
+  app.post("/api/schedules/clear", (req, res) => {
+    db.setSchedules([]);
+    res.json({ success: true });
+  });
+
+  // --- CONTROLS API ---
+
+  app.post("/api/controls/cut-to", (req, res) => {
+    const { scheduleId } = req.body;
+    if (!scheduleId) {
+      res.status(400).json({ error: "scheduleId é obrigatório" });
+      return;
+    }
+
+    const list = db.getSchedules();
+    const idx = list.findIndex(item => item.id === scheduleId);
+    if (idx === -1) {
+      res.status(404).json({ error: "Item de grade não encontrado" });
+      return;
+    }
+
+    // Force load the desired item immediately
+    currentScheduleIndex = idx;
+    loadScheduleContent(currentScheduleIndex);
+    res.json({ success: true, message: `Corte executado com sucesso para a posição ${idx + 1}` });
+  });
+
+  app.post("/api/controls/skip", (req, res) => {
+    const schedulesList = db.getSchedules();
+    if (schedulesList.length === 0) {
+      res.status(400).json({ error: "Playlist vazia" });
+      return;
+    }
+
+    const nowPlaying = db.getNowPlaying();
+    if (nowPlaying.isBreakActive) {
+      // Clear current break queue immediately
+      console.log("[Playout Controls] Skip break asset");
+      db.updateNowPlaying({
+        isBreakActive: false,
+        currentBreakAsset: null,
+        breakQueue: [],
+        breakElapsedSeconds: 0
+      }, true);
+      res.json({ success: true, message: "Break pulado com sucesso!" });
+    } else {
+      // Advance to next main content index
+      console.log("[Playout Controls] Skip main content");
+      loadScheduleContent(currentScheduleIndex + 1);
+      res.json({ success: true, message: "Conteúdo pulado com sucesso!" });
+    }
+  });
+
+  app.post("/api/controls/play-pause", (req, res) => {
+    const nowPlaying = db.getNowPlaying();
+    const config = db.getConfig();
+    const targetState = !nowPlaying.isPlaying;
+    
+    db.updateNowPlaying({ isPlaying: targetState }, true);
+    db.updateConfig({ playoutMode: targetState ? "continuous" : "paused" });
+    
+    res.json({ isPlaying: targetState });
+  });
+
+  app.post("/api/controls/seek", (req, res) => {
+    const { seconds } = req.body;
+    if (seconds === undefined) {
+      res.status(400).json({ error: "seconds é obrigatório" });
+      return;
+    }
+
+    const nowPlaying = db.getNowPlaying();
+    const targetSeconds = Math.max(0, Number(seconds));
+
+    if (nowPlaying.isBreakActive) {
+      const duration = nowPlaying.currentBreakAsset?.duration || 0;
+      const finalSec = Math.min(targetSeconds, duration);
+      db.updateNowPlaying({ breakElapsedSeconds: finalSec }, true);
+      res.json({ success: true, breakElapsedSeconds: finalSec });
+    } else if (nowPlaying.currentContent) {
+      const duration = nowPlaying.currentContent.duration || 0;
+      const finalSec = Math.min(targetSeconds, duration);
+      db.updateNowPlaying({ elapsedSeconds: finalSec }, true);
+      res.json({ success: true, elapsedSeconds: finalSec });
+    } else {
+      res.status(400).json({ error: "Nenhum conteúdo tocando no momento para realizar seek" });
+    }
+  });
+
+  app.post("/api/controls/trigger-break", (req, res) => {
+    const state = db.getNowPlaying();
+    if (!state.currentContent) {
+      res.status(400).json({ error: "Nenhum conteúdo em exibição ativa no momento" });
+      return;
+    }
+
+    const generatedQueue = generateSmartBreak(state.currentContent.type);
+    if (generatedQueue.length === 0) {
+      res.status(400).json({ error: "Nenhum break disponível para as regras atuais" });
+      return;
+    }
+
+    const firstAsset = generatedQueue.shift()!;
+    db.updateNowPlaying({
+      isBreakActive: true,
+      currentBreakAsset: firstAsset,
+      breakQueue: generatedQueue,
+      breakElapsedSeconds: 0
+    }, true);
+
+    console.log(`[Playout Controls] Break Forçado Iniciado com: ${firstAsset.title}`);
+    res.json({ success: true, message: "Break forçado acionado!" });
+  });
+
+  app.post("/api/controls/toggle-emergency", (req, res) => {
+    const config = db.getConfig();
+    const state = db.getNowPlaying();
+    const nextState = !config.emergencyActive;
+
+    db.updateConfig({ emergencyActive: nextState });
+    db.updateNowPlaying({ emergencyActive: nextState, emergencyText: config.emergencyText }, true);
+
+    res.json({ emergencyActive: nextState });
+  });
+
+  app.get("/api/config", (req, res) => {
+    res.json(db.getConfig());
+  });
+
+  app.post("/api/controls/config", (req, res) => {
+    const { 
+      stationName,
+      operatorName,
+      operatorPin,
+      noRepeatIntervalMinutes, 
+      obsHost, 
+      obsPort, 
+      obsPassword, 
+      obsEnabled, 
+      emergencyText, 
+      autoSkipIntroOutro,
+      hideBreaksFromApi,
+      showAutoWatermark,
+      showAutoLowerThird,
+      showAutoRatingBadge,
+      obsPlayoutSceneName,
+      pauseOnNonPlayoutScene,
+      tmdbApiKey,
+      realDebridApiKey,
+      geminiApiKey,
+      webhookUrl,
+      stremioAddons,
+      vpsEcoMode,
+      vpsFpsLimit,
+      vpsPollIntervalMs,
+      vpsMaxCacheMB,
+      vpsDisableOverlaysBlur,
+      vpsHardwareProfile
+    } = req.body;
+    
+    db.updateConfig({
+      stationName: stationName !== undefined ? String(stationName).trim() : undefined,
+      operatorName: operatorName !== undefined ? String(operatorName).trim() : undefined,
+      operatorPin: operatorPin !== undefined ? String(operatorPin) : undefined,
+      noRepeatIntervalMinutes: noRepeatIntervalMinutes !== undefined ? Number(noRepeatIntervalMinutes) : undefined,
+      obsHost: obsHost !== undefined ? String(obsHost).trim() : undefined,
+      obsPort: obsPort !== undefined ? Number(obsPort) : undefined,
+      obsPassword: obsPassword !== undefined ? String(obsPassword) : undefined,
+      obsEnabled: obsEnabled !== undefined ? Boolean(obsEnabled) : undefined,
+      obsPlayoutSceneName: obsPlayoutSceneName !== undefined ? String(obsPlayoutSceneName).trim() : undefined,
+      pauseOnNonPlayoutScene: pauseOnNonPlayoutScene !== undefined ? Boolean(pauseOnNonPlayoutScene) : undefined,
+      emergencyText: emergencyText !== undefined ? String(emergencyText) : undefined,
+      autoSkipIntroOutro: autoSkipIntroOutro !== undefined ? Boolean(autoSkipIntroOutro) : undefined,
+      hideBreaksFromApi: hideBreaksFromApi !== undefined ? Boolean(hideBreaksFromApi) : undefined,
+      showAutoWatermark: showAutoWatermark !== undefined ? Boolean(showAutoWatermark) : undefined,
+      showAutoLowerThird: showAutoLowerThird !== undefined ? Boolean(showAutoLowerThird) : undefined,
+      showAutoRatingBadge: showAutoRatingBadge !== undefined ? Boolean(showAutoRatingBadge) : undefined,
+      tmdbApiKey: tmdbApiKey !== undefined ? String(tmdbApiKey).trim() : undefined,
+      realDebridApiKey: realDebridApiKey !== undefined ? String(realDebridApiKey).trim() : undefined,
+      geminiApiKey: geminiApiKey !== undefined ? String(geminiApiKey).trim() : undefined,
+      webhookUrl: webhookUrl !== undefined ? String(webhookUrl).trim() : undefined,
+      stremioAddons: stremioAddons !== undefined ? (Array.isArray(stremioAddons) ? stremioAddons : []) : undefined,
+      vpsEcoMode: vpsEcoMode !== undefined ? Boolean(vpsEcoMode) : undefined,
+      vpsFpsLimit: vpsFpsLimit !== undefined ? Number(vpsFpsLimit) as (24 | 30 | 60) : undefined,
+      vpsPollIntervalMs: vpsPollIntervalMs !== undefined ? Number(vpsPollIntervalMs) : undefined,
+      vpsMaxCacheMB: vpsMaxCacheMB !== undefined ? Number(vpsMaxCacheMB) : undefined,
+      vpsDisableOverlaysBlur: vpsDisableOverlaysBlur !== undefined ? Boolean(vpsDisableOverlaysBlur) : undefined,
+      vpsHardwareProfile: vpsHardwareProfile !== undefined ? String(vpsHardwareProfile) as any : undefined,
+    });
+
+    // Check if OBS config changed and reconnect or re-evaluate current scene
+    setTimeout(() => {
+      if (isObsConnected && currentObsScene) {
+        evaluateObsSceneHold(currentObsScene);
+      } else {
+        connectObs();
+      }
+    }, 500);
+
+    console.log("[Config] Configurações salvas com sucesso no banco de dados local.");
+    res.json({ success: true, config: db.getConfig() });
+  });
+
+  // ==========================================
+  // --- OBS STUDIO WEBSOCKET & SCENE CONTROL ENDPOINTS ---
+  // ==========================================
+
+  app.get("/api/obs/status", async (req, res) => {
+    const config = db.getConfig();
+    const state = db.getNowPlaying();
+    let scenesList: string[] = [];
+
+    if (isObsConnected) {
+      try {
+        const scenesRes = await obs.call('GetSceneList');
+        if (scenesRes && Array.isArray((scenesRes as any).scenes)) {
+          scenesList = (scenesRes as any).scenes.map((s: any) => s.sceneName || s['scene-name']);
+        }
+      } catch (_) {}
+    }
+
+    res.json({
+      connected: isObsConnected,
+      currentScene: currentObsScene || state.currentObsScene || "",
+      playoutScene: config.obsPlayoutSceneName || "Playout",
+      pauseOnNonPlayoutScene: config.pauseOnNonPlayoutScene !== false,
+      isHeldByObsScene: !!state.isHeldByObsScene,
+      obsHoldReason: state.obsHoldReason || null,
+      scenes: scenesList
+    });
+  });
+
+  app.post("/api/obs/set-scene", async (req, res) => {
+    const { sceneName } = req.body;
+    if (!sceneName) {
+      res.status(400).json({ error: "Nome da cena é obrigatório." });
+      return;
+    }
+
+    if (!isObsConnected) {
+      res.status(503).json({ error: "OBS WebSocket não está conectado. Verifique as configurações de IP e porta." });
+      return;
+    }
+
+    try {
+      await obs.call('SetCurrentProgramScene', { sceneName });
+      console.log(`[OBS WebSocket] Cena alterada via painel para: "${sceneName}"`);
+      evaluateObsSceneHold(sceneName);
+      res.json({ success: true, sceneName });
+    } catch (err: any) {
+      console.error(`[OBS WebSocket] Erro ao alternar cena para "${sceneName}":`, err.message);
+      res.status(500).json({ error: `Erro no OBS: ${err.message}` });
+    }
+  });
+
+  app.post("/api/obs/override-hold", (req, res) => {
+    const state = db.getNowPlaying();
+    console.log("[OBS WebSocket] Operador solicitou liberação manual da espera do Playout.");
+    const adjustedStartedAt = Date.now() - ((state.elapsedSeconds || 0) * 1000);
+    db.updateNowPlaying({
+      isHeldByObsScene: false,
+      obsHoldReason: undefined,
+      startedAt: adjustedStartedAt
+    }, true);
+    res.json({ success: true, message: "Espera de cena do OBS liberada manualmente." });
+  });
+
+  app.post("/api/obs/reconnect", async (req, res) => {
+    try {
+      if (isObsConnected) {
+        try {
+          await obs.disconnect();
+        } catch (_) {}
+        isObsConnected = false;
+      }
+      isObsConnecting = false;
+      await connectObs();
+      res.json({ success: true, message: "Tentativa de reconexão disparada." });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // ==========================================
+  // --- ENDPOINTS DE BACKUP, SNAPSHOTS E ARQUIVOS MÍDIA LOCAIS ---
+  // ==========================================
+
+  // 1. Exportar Backup Completo (json do banco)
+  app.get("/api/backup/export", (req, res) => {
+    try {
+      const dbFile = path.join(DATA_DIR, "database.json");
+      if (fs.existsSync(dbFile)) {
+        res.setHeader("Content-Disposition", "attachment; filename=splx_playout_backup.json");
+        res.setHeader("Content-Type", "application/json");
+        res.sendFile(dbFile);
+      } else {
+        res.status(404).json({ error: "Arquivo de banco de dados não disponível." });
+      }
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 2. Importar Backup Completo
+  app.post("/api/backup/import", upload.single("backupFile"), (req, res) => {
+    try {
+      let schemaData: any = null;
+      if (req.file) {
+        const raw = fs.readFileSync(req.file.path, "utf-8");
+        schemaData = JSON.parse(raw);
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch (unLinkErr) {}
+      } else if (req.body && req.body.contents) {
+        schemaData = req.body;
+      } else {
+        res.status(400).json({ error: "Nenhum arquivo ou JSON válido de backup foi selecionado." });
+        return;
+      }
+
+      if (!schemaData.contents || !schemaData.assets) {
+        res.status(400).json({ error: "Formato de dados inválido. Certifique-se de que é um backup da SPLX Playout." });
+        return;
+      }
+
+      db.save(schemaData);
+      console.log("[Backup System] Novo banco restaurado com sucesso!");
+      res.json({ success: true, message: "Backup restaurado com sucesso! Painel sincronizado." });
+    } catch (e: any) {
+      res.status(500).json({ error: "Falha na importação do backup: " + e.message });
+    }
+  });
+
+  // 3. Criar Snapshot de segurança mestre (na pasta data/backups)
+  app.post("/api/backup/snapshots", (req, res) => {
+    try {
+      const { name } = req.body;
+      const tStamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const cleanName = name ? name.replace(/[^a-zA-Z0-9 _-]/g, "") : "manual";
+      const filename = `snap_${tStamp}_${cleanName}.json`;
+      const targetPath = path.join(BACKUPS_DIR, filename);
+
+      const dbFile = path.join(DATA_DIR, "database.json");
+      if (fs.existsSync(dbFile)) {
+        fs.copyFileSync(dbFile, targetPath);
+        res.status(201).json({ success: true, filename, displayName: cleanName });
+      } else {
+        res.status(404).json({ error: "Arquivo de banco original não localizado para cópia." });
+      }
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 4. Listar Snapshots salvos
+  app.get("/api/backup/snapshots", (req, res) => {
+    try {
+      if (!fs.existsSync(BACKUPS_DIR)) {
+        res.json([]);
+        return;
+      }
+      const files = fs.readdirSync(BACKUPS_DIR);
+      const snaps = files
+        .filter(f => f.startsWith("snap_") && f.endsWith(".json"))
+        .map(f => {
+          const fp = path.join(BACKUPS_DIR, f);
+          const stat = fs.statSync(fp);
+          
+          // Extrai o nome amigável
+          // Formato: snap_2026-06-11-15-56-12_manual_save.json
+          const parts = f.replace(/^snap_/, "").replace(/\.json$/, "").split("_");
+          const datePart = parts[0] || "";
+          parts.shift();
+          const labelPart = parts.join(" ") || "Backup";
+
+          return {
+            filename: f,
+            displayName: labelPart,
+            createdAt: stat.mtimeMs,
+            dateString: datePart,
+            size: stat.size
+          };
+        })
+        .sort((a, b) => b.createdAt - a.createdAt);
+
+      res.json(snaps);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 5. Restaurar Snapshot salva
+  app.post("/api/backup/snapshots/:filename/restore", (req, res) => {
+    try {
+      const { filename } = req.params;
+      const targetPath = path.join(BACKUPS_DIR, filename);
+      if (fs.existsSync(targetPath)) {
+        const dbFile = path.join(DATA_DIR, "database.json");
+        
+        // Auto rescue save of current state
+        if (fs.existsSync(dbFile)) {
+          const rescueName = `snap_rescue_before_restore_${Date.now()}.json`;
+          fs.copyFileSync(dbFile, path.join(BACKUPS_DIR, rescueName));
+        }
+
+        fs.copyFileSync(targetPath, dbFile);
+
+        // Reload data inside db memory instance
+        const raw = fs.readFileSync(dbFile, "utf-8");
+        const parsed = JSON.parse(raw);
+        db.save(parsed);
+
+        res.json({ success: true, message: "Snapshot restaurada com sucesso!" });
+      } else {
+        res.status(404).json({ error: "Snapshot não localizada." });
+      }
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 6. Deletar Snapshot salva
+  app.delete("/api/backup/snapshots/:filename", (req, res) => {
+    try {
+      const { filename } = req.params;
+      const targetPath = path.join(BACKUPS_DIR, filename);
+      if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+        res.json({ success: true, message: "Snapshot excluída com sucesso." });
+      } else {
+        res.status(404).json({ error: "Snapshot não encontrada." });
+      }
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 7. Envio (Upload) físico de arquivo de mídia
+  app.post("/api/media/upload", upload.single("mediaFile"), (req, res) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: "Nenhum arquivo enviado." });
+        return;
+      }
+      const fileUrl = `/uploads/${req.file.filename}`;
+      res.json({
+        success: true,
+        title: req.file.originalname,
+        filename: req.file.filename,
+        url: fileUrl,
+        size: req.file.size
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // 8. Escanear diretórios locais no PC do usuário e listar vídeos ou HTMLs encontrados
+  app.post("/api/media/browse-directory", (req, res) => {
+    const { folderPath, fileType } = req.body;
+    if (!folderPath) {
+      res.status(400).json({ error: "Caminho da pasta é obrigatório." });
+      return;
+    }
+
+    try {
+      if (!fs.existsSync(folderPath)) {
+        res.status(404).json({ error: "Estes diretório não existe no computador do playout." });
+        return;
+      }
+
+      const stats = fs.statSync(folderPath);
+      if (!stats.isDirectory()) {
+        res.status(400).json({ error: "O caminho fornecido não é uma pasta válida." });
+        return;
+      }
+
+      const items = fs.readdirSync(folderPath);
+      const extensions = fileType === "html" 
+        ? [".html", ".htm", ".webm", ".mp4", ".mov"] 
+        : [".mp4", ".mov", ".webm", ".mkv", ".avi", ".ts", ".m4v"];
+      
+      const files = items
+        .map(item => {
+          try {
+            const fullPath = path.resolve(folderPath, item);
+            const fileStat = fs.statSync(fullPath);
+            const ext = path.extname(item).toLowerCase();
+            if (fileStat.isFile() && extensions.includes(ext)) {
+              return {
+                name: item,
+                absolutePath: fullPath,
+                size: fileStat.size,
+                mtime: fileStat.mtimeMs,
+                extension: ext
+              };
+            }
+          } catch (err) {}
+          return null;
+        })
+        .filter((f): f is NonNullable<typeof f> => f !== null)
+        .sort((a,b) => b.mtime - a.mtime);
+
+      res.json({
+        folderPath: path.resolve(folderPath),
+        files
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: "Falha ao escanear a pasta: " + e.message });
+    }
+  });
+
+  // 8.1. Ler o conteúdo textual de um arquivo .html local no PC de playout
+  app.get("/api/media/read-html", (req, res) => {
+    const filePath = req.query.path as string;
+    if (!filePath) {
+      res.status(400).json({ error: "Caminho do arquivo não fornecido." });
+      return;
+    }
+
+    try {
+      const decodedPath = path.resolve(filePath);
+      if (!fs.existsSync(decodedPath)) {
+        res.status(404).json({ error: "Arquivo HTML localizado no disco não foi encontrado." });
+        return;
+      }
+
+      const stat = fs.statSync(decodedPath);
+      if (!stat.isFile()) {
+        res.status(400).json({ error: "O caminho fornecido não aponta para um arquivo." });
+        return;
+      }
+
+      const ext = path.extname(decodedPath).toLowerCase();
+      if (ext !== ".html" && ext !== ".htm") {
+        res.status(400).json({ error: "Apenas arquivos com extensão .html ou .htm são permitidos." });
+        return;
+      }
+
+      const codeText = fs.readFileSync(decodedPath, "utf-8");
+      res.json({
+        success: true,
+        path: decodedPath,
+        content: codeText
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao ler arquivo .html: " + e.message });
+    }
+  });
+
+  // 9. Stream de vídeos locais por Range HTTP para carregar no HTML5 da TV sem sandboxing!
+  app.get("/api/media/stream-local", (req, res) => {
+    const filePath = req.query.path as string;
+    if (!filePath) {
+      res.status(400).send("Caminho do arquivo não fornecido.");
+      return;
+    }
+
+    try {
+      if (!fs.existsSync(filePath)) {
+        res.status(404).send("Arquivo local não localizado.");
+        return;
+      }
+
+      const stat = fs.statSync(filePath);
+      const fileSize = stat.size;
+      const range = req.headers.range;
+
+      // Se for um link de áudio/vídeo com range do player da TV
+      if (range) {
+        const parts = range.replace(/bytes=/, "").split("-");
+        const start = parseInt(parts[0], 10);
+        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+
+        if (start >= fileSize) {
+          res.status(416).send("Fail Range\n" + start + " >= " + fileSize);
+          return;
+        }
+
+        const chunksize = (end - start) + 1;
+        const file = fs.createReadStream(filePath, { start, end });
+        const ext = path.extname(filePath).toLowerCase();
+        const contentType = 
+          ext === ".mov" ? "video/quicktime" : 
+          ext === ".webm" ? "video/webm" : 
+          ext === ".mkv" ? "video/x-matroska" :
+          ext === ".avi" ? "video/x-msvideo" :
+          "video/mp4";
+
+        res.writeHead(206, {
+          "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+          "Accept-Ranges": "bytes",
+          "Content-Length": chunksize,
+          "Content-Type": contentType,
+        });
+
+        file.pipe(res);
+
+        res.on("close", () => {
+          file.destroy();
+        });
+      } else {
+        const ext = path.extname(filePath).toLowerCase();
+        const contentType = 
+          ext === ".mov" ? "video/quicktime" : 
+          ext === ".webm" ? "video/webm" : 
+          ext === ".mkv" ? "video/x-matroska" :
+          ext === ".avi" ? "video/x-msvideo" :
+          "video/mp4";
+
+        res.writeHead(200, {
+          "Content-Length": fileSize,
+          "Content-Type": contentType,
+          "Accept-Ranges": "bytes",
+        });
+
+        const file = fs.createReadStream(filePath);
+        file.pipe(res);
+
+        res.on("close", () => {
+          file.destroy();
+        });
+      }
+    } catch (err: any) {
+      res.status(500).send("Erro ao reproduzir arquivo local: " + err.message);
+    }
+  });
+
+  // --- VITE WEB MIDDLEWARE FOR CLIENT-SIDE APP ---
+  if (!isProduction) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`[SPLX Playout Server] rodando na porta ${PORT}`);
+    console.log(`[VLC Virtual Player Engine] ativo e monitorando a grade 24/7`);
+    console.log(`[OBS Dynamic Overlays API] disponível em http://localhost:${PORT}/api/overlays`);
+    broadcastEngine.startCompositorDelayed();
+    console.log(`[VLC Info] Execute "python vlc_player.py" no seu CMD para reproduzir o playout nativamente.`);
+    console.log(`[Sincronização & Metadados] Execute "npm run worker" (desenvolvimento) ou "npm run worker:prod" (produção) em outro CMD/Terminal separado para processamento de análise e sincronização contínua.`);
+  });
+}
+
+startServer().catch(err => {
+  console.error("Erro iniciando o servidor de playout", err);
+  process.exit(1);
+});

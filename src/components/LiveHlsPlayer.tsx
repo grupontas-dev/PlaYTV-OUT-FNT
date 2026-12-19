@@ -1,0 +1,350 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
+import Hls from "hls.js";
+import { Radio, Volume2, VolumeX, RefreshCw } from "lucide-react";
+
+export interface LiveHlsPlayerHandle {
+  jumpToLiveEdge: () => void;
+  jumpToTimestamp: (timestampMs: number) => void;
+  reloadStream: () => void;
+}
+
+export interface LiveHlsPlayerProps {
+  generation: number;
+  hlsReady: boolean;
+  broadcastActive: boolean;
+  muted?: boolean;
+  onMutedChange?: (muted: boolean) => void;
+  onBehindLiveChange?: (seconds: number) => void;
+  streamInfoText?: string;
+  lastError?: string | null;
+  minimal?: boolean;
+  hideControls?: boolean;
+  className?: string;
+  aspectVideo?: boolean;
+}
+
+const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
+  function LiveHlsPlayer(
+    {
+      generation,
+      hlsReady,
+      broadcastActive,
+      muted = true,
+      onMutedChange,
+      onBehindLiveChange,
+      streamInfoText,
+      lastError,
+      minimal = false,
+      hideControls = false,
+      className = "",
+      aspectVideo = true,
+    },
+    ref
+  ) {
+    const videoRef = useRef<HTMLVideoElement | null>(null);
+    const hlsRef = useRef<Hls | null>(null);
+    const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const [localMuted, setLocalMuted] = useState(muted);
+    const [behindLiveSeconds, setBehindLiveSeconds] = useState(0);
+    const [playerState, setPlayerState] = useState<
+      "idle" | "connecting" | "playing" | "restarting"
+    >(broadcastActive ? "connecting" : "idle");
+    const [reloadNonce, setReloadNonce] = useState(0);
+
+    useEffect(() => {
+      setLocalMuted(muted);
+      if (videoRef.current) {
+        videoRef.current.muted = muted;
+      }
+    }, [muted]);
+
+    const updateMuted = (nextMuted: boolean) => {
+      setLocalMuted(nextMuted);
+      if (videoRef.current) {
+        videoRef.current.muted = nextMuted;
+      }
+      onMutedChange?.(nextMuted);
+    };
+
+    const jumpToLiveEdge = () => {
+      const video = videoRef.current;
+      const hls = hlsRef.current;
+      if (!video) return;
+      if (
+        hls &&
+        typeof hls.liveSyncPosition === "number" &&
+        hls.liveSyncPosition > 0
+      ) {
+        video.currentTime = hls.liveSyncPosition;
+      } else if (video.seekable.length > 0) {
+        video.currentTime = Math.max(
+          0,
+          video.seekable.end(video.seekable.length - 1) - 2
+        );
+      }
+      setBehindLiveSeconds(0);
+      onBehindLiveChange?.(0);
+      video.play().catch(() => {});
+    };
+
+    const jumpToTimestamp = (timestampMs: number) => {
+      const video = videoRef.current;
+      const hls = hlsRef.current;
+      if (!video) return;
+      const secondsAgo = Math.max(0, (Date.now() - timestampMs) / 1000);
+      const liveEdge =
+        hls &&
+        typeof hls.liveSyncPosition === "number" &&
+        hls.liveSyncPosition > 0
+          ? hls.liveSyncPosition
+          : video.seekable.length > 0
+            ? video.seekable.end(video.seekable.length - 1)
+            : 0;
+      const minSeekable = video.seekable.length > 0 ? video.seekable.start(0) : 0;
+      const target = Math.max(minSeekable, liveEdge - secondsAgo);
+      video.currentTime = target;
+      video.play().catch(() => {});
+    };
+
+    useImperativeHandle(ref, () => ({
+      jumpToLiveEdge,
+      jumpToTimestamp,
+      reloadStream: () => setReloadNonce((n) => n + 1),
+    }));
+
+    // Real HLS attachment tied strictly to server encoder generation + hlsReady
+    useEffect(() => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+
+      const video = videoRef.current;
+      if (!video || !broadcastActive) {
+        if (hlsRef.current) {
+          hlsRef.current.destroy();
+          hlsRef.current = null;
+        }
+        setPlayerState("idle");
+        setBehindLiveSeconds(0);
+        onBehindLiveChange?.(0);
+        return;
+      }
+
+      if (!hlsReady) {
+        if (hlsRef.current) {
+          hlsRef.current.destroy();
+          hlsRef.current = null;
+        }
+        setPlayerState("restarting");
+        setBehindLiveSeconds(0);
+        onBehindLiveChange?.(0);
+        return;
+      }
+
+      const hlsUrl = `/live/hls/stream.m3u8?gen=${generation}&r=${reloadNonce}`;
+      setPlayerState("connecting");
+
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: true,
+          startPosition: -1,
+          liveSyncDurationCount: 2,
+          liveMaxLatencyDurationCount: 4,
+          backBufferLength: 60,
+          manifestLoadingMaxRetry: 8,
+          manifestLoadingRetryDelay: 800,
+          levelLoadingMaxRetry: 8,
+          levelLoadingRetryDelay: 800,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(hlsUrl);
+        hls.attachMedia(video);
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          video.muted = localMuted;
+          if (
+            typeof hls.liveSyncPosition === "number" &&
+            hls.liveSyncPosition > 0
+          ) {
+            video.currentTime = hls.liveSyncPosition;
+          }
+          setPlayerState("playing");
+          video.play().catch(() => {
+            video.muted = true;
+            updateMuted(true);
+            video.play().catch(() => {});
+          });
+        });
+
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          setPlayerState("playing");
+        });
+
+        hls.on(Hls.Events.ERROR, (_, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            setPlayerState("restarting");
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = setTimeout(() => {
+              try {
+                hls.loadSource(`/live/hls/stream.m3u8?gen=${generation}&t=${Date.now()}`);
+                hls.startLoad();
+              } catch {
+                setReloadNonce((n) => n + 1);
+              }
+            }, 900);
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+          } else {
+            setPlayerState("restarting");
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = setTimeout(() => {
+              setReloadNonce((n) => n + 1);
+            }, 1000);
+          }
+        });
+
+        return () => {
+          if (retryTimerRef.current) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+          }
+          hls.destroy();
+          hlsRef.current = null;
+        };
+      }
+
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = hlsUrl;
+        video.muted = localMuted;
+        setPlayerState("playing");
+        video.play().catch(() => {
+          video.muted = true;
+          updateMuted(true);
+          video.play().catch(() => {});
+        });
+      }
+    }, [broadcastActive, hlsReady, generation, reloadNonce]);
+
+    // Track distance from live edge (DVR)
+    useEffect(() => {
+      if (!broadcastActive || !hlsReady) return;
+      const timer = setInterval(() => {
+        const video = videoRef.current;
+        const hls = hlsRef.current;
+        if (!video || !hls || typeof hls.liveSyncPosition !== "number") {
+          setBehindLiveSeconds(0);
+          onBehindLiveChange?.(0);
+          return;
+        }
+        const delta = Math.max(0, Math.round(hls.liveSyncPosition - video.currentTime));
+        setBehindLiveSeconds(delta);
+        onBehindLiveChange?.(delta);
+      }, 1000);
+      return () => clearInterval(timer);
+    }, [broadcastActive, hlsReady, generation]);
+
+    const showStandbyOverlay = !broadcastActive || !hlsReady || playerState === "restarting";
+
+    return (
+      <div
+        className={`relative bg-black w-full overflow-hidden ${
+          aspectVideo ? "aspect-video" : "h-full"
+        } ${className}`}
+      >
+        <video
+          ref={videoRef}
+          muted={localMuted}
+          autoPlay
+          playsInline
+          className="w-full h-full object-contain bg-black"
+        />
+
+        {showStandbyOverlay && (
+          <div className="absolute inset-0 bg-[#0D0F12]/90 flex flex-col items-center justify-center text-center px-6 gap-2.5">
+            {broadcastActive ? (
+              <>
+                <RefreshCw className="w-7 h-7 text-rose-500 animate-spin" />
+                <p className="text-sm font-medium text-slate-100">
+                  {playerState === "restarting"
+                    ? "Reiniciando codificador FFmpeg e gerando segmentos .m3u8..."
+                    : "Conectando ao sinal ao vivo (.m3u8)..."}
+                </p>
+                {lastError && (
+                  <p className="text-xs text-amber-300 max-w-md">{lastError}</p>
+                )}
+              </>
+            ) : (
+              <>
+                <Radio className="w-7 h-7 text-slate-600" />
+                <p className="text-sm font-medium text-slate-200">
+                  Codificador FFmpeg parado
+                </p>
+                <p className="text-xs text-slate-500 max-w-sm">
+                  Inicie a transmissão para gerar o sinal único .m3u8 ao vivo.
+                </p>
+              </>
+            )}
+          </div>
+        )}
+
+        {!hideControls && (
+          <>
+            {!minimal && streamInfoText && (
+              <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-md bg-black/75 text-[11px] font-mono text-slate-200 tabular-nums pointer-events-none">
+                {streamInfoText}
+              </div>
+            )}
+
+            <div className="absolute top-3 right-3 flex items-center gap-2 z-20">
+              {!minimal && behindLiveSeconds > 8 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    jumpToLiveEdge();
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer whitespace-nowrap tabular-nums"
+                >
+                  Voltar ao vivo (-{behindLiveSeconds}s)
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateMuted(!localMuted);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/75 hover:bg-black text-white text-xs font-medium cursor-pointer whitespace-nowrap border border-white/10"
+              >
+                {localMuted ? (
+                  <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+                )}
+                <span>{localMuted ? "Ativar som" : "Som ativo"}</span>
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  }
+);
+
+export default LiveHlsPlayer;
