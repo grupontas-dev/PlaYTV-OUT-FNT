@@ -1,0 +1,55 @@
+{
+  "entities": {
+    "Content": {
+      "title": "Content",
+      "description": "Media content item",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 256 },
+        "url": { "type": "string", "maxLength": 2048 },
+        "duration": { "type": "number" },
+        "type": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "title", "url", "type"]
+    },
+    "Asset": {
+      "title": "Asset",
+      "description": "Commercial or break asset",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 256 },
+        "url": { "type": "string", "maxLength": 2048 },
+        "duration": { "type": "number" },
+        "type": { "type": "string" }
+      },
+      "required": ["id", "title", "url", "type"]
+    },
+    "Config": {
+      "title": "Config",
+      "description": "Playout system configuration",
+      "type": "object",
+      "properties": {
+        "stationName": { "type": "string", "maxLength": 128 },
+        "webTvBitrateKbps": { "type": "number" },
+        "encoderHardware": { "type": "string" }
+      }
+    }
+  },
+  "firestore": {
+    "/contents/{contentId}": {
+      "schema": { "$ref": "#/entities/Content" },
+      "description": "Library media contents"
+    },
+    "/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/Asset" },
+      "description": "Commercial and break assets"
+    },
+    "/config/main": {
+      "schema": { "$ref": "#/entities/Config" },
+      "description": "System configuration singleton"
+    }
+  }
+}
