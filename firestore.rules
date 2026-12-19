@@ -1,8 +1,124 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9._-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerified() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isValidPositiveTimestamp(val) {
+      return val is number && val > 0 && val < 9999999999999;
+    }
+
+    function isValidSyncMeta(data, userId) {
+      return data.keys().hasAll(['ownerId', 'stationName', 'lastSyncAt', 'appVersion', 'counts'])
+        && data.keys().hasOnly(['ownerId', 'stationName', 'lastSyncAt', 'appVersion', 'counts'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.stationName is string && data.stationName.size() <= 128
+        && isValidPositiveTimestamp(data.lastSyncAt)
+        && data.appVersion is string && data.appVersion.size() <= 64
+        && data.counts is map && data.counts.size() <= 16;
+    }
+
+    function isValidUserConfig(data, userId) {
+      return data.keys().hasAll(['ownerId', 'stationName', 'updatedAt', 'dataJson'])
+        && data.keys().hasOnly(['ownerId', 'stationName', 'updatedAt', 'dataJson'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.stationName is string && data.stationName.size() <= 128
+        && isValidPositiveTimestamp(data.updatedAt)
+        && data.dataJson is string && data.dataJson.size() >= 2 && data.dataJson.size() <= 100000;
+    }
+
+    function isValidUserRecord(data, userId, docId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'updatedAt', 'dataJson'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'updatedAt', 'dataJson'])
+        && data.id is string && data.id == docId && isValidId(docId)
+        && data.ownerId is string && data.ownerId == userId
+        && data.title is string && data.title.size() <= 300
+        && isValidPositiveTimestamp(data.updatedAt)
+        && data.dataJson is string && data.dataJson.size() >= 2 && data.dataJson.size() <= 250000;
+    }
+
+    function isAllowedUserCollection(col) {
+      return col in [
+        'contents',
+        'assets',
+        'overlays',
+        'playlists',
+        'series',
+        'programSchedules',
+        'schedules',
+        'folders'
+      ];
+    }
+
+    // ------------------------------------------------------------------
+    // Read-only connectivity probe for signed-in clients
+    // ------------------------------------------------------------------
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Owner-scoped FPlayout cloud sync documents
+    // ------------------------------------------------------------------
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /meta/sync {
+        allow get: if isOwner(userId);
+        allow list: if false;
+        allow create: if isOwner(userId) && isValidSyncMeta(request.resource.data, userId);
+        allow update: if isOwner(userId)
+          && isValidSyncMeta(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId;
+        allow delete: if isOwner(userId);
+      }
+
+      match /config/main {
+        allow get: if isOwner(userId);
+        allow list: if false;
+        allow create: if isOwner(userId) && isValidUserConfig(request.resource.data, userId);
+        allow update: if isOwner(userId)
+          && isValidUserConfig(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId;
+        allow delete: if isOwner(userId);
+      }
+
+      match /{collectionName}/{docId} {
+        allow get, list: if isOwner(userId) && isAllowedUserCollection(collectionName);
+        allow create: if isOwner(userId)
+          && isAllowedUserCollection(collectionName)
+          && isValidUserRecord(request.resource.data, userId, docId);
+        allow update: if isOwner(userId)
+          && isAllowedUserCollection(collectionName)
+          && isValidUserRecord(request.resource.data, userId, docId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.id == resource.data.id;
+        allow delete: if isOwner(userId) && isAllowedUserCollection(collectionName);
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // Default deny everything else
+    // ------------------------------------------------------------------
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
     }
   }
 }

@@ -15,6 +15,7 @@ import { createServer as createViteServer } from "vite";
 import { PlayoutDatabase } from "./src/serverDb.js";
 import { Content, Asset, PlaylistScheduleItem, NowPlayingState, ContentCategory, AssetType, PlayoutLog, Series, SeriesEpisode, PlayoutConfig, ProgramSchedule, Playlist } from "./src/types.js";
 import { BroadcastEngine } from "./server/encoder/broadcastEngine.js";
+import { ServiceLauncher } from "./server/launcher/serviceLauncher.js";
 import { registerGoogleAdsRoutes } from "./server/ads/googleAdsService.js";
 import { runFfmpegDetection, probeMediaInfo } from "./src/ffmpegDetector.js";
 import { GoogleGenAI, Type } from "@google/genai";
@@ -27,7 +28,7 @@ const PORT = 3000;
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: "25mb" }));
 
   const db = new PlayoutDatabase();
 
@@ -1668,6 +1669,20 @@ async function startServer() {
     injectCachedUrls,
   });
   broadcastEngine.init();
+
+  const serviceLauncher = new ServiceLauncher({
+    app,
+    db,
+    broadcastControl: {
+      isBroadcastActive: () => broadcastEngine.isBroadcastActive(),
+      getBroadcastPid: () => broadcastEngine.getBroadcastPid(),
+      startBroadcast: () => broadcastEngine.startBroadcastNow(),
+      stopBroadcast: () => broadcastEngine.stopBroadcastNow(),
+      restartBroadcast: () => broadcastEngine.startBroadcastNow(),
+      getRecentLogs: () => broadcastEngine.getRecentLogs(),
+    },
+  });
+  serviceLauncher.init();
 
   registerGoogleAdsRoutes({
     app,

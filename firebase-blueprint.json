@@ -1,55 +1,84 @@
 {
   "entities": {
-    "Content": {
-      "title": "Content",
-      "description": "Media content item",
+    "SyncMeta": {
+      "title": "SyncMeta",
+      "description": "Cloud synchronization metadata for a user station",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
-        "title": { "type": "string", "maxLength": 256 },
-        "url": { "type": "string", "maxLength": 2048 },
-        "duration": { "type": "number" },
-        "type": { "type": "string" },
-        "createdAt": { "type": "number" }
-      },
-      "required": ["id", "title", "url", "type"]
-    },
-    "Asset": {
-      "title": "Asset",
-      "description": "Commercial or break asset",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string", "maxLength": 128 },
-        "title": { "type": "string", "maxLength": 256 },
-        "url": { "type": "string", "maxLength": 2048 },
-        "duration": { "type": "number" },
-        "type": { "type": "string" }
-      },
-      "required": ["id", "title", "url", "type"]
-    },
-    "Config": {
-      "title": "Config",
-      "description": "Playout system configuration",
-      "type": "object",
-      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
         "stationName": { "type": "string", "maxLength": 128 },
-        "webTvBitrateKbps": { "type": "number" },
-        "encoderHardware": { "type": "string" }
-      }
+        "lastSyncAt": { "type": "number" },
+        "appVersion": { "type": "string", "maxLength": 64 },
+        "counts": { "type": "object" }
+      },
+      "required": ["ownerId", "stationName", "lastSyncAt", "appVersion", "counts"]
+    },
+    "UserConfig": {
+      "title": "UserConfig",
+      "description": "Serialized playout configuration owned by the authenticated user",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "stationName": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "number" },
+        "dataJson": { "type": "string", "maxLength": 100000 }
+      },
+      "required": ["ownerId", "stationName", "updatedAt", "dataJson"]
+    },
+    "UserRecord": {
+      "title": "UserRecord",
+      "description": "Serialized library record (content, asset, overlay, playlist, series, schedule, folder)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "number" },
+        "dataJson": { "type": "string", "maxLength": 250000 }
+      },
+      "required": ["id", "ownerId", "title", "updatedAt", "dataJson"]
     }
   },
   "firestore": {
-    "/contents/{contentId}": {
-      "schema": { "$ref": "#/entities/Content" },
-      "description": "Library media contents"
+    "/users/{userId}/meta/sync": {
+      "schema": { "$ref": "#/entities/SyncMeta" },
+      "description": "Station cloud sync summary metadata"
     },
-    "/assets/{assetId}": {
-      "schema": { "$ref": "#/entities/Asset" },
-      "description": "Commercial and break assets"
+    "/users/{userId}/config/main": {
+      "schema": { "$ref": "#/entities/UserConfig" },
+      "description": "Station configuration backup"
     },
-    "/config/main": {
-      "schema": { "$ref": "#/entities/Config" },
-      "description": "System configuration singleton"
+    "/users/{userId}/contents/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Media library contents"
+    },
+    "/users/{userId}/assets/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Commercials, bumpers, and break assets"
+    },
+    "/users/{userId}/overlays/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Custom HTML/CSS/JS broadcast overlays"
+    },
+    "/users/{userId}/playlists/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Saved playlists"
+    },
+    "/users/{userId}/series/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Series and episodes catalog"
+    },
+    "/users/{userId}/programSchedules/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Recurring program grid schedules"
+    },
+    "/users/{userId}/schedules/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Active playout queue items"
+    },
+    "/users/{userId}/folders/{docId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Shortcut folders"
     }
   }
 }

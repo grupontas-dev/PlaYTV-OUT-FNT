@@ -606,6 +606,9 @@ export default function OverlaysHtml() {
   };
 
   if (!data) {
+    if (isCompositorMode) {
+      return <div className="fixed inset-0 bg-transparent pointer-events-none" />;
+    }
     return (
       <div className="fixed inset-0 bg-black/80 flex flex-col items-center justify-center font-mono text-slate-400">
         <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-indigo-500 mb-2"></div>
@@ -726,9 +729,9 @@ export default function OverlaysHtml() {
         {/* RENDER GRAPHICS ONLY IF NOT IN CLEAN FEED MODE */}
         {!isCleanMode && (
           <>
-            {/* 1. EMERGENCY MODE OVERLAY STATUS (CRITICAL FULL SCREEN OVERLAY) */}
+            {/* 1. EMERGENCY MODE OVERLAY STATUS (transparent in compositor mode so custom off-air image shows underneath) */}
             <AnimatePresence>
-              {data.emergencyActive && (
+              {data.emergencyActive && !isCompositorMode && (
                 <motion.div
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}

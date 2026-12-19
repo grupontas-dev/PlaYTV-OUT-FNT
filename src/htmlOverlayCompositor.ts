@@ -150,6 +150,7 @@ export class HtmlOverlayCompositor {
   private lastFpsTick = Date.now();
   private latestPng: Buffer = TRANSPARENT_1X1_PNG;
   private lastError: string | null = null;
+  private readonly PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
   private readonly browserInfo: { path: string; isHeadlessShell: boolean } | null;
 
@@ -188,11 +189,11 @@ export class HtmlOverlayCompositor {
     };
   }
 
-  public async start(port: number, width: number, height: number, targetFps = 15): Promise<boolean> {
+  public async start(port: number, width: number, height: number, targetFps = 8): Promise<boolean> {
     this.port = port;
     this.width = Math.max(320, Math.min(1920, Math.round(width)));
     this.height = Math.max(180, Math.min(1080, Math.round(height)));
-    this.targetFps = Math.max(2, Math.min(60, Math.round(targetFps)));
+    this.targetFps = Math.max(2, Math.min(30, Math.round(targetFps)));
 
     if (!this.browserInfo) {
       this.lastError = "Nenhum navegador Chrome, Edge ou Chromium encontrado no sistema.";
@@ -547,7 +548,10 @@ export class HtmlOverlayCompositor {
         fromSurface: true
       });
       if (shot?.data) {
-        this.latestPng = Buffer.from(shot.data, "base64");
+        const buf = Buffer.from(shot.data, "base64");
+        if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
+          this.latestPng = buf;
+        }
       }
     } catch {}
   }
@@ -574,7 +578,7 @@ export class HtmlOverlayCompositor {
       );
       if (shot?.data) {
         const buf = Buffer.from(shot.data, "base64");
-        if (buf.length > 64) {
+        if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
           this.latestPng = buf;
           this.lastError = null;
           this.frameCounter++;

@@ -7,6 +7,7 @@ import express from "express";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import multer from "multer";
 import { spawn, spawnSync } from "child_process";
 import type { PlayoutDatabase } from "../../src/serverDb.js";
 import type {
@@ -76,6 +77,7 @@ export class BroadcastEngine {
   private dvrMarkers: DvrMarker[] = [];
   private activeLiveAlertText = "";
   private lastOverlayTextSyncAt = 0;
+  private recentLogs: string[] = [];
 
   private mpegTsClients = new Set<express.Response>();
   private readonly MAX_HTTP_STREAM_VIEWERS = 25;
@@ -210,7 +212,10 @@ export class BroadcastEngine {
         : "720p";
     const dims = resolveDimensions(preset, updated.webTvWidth, updated.webTvHeight);
 
-    this.broadcastState.active = Boolean(updated.webTvAutoBroadcast ?? true);
+    if (updated.autoBroadcastOnBoot === undefined) {
+      this.deps.db.updateConfig({ autoBroadcastOnBoot: true, webTvAutoBroadcast: true });
+    }
+    this.broadcastState.active = updated.autoBroadcastOnBoot !== false;
     this.broadcastState.preset = preset;
     this.broadcastState.width = dims.width;
     this.broadcastState.height = dims.height;
@@ -263,13 +268,70 @@ export class BroadcastEngine {
     if (!hw.ffmpegAvailable || !this.overlayCompositor.isAvailable()) return;
     setTimeout(() => {
       void this.overlayCompositor
-        .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, 15)
+        .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, 8)
         .then((ok) => {
           if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+            this.pushEngineLog(`Compositor HTML/CDP ativo (${this.broadcastState.width}x${this.broadcastState.height} @ 8fps -> FFmpeg ${this.broadcastState.targetFps}fps).`);
             this.spawnPlayoutProducer();
           }
         });
     }, 500);
+  }
+
+  private pushEngineLog(line: string) {
+    const clean = (line || "").trim();
+    if (!clean) return;
+    const ts = new Date().toLocaleTimeString("pt-BR", { hour12: false });
+    this.recentLogs.push(`[${ts}] ${clean.slice(0, 320)}`);
+    if (this.recentLogs.length > 80) this.recentLogs.shift();
+  }
+
+  public isBroadcastActive(): boolean {
+    return this.broadcastState.active && Boolean(this.broadcastState.playoutProc);
+  }
+
+  public getBroadcastPid(): number | null {
+    return this.broadcastState.playoutProc?.pid || null;
+  }
+
+  public getRecentLogs(): string[] {
+    return [...this.recentLogs];
+  }
+
+  public startBroadcastNow() {
+    this.fastRestartEncoder({ active: true });
+  }
+
+  public stopBroadcastNow() {
+    this.broadcastState.active = false;
+    this.broadcastState.startedAt = null;
+    this.broadcastState.fps = "0";
+    this.broadcastState.bitrate = "0kbits/s";
+    this.broadcastState.speed = "0x";
+    this.deps.db.updateConfig({ webTvAutoBroadcast: false });
+    this.killPlayoutProducer();
+    if (this.broadcastState.activeSource !== "obs_live") {
+      this.killHlsMuxer();
+    }
+    this.pushEngineLog("Transmissão FFmpeg parada pelo operador.");
+  }
+
+  public resolveOfflineSlateImagePath(): { path: string; isCustom: boolean; filename: string } | null {
+    const exts = [".png", ".jpg", ".jpeg", ".webp"];
+    for (const ext of exts) {
+      const customPath = path.join(this.deps.dataDir, `off_air${ext}`);
+      if (fs.existsSync(customPath)) {
+        return { path: customPath, isCustom: true, filename: `data/off_air${ext}` };
+      }
+    }
+    const publicAssetsDir = path.join(process.cwd(), "public", "assets");
+    for (const ext of exts) {
+      const defaultPath = path.join(publicAssetsDir, `off_air${ext}`);
+      if (fs.existsSync(defaultPath)) {
+        return { path: defaultPath, isCustom: false, filename: `public/assets/off_air${ext}` };
+      }
+    }
+    return null;
   }
 
   public shutdown() {
@@ -901,11 +963,18 @@ export class BroadcastEngine {
       ...encoderSpec.preInputArgs,
     ];
 
+    const offlineSlate = isSlate ? this.resolveOfflineSlateImagePath() : null;
+    const usingSlateImage = isSlate && Boolean(offlineSlate?.path);
+
     const drawtextFilters =
-      !useChromiumPipe || isSlate ? this.buildLiveOverlayFilters(height, isSlate, useChromiumPipe) : [];
+      !useChromiumPipe && !usingSlateImage
+        ? this.buildLiveOverlayFilters(height, isSlate, useChromiumPipe)
+        : !useChromiumPipe
+          ? this.buildLiveOverlayFilters(height, false, false)
+          : [];
 
     if (source.input) {
-      args.push("-re");
+      args.push("-re", "-fflags", "+genpts+discardcorrupt");
       if (source.seekSeconds > 0) {
         args.push("-ss", String(source.seekSeconds));
       }
@@ -913,6 +982,23 @@ export class BroadcastEngine {
         args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
       }
       args.push("-i", source.input);
+    } else if (usingSlateImage && offlineSlate) {
+      args.push(
+        "-re",
+        "-loop",
+        "1",
+        "-framerate",
+        String(targetFps),
+        "-i",
+        offlineSlate.path,
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=44100"
+      );
+      if (!useChromiumPipe && burnOverlays.length === 0) {
+        args.push("-shortest");
+      }
     } else {
       args.push(
         "-re",
@@ -935,7 +1021,7 @@ export class BroadcastEngine {
       const pipeFps = this.overlayCompositor.getTargetFps();
       args.push(
         "-thread_queue_size",
-        "64",
+        "256",
         "-f",
         "image2pipe",
         "-vcodec",
@@ -947,7 +1033,7 @@ export class BroadcastEngine {
       );
 
       const filterParts: string[] = [];
-      if (source.input) {
+      if (source.input || usingSlateImage) {
         filterParts.push(
           `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1[base0]`
         );
@@ -957,8 +1043,10 @@ export class BroadcastEngine {
         filterParts.push(`[0:v]setsar=1[base0]`);
       }
 
+      // Scale overlay stream to exact broadcast dimensions so resolution transitions never crash FFmpeg
+      filterParts.push(`[${ovInputIdx}:v]scale=${width}:${height}:flags=fast_bilinear,format=rgba[ovscaled]`);
       filterParts.push(
-        `[base0][${ovInputIdx}:v]overlay=0:0:eof_action=repeat:shortest=0${encoderSpec.postFilterSuffix}[vout]`
+        `[base0][ovscaled]overlay=0:0:eof_action=repeat:shortest=0:format=auto${encoderSpec.postFilterSuffix}[vout]`
       );
 
       args.push("-filter_complex", filterParts.join(";"));
@@ -1050,6 +1138,8 @@ export class BroadcastEngine {
     const audioKbps = isSlate ? "128k" : `${this.broadcastState.audioKbps}k`;
 
     args.push(
+      "-vsync",
+      "cfr",
       ...encoderSpec.encodeArgs,
       "-c:a",
       "aac",
@@ -1365,11 +1455,11 @@ export class BroadcastEngine {
     const { args, activeCodec } = this.buildPlayoutProducerArgs(source, burnOverlays, useChromiumPipe);
     this.broadcastState.activeCodec = activeCodec;
 
-    console.log(
-      `[FFmpeg Encoder #${this.generation}] ${this.broadcastState.width}x${this.broadcastState.height} ${this.broadcastState.targetFps}fps @ ${this.broadcastState.bitrateKbps}kbps · Codec: ${activeCodec} (${this.broadcastState.speedPreset}) · Fonte: ${source.title} · Overlays: ${
-        useChromiumPipe ? "HTML/CDP" : burnOverlays.length > 0 ? `FFmpeg(${burnOverlays.length})` : "drawtext"
-      }`
-    );
+    const startLine = `[FFmpeg Encoder #${this.generation}] ${this.broadcastState.width}x${this.broadcastState.height} ${this.broadcastState.targetFps}fps @ ${this.broadcastState.bitrateKbps}kbps · Codec: ${activeCodec} (${this.broadcastState.speedPreset}) · Fonte: ${source.title} · Overlays: ${
+      useChromiumPipe ? "HTML/CDP" : burnOverlays.length > 0 ? `FFmpeg(${burnOverlays.length})` : "drawtext"
+    }`;
+    console.log(startLine);
+    this.pushEngineLog(startLine);
 
     const spawnedAt = Date.now();
     const stderrHistory: string[] = [];
@@ -1420,7 +1510,9 @@ export class BroadcastEngine {
 
         if (/error|failed|refused|invalid|cannot|unsupported|not found/i.test(text)) {
           const errLines = stderrHistory.filter((l) => !/^frame=\s*\d+/.test(l));
-          this.broadcastState.lastError = (errLines.slice(-2).join(" | ") || text.trim()).slice(0, 260);
+          const msg = (errLines.slice(-2).join(" | ") || text.trim()).slice(0, 260);
+          this.broadcastState.lastError = msg;
+          this.pushEngineLog(`[ERRO] ${msg}`);
         }
       });
 
@@ -1634,7 +1726,7 @@ export class BroadcastEngine {
       // Update Chromium overlay viewport asynchronously if resolution changed so FFmpeg comes up immediately
       const resolutionChanged = prevWidth !== dims.width || prevHeight !== dims.height;
       if (resolutionChanged && this.overlayCompositor.isAvailable()) {
-        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, 15).then((ok) => {
+        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, 8).then((ok) => {
           if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
             this.spawnPlayoutProducer();
           }
@@ -1912,6 +2004,100 @@ export class BroadcastEngine {
       res.json({
         success: true,
         ...result,
+      });
+    });
+
+    // Replaceable "Fora do Ar" default slate image endpoints
+    const slateUpload = multer({
+      storage: multer.memoryStorage(),
+      limits: { fileSize: 10 * 1024 * 1024 },
+      fileFilter: (_req, file, cb) => {
+        const ok = /^image\/(png|jpeg|jpg|webp)$/i.test(file.mimetype);
+        if (!ok) cb(new Error("Envie uma imagem PNG, JPG ou WebP."));
+        else cb(null, true);
+      },
+    });
+
+    app.get("/api/live/offline-slate", (_req, res) => {
+      const info = this.resolveOfflineSlateImagePath();
+      const cfg = this.deps.db.getConfig();
+      res.json({
+        exists: Boolean(info),
+        isCustom: Boolean(info?.isCustom),
+        filename: info?.filename || "public/assets/off_air.jpg",
+        imageUrl: `/api/live/offline-slate/image?t=${cfg.offlineSlateUpdatedAt || 0}`,
+        updatedAt: cfg.offlineSlateUpdatedAt || null,
+      });
+    });
+
+    app.get("/api/live/offline-slate/image", (_req, res) => {
+      const info = this.resolveOfflineSlateImagePath();
+      if (!info) {
+        res.status(404).send("Imagem Fora do Ar não encontrada.");
+        return;
+      }
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.sendFile(info.path);
+    });
+
+    app.post("/api/live/offline-slate", slateUpload.single("image"), (req, res) => {
+      try {
+        const file = req.file;
+        if (!file) {
+          res.status(400).json({ error: "Nenhum arquivo de imagem enviado." });
+          return;
+        }
+        const mime = (file.mimetype || "").toLowerCase();
+        const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : ".jpg";
+        for (const oldExt of [".png", ".jpg", ".jpeg", ".webp"]) {
+          const oldFile = path.join(this.deps.dataDir, `off_air${oldExt}`);
+          if (fs.existsSync(oldFile)) {
+            try {
+              fs.unlinkSync(oldFile);
+            } catch {}
+          }
+        }
+        const target = path.join(this.deps.dataDir, `off_air${ext}`);
+        fs.writeFileSync(target, file.buffer);
+        const now = Date.now();
+        this.deps.db.updateConfig({ offlineSlateUpdatedAt: now });
+        this.pushEngineLog(`Imagem Fora do Ar atualizada para data/off_air${ext}.`);
+        if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+          this.spawnPlayoutProducer();
+        }
+        res.json({
+          success: true,
+          isCustom: true,
+          filename: `data/off_air${ext}`,
+          imageUrl: `/api/live/offline-slate/image?t=${now}`,
+          updatedAt: now,
+        });
+      } catch (err: any) {
+        res.status(400).json({ error: err?.message || "Falha ao salvar imagem Fora do Ar." });
+      }
+    });
+
+    app.delete("/api/live/offline-slate", (_req, res) => {
+      for (const oldExt of [".png", ".jpg", ".jpeg", ".webp"]) {
+        const oldFile = path.join(this.deps.dataDir, `off_air${oldExt}`);
+        if (fs.existsSync(oldFile)) {
+          try {
+            fs.unlinkSync(oldFile);
+          } catch {}
+        }
+      }
+      const now = Date.now();
+      this.deps.db.updateConfig({ offlineSlateUpdatedAt: now });
+      this.pushEngineLog("Imagem Fora do Ar restaurada para o padrão.");
+      if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+        this.spawnPlayoutProducer();
+      }
+      res.json({
+        success: true,
+        isCustom: false,
+        filename: "public/assets/off_air.jpg",
+        imageUrl: `/api/live/offline-slate/image?t=${now}`,
+        updatedAt: now,
       });
     });
 

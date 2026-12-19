@@ -127,6 +127,9 @@ export interface PlayoutConfig {
   rtmpAutoTakeover?: boolean;
   rtmpPushUrl?: string;
   rtmpPushPreset?: "480p" | "720p" | "1080p";
+  autoBroadcastOnBoot?: boolean;
+  autoLaunchServices?: Record<string, boolean>;
+  offlineSlateUpdatedAt?: number;
 }
 
 export interface NowPlayingState {

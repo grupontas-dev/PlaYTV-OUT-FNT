@@ -33,10 +33,14 @@ import {
   UserCheck,
   Film,
   Zap,
-  Sliders
+  Sliders,
+  Cloud
 } from "lucide-react";
 import { PlayoutConfig } from "../types.js";
 import EncoderSettingsPanel from "./EncoderSettingsPanel.js";
+import ServicesLauncherPanel from "./ServicesLauncherPanel.js";
+import CloudSyncPanel from "./CloudSyncPanel.js";
+import OfflineSlateCard from "./OfflineSlateCard.js";
 
 interface SystemSettingsProps {
   config: PlayoutConfig | null;
@@ -51,7 +55,7 @@ interface SnapshotItem {
   createdAt: number;
 }
 
-type SettingsTab = "credentials" | "encoder" | "automation" | "graphics" | "backups" | "diagnostics" | "vps";
+type SettingsTab = "credentials" | "encoder" | "services" | "cloud" | "automation" | "graphics" | "backups" | "diagnostics" | "vps";
 
 export default function SystemSettings({ config, onRefresh }: SystemSettingsProps) {
   // Active Tab
@@ -533,6 +537,8 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
         {[
           { id: "credentials", label: "Credenciais", icon: Key },
           { id: "encoder", label: "Codificador FFmpeg", icon: Sliders },
+          { id: "services", label: "Serviços & CMD", icon: Terminal },
+          { id: "cloud", label: "Nuvem Firebase", icon: Cloud },
           { id: "automation", label: "Automação", icon: Cpu },
           { id: "graphics", label: "Grafismos", icon: Palette },
           { id: "backups", label: "Backups", icon: Database },
@@ -563,6 +569,21 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       {activeTab === "encoder" && (
         <div className="space-y-6 animate-fadeIn" id="tab-encoder-content">
           <EncoderSettingsPanel onApplied={() => onRefresh()} />
+          <OfflineSlateCard />
+        </div>
+      )}
+
+      {/* TAB CONTENT: SERVIÇOS & CMD */}
+      {activeTab === "services" && (
+        <div className="space-y-6 animate-fadeIn" id="tab-services-content">
+          <ServicesLauncherPanel />
+        </div>
+      )}
+
+      {/* TAB CONTENT: NUVEM FIREBASE */}
+      {activeTab === "cloud" && (
+        <div className="space-y-6 animate-fadeIn" id="tab-cloud-content">
+          <CloudSyncPanel onRestored={() => onRefresh()} />
         </div>
       )}
 
@@ -1197,6 +1218,8 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
 
             </div>
           </div>
+
+          <OfflineSlateCard />
 
         </div>
       )}
