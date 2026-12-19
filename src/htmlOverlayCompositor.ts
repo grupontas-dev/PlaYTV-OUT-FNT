@@ -145,6 +145,8 @@ export class HtmlOverlayCompositor {
   private width = 1280;
   private height = 720;
   private targetFps = 60;
+  private pipeFps = 15;
+  private idleMode = false;
   private actualFps = 0;
   private frameCounter = 0;
   private lastFpsTick = Date.now();
@@ -171,7 +173,15 @@ export class HtmlOverlayCompositor {
   }
 
   public getTargetFps(): number {
-    return this.targetFps;
+    return this.pipeFps;
+  }
+
+  public setIdleMode(idle: boolean): void {
+    if (this.idleMode === idle) return;
+    this.idleMode = idle;
+    if (this.isActive()) {
+      this.startCaptureLoop();
+    }
   }
 
   public getStatus(): CompositorStatus {
@@ -193,9 +203,11 @@ export class HtmlOverlayCompositor {
     this.port = port;
     this.width = Math.max(320, Math.min(1920, Math.round(width)));
     this.height = Math.max(180, Math.min(1080, Math.round(height)));
-    const nextFps = Math.max(2, Math.min(60, Math.round(targetFps)));
+    const isLinuxSoftware = process.platform === "linux";
+    const nextFps = Math.max(2, Math.min(isLinuxSoftware ? 15 : 60, Math.round(targetFps)));
     const fpsChanged = nextFps !== this.targetFps;
     this.targetFps = nextFps;
+    this.pipeFps = isLinuxSoftware ? Math.min(15, nextFps) : nextFps;
 
     if (!this.browserInfo) {
       this.lastError = "Nenhum navegador Chrome, Edge ou Chromium encontrado no sistema.";
@@ -570,16 +582,18 @@ export class HtmlOverlayCompositor {
       const t0 = Date.now();
       await this.captureOneFrame();
       if (!this.running) return;
-      const intervalMs = Math.max(15, Math.floor(1000 / this.targetFps));
+      const effectiveFps = this.idleMode ? 2 : this.targetFps;
+      const intervalMs = Math.max(15, Math.floor(1000 / Math.max(1, effectiveFps)));
       const elapsed = Date.now() - t0;
-      const delay = Math.max(4, intervalMs - elapsed);
+      const minBreatherMs = process.platform === "linux" ? (this.idleMode ? 350 : 30) : 6;
+      const delay = Math.max(minBreatherMs, intervalMs - elapsed);
       this.loopTimer = setTimeout(() => {
         void tick();
       }, delay);
     };
     this.loopTimer = setTimeout(() => {
       void tick();
-    }, 16);
+    }, 50);
   }
 
   private async captureOneFrame() {

@@ -310,11 +310,12 @@ export class BroadcastEngine {
     const hw = detectEncoderHardware(false);
     if (!hw.ffmpegAvailable || !this.overlayCompositor.isAvailable()) return;
     setTimeout(() => {
+      const targetCompositorFps = process.platform === "linux" ? 15 : 60;
       void this.overlayCompositor
-        .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, 60)
+        .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, targetCompositorFps)
         .then((ok) => {
           if (ok && this.broadcastState.active) {
-            this.pushEngineLog(`Compositor HTML/CDP ativo (${this.broadcastState.width}x${this.broadcastState.height} @ 60fps -> FFmpeg ${this.broadcastState.targetFps}fps).`);
+            this.pushEngineLog(`Compositor HTML/CDP ativo (${this.broadcastState.width}x${this.broadcastState.height} @ ${this.overlayCompositor.getTargetFps()}fps -> FFmpeg ${this.broadcastState.targetFps}fps).`);
             this.spawnPlayoutProducer();
           }
         });
@@ -1192,6 +1193,7 @@ export class BroadcastEngine {
     const targetFps = this.broadcastState.targetFps;
     const bitrateKbps = this.broadcastState.bitrateKbps;
     const isSlate = !source.input;
+    const effectiveFps = isSlate ? Math.min(targetFps, 30) : targetFps;
     const aspectChainParts = this.buildAspectRatioFilterChain(width, height);
     const aspectChain = aspectChainParts.join(",");
 
@@ -1200,9 +1202,10 @@ export class BroadcastEngine {
       speedPreset: this.broadcastState.speedPreset,
       bitrateKbps,
       isSlate,
-      fps: targetFps,
+      fps: effectiveFps,
       keyintSeconds: this.broadcastState.keyintSeconds,
       safeSoftwareFallback: this.useSafeSoftwareFallback,
+      cpuThreads: isSlate ? 2 : 0,
     });
 
     const args: string[] = [
@@ -1288,7 +1291,7 @@ export class BroadcastEngine {
       if (source.input) {
         filterParts.push(`[0:v]${aspectChain}${useYuvOverlay ? ",format=yuv420p" : ""}[base0]`);
       } else if (usingSlateImage) {
-        filterParts.push(`[0:v]${aspectChain},fps=${targetFps}${useYuvOverlay ? ",format=yuv420p" : ""}[base0]`);
+        filterParts.push(`[0:v]${aspectChain},fps=${effectiveFps}${useYuvOverlay ? ",format=yuv420p" : ""}[base0]`);
       } else if (drawtextFilters.length > 0) {
         filterParts.push(`[0:v]setsar=1,${drawtextFilters.join(",")}[base0]`);
       } else {
@@ -1379,7 +1382,7 @@ export class BroadcastEngine {
         } else if (usingSlateImage) {
           const vfParts = [
             ...aspectChainParts,
-            `fps=${targetFps}`,
+            `fps=${effectiveFps}`,
             ...drawtextFilters,
             encoderSpec.postFilterSuffix.replace(/^,/, ""),
           ].filter(Boolean);
@@ -2516,9 +2519,14 @@ export class BroadcastEngine {
         }
 
         const source = this.getActiveMediaInputForFfmpeg();
+        const hasManualTrigger = this.manualTriggeredOverlayIds.size > 0;
+        const hasLiveAlert = Boolean(this.activeLiveAlertText);
+        this.overlayCompositor.setIdleMode(!source.input && !hasManualTrigger && !hasLiveAlert);
+
+        const compositorDims = this.overlayCompositor.getStatus();
         const dimsMatch =
-          this.overlayCompositor.getStatus().width === this.broadcastState.width &&
-          this.overlayCompositor.getStatus().height === this.broadcastState.height;
+          compositorDims.width === this.broadcastState.width &&
+          compositorDims.height === this.broadcastState.height;
         const useChromium = this.overlayCompositor.isActive() && dimsMatch;
         const { signature: overlaySig } = this.getActiveFfmpegBurnOverlays();
         const expectedSig = useChromium ? "chromium" : overlaySig;

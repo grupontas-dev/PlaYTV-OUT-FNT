@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from "react";
 import {
   Radio,
   FolderOpen,
@@ -27,18 +27,19 @@ import {
   PlayoutLog,
   Series
 } from "./types.js";
-import Dashboard from "./components/Dashboard.js";
-import AssetsLibrary from "./components/AssetsLibrary.js";
-import SchedulesGrid from "./components/SchedulesGrid.js";
-import SystemSettings from "./components/SystemSettings.js";
-import OverlaysHtml from "./components/OverlaysHtml.js";
-import OverlaysManager from "./components/OverlaysManager.js";
-import FileExplorer from "./components/FileExplorer.js";
-import ProgramScheduler from "./components/ProgramScheduler.js";
-import PlaylistsManager from "./components/PlaylistsManager.js";
-import GoogleAdsTransparency from "./components/GoogleAdsTransparency.js";
-import VisualScheduleGrid from "./components/VisualScheduleGrid.js";
-import Documentation from "./components/Documentation.js";
+
+const Dashboard = lazy(() => import("./components/Dashboard.js"));
+const AssetsLibrary = lazy(() => import("./components/AssetsLibrary.js"));
+const SchedulesGrid = lazy(() => import("./components/SchedulesGrid.js"));
+const SystemSettings = lazy(() => import("./components/SystemSettings.js"));
+const OverlaysHtml = lazy(() => import("./components/OverlaysHtml.js"));
+const OverlaysManager = lazy(() => import("./components/OverlaysManager.js"));
+const FileExplorer = lazy(() => import("./components/FileExplorer.js"));
+const ProgramScheduler = lazy(() => import("./components/ProgramScheduler.js"));
+const PlaylistsManager = lazy(() => import("./components/PlaylistsManager.js"));
+const GoogleAdsTransparency = lazy(() => import("./components/GoogleAdsTransparency.js"));
+const VisualScheduleGrid = lazy(() => import("./components/VisualScheduleGrid.js"));
+const Documentation = lazy(() => import("./components/Documentation.js"));
 
 type SectionId = "live" | "files" | "schedule" | "ads" | "settings";
 type ScheduleSubTab = "queue" | "grid" | "playlists" | "rules";
@@ -256,7 +257,13 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
-  if (isOverlayOnly) return <OverlaysHtml />;
+  if (isOverlayOnly) {
+    return (
+      <Suspense fallback={null}>
+        <OverlaysHtml />
+      </Suspense>
+    );
+  }
 
   const stationName = config?.stationName || "FPlayout";
   const feedUrl = "/live";
@@ -371,106 +378,114 @@ export default function App() {
 
         <main className="flex-1 overflow-y-auto p-4 lg:p-6">
           <div className="max-w-[1440px] mx-auto">
-            {activeSection === "live" && (
-              <Dashboard
-                nowPlaying={nowPlaying}
-                onRefresh={() => fetchData(true)}
-                logs={logs}
-                downloads={downloads}
-                contents={contents}
-                schedules={schedules}
-                onNavigate={(tab) => handleSelectSection(tab)}
-              />
-            )}
-
-            {activeSection === "files" && (
-              <FileExplorer onRefresh={() => fetchData(true)} />
-            )}
-
-            {activeSection === "schedule" && (
-              <div>
-                <SubTabBar<ScheduleSubTab>
-                  active={scheduleSubTab}
-                  onChange={setScheduleSubTab}
-                  tabs={[
-                    { id: "queue", label: "Fila" },
-                    { id: "grid", label: "Grade" },
-                    { id: "playlists", label: "Playlists" },
-                    { id: "rules", label: "Regras" }
-                  ]}
+            <Suspense
+              fallback={
+                <div className="py-12 text-center text-sm text-slate-400">
+                  Carregando módulo...
+                </div>
+              }
+            >
+              {activeSection === "live" && (
+                <Dashboard
+                  nowPlaying={nowPlaying}
+                  onRefresh={() => fetchData(true)}
+                  logs={logs}
+                  downloads={downloads}
+                  contents={contents}
+                  schedules={schedules}
+                  onNavigate={(tab) => handleSelectSection(tab)}
                 />
-                {scheduleSubTab === "queue" && (
-                  <SchedulesGrid
-                    scheduleItems={schedules}
-                    contents={contents}
-                    onRefresh={() => fetchData(true)}
-                    nowPlaying={nowPlaying}
-                  />
-                )}
-                {scheduleSubTab === "grid" && (
-                  <VisualScheduleGrid
-                    onRefreshAll={() => fetchData(true)}
-                    nowPlaying={nowPlaying}
-                  />
-                )}
-                {scheduleSubTab === "playlists" && (
-                  <PlaylistsManager onRefresh={() => fetchData(true)} />
-                )}
-                {scheduleSubTab === "rules" && (
-                  <ProgramScheduler onCompiled={() => fetchData(true)} />
-                )}
-              </div>
-            )}
+              )}
 
-            {activeSection === "ads" && (
-              <div>
-                <SubTabBar<AdsSubTab>
-                  active={adsSubTab}
-                  onChange={setAdsSubTab}
-                  tabs={[
-                    { id: "breaks", label: "Intervalos" },
-                    { id: "overlays", label: "Overlays" },
-                    { id: "google-ads", label: "Google Ads" }
-                  ]}
-                />
-                {adsSubTab === "breaks" && (
-                  <AssetsLibrary
-                    assets={assets}
-                    onRefresh={() => fetchData(true)}
-                    onOpenGoogleAds={() => setAdsSubTab("google-ads")}
-                  />
-                )}
-                {adsSubTab === "overlays" && (
-                  <OverlaysManager onRefresh={() => fetchData(true)} />
-                )}
-                {adsSubTab === "google-ads" && (
-                  <GoogleAdsTransparency
-                    onAssetImported={() => fetchData(true)}
-                    onNavigateToAssets={() => setAdsSubTab("breaks")}
-                  />
-                )}
-              </div>
-            )}
+              {activeSection === "files" && (
+                <FileExplorer onRefresh={() => fetchData(true)} />
+              )}
 
-            {activeSection === "settings" && (
-              <div>
-                <SubTabBar<SettingsSubTab>
-                  active={settingsSubTab}
-                  onChange={setSettingsSubTab}
-                  tabs={[
-                    { id: "general", label: "Geral" },
-                    { id: "docs", label: "API" }
-                  ]}
-                />
-                {settingsSubTab === "general" && (
-                  <SystemSettings
-                    config={config}
-                    onRefresh={() => fetchData(true)}
+              {activeSection === "schedule" && (
+                <div>
+                  <SubTabBar<ScheduleSubTab>
+                    active={scheduleSubTab}
+                    onChange={setScheduleSubTab}
+                    tabs={[
+                      { id: "queue", label: "Fila" },
+                      { id: "grid", label: "Grade" },
+                      { id: "playlists", label: "Playlists" },
+                      { id: "rules", label: "Regras" }
+                    ]}
                   />
-                )}
-                {settingsSubTab === "docs" && <Documentation config={config} />}
-              </div>
-            )}
+                  {scheduleSubTab === "queue" && (
+                    <SchedulesGrid
+                      scheduleItems={schedules}
+                      contents={contents}
+                      onRefresh={() => fetchData(true)}
+                      nowPlaying={nowPlaying}
+                    />
+                  )}
+                  {scheduleSubTab === "grid" && (
+                    <VisualScheduleGrid
+                      onRefreshAll={() => fetchData(true)}
+                      nowPlaying={nowPlaying}
+                    />
+                  )}
+                  {scheduleSubTab === "playlists" && (
+                    <PlaylistsManager onRefresh={() => fetchData(true)} />
+                  )}
+                  {scheduleSubTab === "rules" && (
+                    <ProgramScheduler onCompiled={() => fetchData(true)} />
+                  )}
+                </div>
+              )}
+
+              {activeSection === "ads" && (
+                <div>
+                  <SubTabBar<AdsSubTab>
+                    active={adsSubTab}
+                    onChange={setAdsSubTab}
+                    tabs={[
+                      { id: "breaks", label: "Intervalos" },
+                      { id: "overlays", label: "Overlays" },
+                      { id: "google-ads", label: "Google Ads" }
+                    ]}
+                  />
+                  {adsSubTab === "breaks" && (
+                    <AssetsLibrary
+                      assets={assets}
+                      onRefresh={() => fetchData(true)}
+                      onOpenGoogleAds={() => setAdsSubTab("google-ads")}
+                    />
+                  )}
+                  {adsSubTab === "overlays" && (
+                    <OverlaysManager onRefresh={() => fetchData(true)} />
+                  )}
+                  {adsSubTab === "google-ads" && (
+                    <GoogleAdsTransparency
+                      onAssetImported={() => fetchData(true)}
+                      onNavigateToAssets={() => setAdsSubTab("breaks")}
+                    />
+                  )}
+                </div>
+              )}
+
+              {activeSection === "settings" && (
+                <div>
+                  <SubTabBar<SettingsSubTab>
+                    active={settingsSubTab}
+                    onChange={setSettingsSubTab}
+                    tabs={[
+                      { id: "general", label: "Geral" },
+                      { id: "docs", label: "API" }
+                    ]}
+                  />
+                  {settingsSubTab === "general" && (
+                    <SystemSettings
+                      config={config}
+                      onRefresh={() => fetchData(true)}
+                    />
+                  )}
+                  {settingsSubTab === "docs" && <Documentation config={config} />}
+                </div>
+              )}
+            </Suspense>
           </div>
         </main>
         

@@ -155,7 +155,8 @@ function getProfileCandidates(
   hw: Exclude<EncoderHardwareId, "auto">,
   speedPreset: EncoderSpeedPreset,
   safeParams: ReturnType<typeof sanitizeEncodeParams>,
-  safeSoftwareFallback = false
+  safeSoftwareFallback = false,
+  cpuThreads = 0
 ): CodecProfileCandidate[] {
   const { fps, gop, vBitrate, vMaxrate, vBufsize } = safeParams;
 
@@ -377,6 +378,7 @@ function getProfileCandidates(
               encodeArgs: [
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
+                "-threads", String(cpuThreads),
                 "-crf", "23",
                 "-maxrate", vMaxrate,
                 "-bufsize", vBufsize,
@@ -400,7 +402,7 @@ function getProfileCandidates(
               "-c:v", "libx264",
               "-preset", speedPreset,
               "-tune", "zerolatency",
-              "-threads", "0",
+              "-threads", String(cpuThreads),
               "-b:v", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
@@ -626,6 +628,7 @@ export function buildVideoEncoderSpec(params: {
   fps: number;
   keyintSeconds: number;
   safeSoftwareFallback?: boolean;
+  cpuThreads?: number;
 }): VideoEncodeArgsSpec {
   const detection = detectEncoderHardware(false);
   let chosen: Exclude<EncoderHardwareId, "auto"> = "cpu";
@@ -644,7 +647,14 @@ export function buildVideoEncoderSpec(params: {
   }
 
   const safeParams = sanitizeEncodeParams(params);
-  const candidates = getProfileCandidates(chosen, params.speedPreset, safeParams, params.safeSoftwareFallback);
+  const cpuThreads = params.cpuThreads ?? (params.isSlate ? 2 : 0);
+  const candidates = getProfileCandidates(
+    chosen,
+    params.speedPreset,
+    safeParams,
+    params.safeSoftwareFallback,
+    cpuThreads
+  );
   const preferredProfile = selectedHardwareProfiles.get(chosen);
   const matched = preferredProfile ? candidates.find((c) => c.profile === preferredProfile) : undefined;
   return (matched || candidates[0]).spec;
