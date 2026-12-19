@@ -19,7 +19,6 @@ import { ServiceLauncher } from "./server/launcher/serviceLauncher.js";
 import { registerGoogleAdsRoutes } from "./server/ads/googleAdsService.js";
 import { runFfmpegDetection, probeMediaInfo } from "./src/ffmpegDetector.js";
 import { GoogleGenAI, Type } from "@google/genai";
-import { OBSWebSocket } from "obs-websocket-js";
 
 const execAsync = promisify(exec);
 
@@ -31,155 +30,6 @@ async function startServer() {
   app.use(express.json({ limit: "25mb" }));
 
   const db = new PlayoutDatabase();
-
-  const obs = new OBSWebSocket();
-  let isObsConnecting = false;
-  let isObsConnected = false;
-  let currentObsScene = "";
-
-  function checkIsPlayoutScene(sceneName: string, targetScene: string): boolean {
-    if (!sceneName) return true;
-    const s = sceneName.trim().toLowerCase();
-    const t = (targetScene || "Playout").trim().toLowerCase();
-    if (s === t) return true;
-    // Common aliases if target is default "playout"
-    if (t === "playout") {
-      if (s === "playout tv" || s === "fplayout" || s === "fplayout tv" || s === "ar" || s === "pgm") {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function evaluateObsSceneHold(newScene: string) {
-    currentObsScene = newScene;
-    const cfg = db.getConfig();
-    const targetScene = (cfg.obsPlayoutSceneName || "Playout").trim();
-    const shouldPause = cfg.pauseOnNonPlayoutScene !== false;
-    const isPlayout = checkIsPlayoutScene(newScene, targetScene);
-    const state = db.getNowPlaying();
-
-    console.log(`[OBS WebSocket] Avaliando cena: "${newScene}" contra cena alvo: "${targetScene}". É cena de playout? ${isPlayout}. Auto-pausa ativada? ${shouldPause}`);
-
-    if (!shouldPause) {
-      if (state.isHeldByObsScene) {
-        db.updateNowPlaying({
-          currentObsScene: newScene,
-          isHeldByObsScene: false,
-          obsHoldReason: undefined,
-          isObsConnected: true
-        }, true);
-      } else {
-        db.updateNowPlaying({
-          currentObsScene: newScene,
-          isObsConnected: true
-        });
-      }
-      return;
-    }
-
-    if (!isPlayout) {
-      // OBS is on a different scene (e.g. "Ao Vivo", "Câmera 1", "Entrevista")
-      const reason = `OBS na cena "${newScene}". Playout pausado em espera da cena "${targetScene}".`;
-      console.log(`[OBS WebSocket] [AUTO-HOLD] Cena ativa no OBS é "${newScene}" (diferente de "${targetScene}"). Playout congelado em espera.`);
-      db.updateNowPlaying({
-        currentObsScene: newScene,
-        isHeldByObsScene: true,
-        obsHoldReason: reason,
-        isObsConnected: true
-      }, true);
-    } else {
-      // OBS is on Playout scene!
-      if (state.isHeldByObsScene) {
-        console.log(`[OBS WebSocket] [AUTO-RESUME] OBS retornou para a cena Playout "${newScene}". Retomando exibição.`);
-        // Adjust startedAt so elapsed timing remains accurate
-        const adjustedStartedAt = Date.now() - ((state.elapsedSeconds || 0) * 1000);
-        db.updateNowPlaying({
-          currentObsScene: newScene,
-          isHeldByObsScene: false,
-          obsHoldReason: undefined,
-          isObsConnected: true,
-          startedAt: adjustedStartedAt
-        }, true);
-      } else {
-        db.updateNowPlaying({
-          currentObsScene: newScene,
-          isHeldByObsScene: false,
-          isObsConnected: true
-        });
-      }
-    }
-  }
-
-  const connectObs = async () => {
-    const cfg = db.getConfig();
-    const isEnabled = cfg.obsEnabled !== false && (cfg.obsEnabled || !!process.env.OBS_WS_URL);
-    if (!isEnabled) {
-      if (isObsConnected) {
-        try {
-          await obs.disconnect();
-        } catch (_) {}
-        isObsConnected = false;
-        db.updateNowPlaying({ isObsConnected: false, isHeldByObsScene: false, obsHoldReason: undefined });
-      }
-      return;
-    }
-
-    const host = cfg.obsHost || "localhost";
-    const port = cfg.obsPort || 4455;
-    const wsUrl = process.env.OBS_WS_URL || (host.startsWith("ws://") || host.startsWith("wss://") ? host : `ws://${host}:${port}`);
-    const password = cfg.obsPassword !== undefined ? cfg.obsPassword : (process.env.OBS_WS_PASSWORD || "");
-
-    if (isObsConnecting || isObsConnected) return;
-
-    isObsConnecting = true;
-    try {
-        await obs.connect(wsUrl, password || undefined);
-        console.log(`[OBS WebSocket] Conectado com sucesso em ${wsUrl}.`);
-        isObsConnected = true;
-        isObsConnecting = false;
-        
-        obs.removeAllListeners('CurrentProgramSceneChanged');
-        obs.removeAllListeners('ConnectionClosed');
-
-        // 1. Detect initial scene on connect
-        try {
-          const sceneRes = await obs.call('GetCurrentProgramScene');
-          const activeScene = (sceneRes && ((sceneRes as any).currentProgramSceneName || (sceneRes as any).sceneName)) || "";
-          console.log(`[OBS WebSocket] Cena atual detectada na inicialização do OBS: "${activeScene}"`);
-          if (activeScene) {
-            evaluateObsSceneHold(activeScene);
-          } else {
-            db.updateNowPlaying({ isObsConnected: true });
-          }
-        } catch (sceneErr: any) {
-          console.warn(`[OBS WebSocket] Não foi possível consultar cena inicial: ${sceneErr.message}`);
-          db.updateNowPlaying({ isObsConnected: true });
-        }
-
-        // 2. Real-time scene changes
-        obs.on('CurrentProgramSceneChanged', (data: any) => {
-          const sceneName = String(data?.sceneName || data?.['scene-name'] || "").trim();
-          console.log(`[OBS WebSocket] Evento CurrentProgramSceneChanged recebido: "${sceneName}"`);
-          if (sceneName) {
-            evaluateObsSceneHold(sceneName);
-          }
-        });
-
-        obs.on('ConnectionClosed', () => {
-          console.warn("[OBS WebSocket] Conexão fechada com o OBS. Tentando reconectar em 15 segundos...");
-          isObsConnected = false;
-          db.updateNowPlaying({ isObsConnected: false });
-          setTimeout(connectObs, 15000);
-        });
-    } catch (e: any) {
-        isObsConnecting = false;
-        isObsConnected = false;
-        db.updateNowPlaying({ isObsConnected: false });
-        setTimeout(connectObs, 15000);
-    }
-  };
-  connectObs();
 
   const geminiApiKey = process.env.GEMINI_API_KEY || "";
   let ai: GoogleGenAI | null = null;
@@ -1154,6 +1004,82 @@ async function startServer() {
     return selected;
   }
 
+  let onPlayoutTransitionCallback: (() => void) | null = null;
+  let lastEarlyEofSourceKey = "";
+  let lastEarlyEofAt = 0;
+
+  function triggerPreventiveCacheForContent(targetContent: Content | null | undefined) {
+    if (!targetContent || !targetContent.url) return;
+    if (!isRemoteLink(targetContent.url) || targetContent.url.includes("localhost") || targetContent.url.includes("127.0.0.1")) {
+      return;
+    }
+    const extName = path.extname(targetContent.url).split("?")[0] || ".mp4";
+    const cacheFileName = `${targetContent.id}${extName}`;
+    const finalCachedPath = path.join(CACHE_DIR, cacheFileName);
+
+    if (fs.existsSync(finalCachedPath) || activeDownloads.has(targetContent.id)) return;
+
+    console.log(`[Cache Manager] Pré-carregando próxima mídia "${targetContent.title}" para transição sem buffer...`);
+    const logId = "dl-" + Math.random().toString(36).substring(2, 9);
+    const newLog: DownloadLog = {
+      id: logId,
+      contentId: targetContent.id,
+      title: targetContent.title,
+      url: targetContent.url,
+      status: "downloading",
+      progressPercent: 0,
+      timestamp: Date.now()
+    };
+    downloadLogs.push(newLog);
+    if (downloadLogs.length > 50) downloadLogs.shift();
+
+    activeDownloads.set(targetContent.id, {
+      id: targetContent.id,
+      url: targetContent.url,
+      status: "downloading",
+      progressPercent: 0,
+      filePath: finalCachedPath,
+      logId
+    });
+
+    downloadFile(targetContent.url, finalCachedPath, (percent) => {
+      const dl = activeDownloads.get(targetContent.id);
+      if (dl) {
+        dl.progressPercent = percent;
+        const logEntry = downloadLogs.find(l => l.id === dl.logId);
+        if (logEntry) logEntry.progressPercent = percent;
+        if (percent % 10 === 0) {
+          console.log(`[Cache Manager] Progresso do download "${targetContent.title}": ${percent}%`);
+        }
+      }
+    }).then(() => {
+      const dl = activeDownloads.get(targetContent.id);
+      if (dl) {
+        dl.status = "completed";
+        const logEntry = downloadLogs.find(l => l.id === dl.logId);
+        if (logEntry) {
+          logEntry.status = "completed";
+          logEntry.progressPercent = 100;
+        }
+        console.log(`[Cache Manager] Pré-download concluído com sucesso: "${targetContent.title}"! Salvo no disco.`);
+      }
+    }).catch((err: any) => {
+      console.error(`[Cache Manager] Erro ao baixar "${targetContent.title}":`, err.message);
+      const dl = activeDownloads.get(targetContent.id);
+      if (dl) {
+        const logEntry = downloadLogs.find(l => l.id === dl.logId);
+        if (logEntry) {
+          logEntry.status = "failed";
+          logEntry.error = err.message || String(err);
+        }
+      }
+      activeDownloads.delete(targetContent.id);
+      if (fs.existsSync(finalCachedPath)) {
+        fs.unlink(finalCachedPath, () => {});
+      }
+    });
+  }
+
   /**
    * Loads a specific content by schedule index
    */
@@ -1226,6 +1152,7 @@ async function startServer() {
         }, true);
 
         console.log(`[Playout] Iniciou Intervalo Comercial Agendado: ${scheduleItem.chapterName} com ${assets.length} assets.`);
+        onPlayoutTransitionCallback?.();
         return;
       } else {
         console.warn("[Playout] Nenhum asset de intervalo elegível encontrado. Avançando...");
@@ -1326,6 +1253,8 @@ async function startServer() {
     }
     // Also run general cleanExpiredCache immediately to keep storage tidy
     cleanExpiredCache();
+    triggerPreventiveCacheForContent(nextContent);
+    onPlayoutTransitionCallback?.();
   }
 
   // Limpeza de cache expirado para liberar espaço em disco
@@ -1378,14 +1307,6 @@ async function startServer() {
     }
 
     if (config.playoutMode === "paused" || !state.isPlaying) {
-      return;
-    }
-
-    // Se o Playout estiver congelado/em espera aguardando o OBS retornar para a cena Playout (ex: Ao Vivo em andamento)
-    if (state.isHeldByObsScene) {
-      db.updateNowPlaying({
-        serverTime: Date.now()
-      });
       return;
     }
 
@@ -1446,6 +1367,7 @@ async function startServer() {
             breakElapsedSeconds: 0
           }, true);
           console.log(`[Playout Break] Iniciou asset: ${nextAsset.title}`);
+          onPlayoutTransitionCallback?.();
         } else {
           // Break over! Return to content or advance if it's an interval schedule item
           if (state.currentContent && state.currentContent.id.startsWith("c-break-")) {
@@ -1459,6 +1381,7 @@ async function startServer() {
               breakElapsedSeconds: 0
             }, true);
             console.log(`[Playout] Retornou ao conteúdo: ${state.currentContent.title}`);
+            onPlayoutTransitionCallback?.();
           }
         }
       } else {
@@ -1513,6 +1436,7 @@ async function startServer() {
               breakElapsedSeconds: 0
             }, true);
             console.log(`[Playout Break] Iniciou break com asset: ${firstAsset.title}`);
+            onPlayoutTransitionCallback?.();
             return;
           }
         }
@@ -1523,88 +1447,16 @@ async function startServer() {
 
     // --- CACHE DOWNLOAD DA PRÓXIMA MÍDIA ---
     try {
-      // Executa a limpeza do cache de vídeos antigos periodicamente (a cada 15 segundos)
       const currentSeconds = state.isBreakActive ? state.breakElapsedSeconds : state.elapsedSeconds;
       if (currentSeconds % 15 === 0) {
         cleanExpiredCache();
       }
 
       const nextContent = state.nextContent;
-      // Pre-download only for actual remote web links (ignore localhost/127.0.0.1 loop links)
-      if (nextContent && nextContent.url && isRemoteLink(nextContent.url) && !nextContent.url.includes("localhost") && !nextContent.url.includes("127.0.0.1")) {
-        // Calcule o tempo restante do vídeo atual
+      if (nextContent && nextContent.url) {
         const remainingSeconds = (state.currentSegmentEnd !== undefined ? state.currentSegmentEnd : (state.currentContent?.duration || 300)) - state.elapsedSeconds;
-        
-        // Forçar cache preventivo com até 20 minutos (1200s) de antecedência para garantir que os primeiros 3 minutos (ou o arquivo completo) estejam 100% gravados em disco, evitando travamentos em conexões oscilantes.
         if (remainingSeconds <= 1200) {
-          const extName = path.extname(nextContent.url).split("?")[0] || ".mp4";
-          const cacheFileName = `${nextContent.id}${extName}`;
-          const finalCachedPath = path.join(CACHE_DIR, cacheFileName);
-          
-          if (!fs.existsSync(finalCachedPath) && !activeDownloads.has(nextContent.id)) {
-            console.log(`[Cache Manager] Forçando cache preventivo antecipado de "${nextContent.title}" para evitar travamentos durante a transmissão externa...`);
-            
-            const logId = "dl-" + Math.random().toString(36).substring(2, 9);
-            const newLog: DownloadLog = {
-              id: logId,
-              contentId: nextContent.id,
-              title: nextContent.title,
-              url: nextContent.url,
-              status: "downloading",
-              progressPercent: 0,
-              timestamp: Date.now()
-            };
-            downloadLogs.push(newLog);
-            if (downloadLogs.length > 50) downloadLogs.shift();
-
-            activeDownloads.set(nextContent.id, {
-              id: nextContent.id,
-              url: nextContent.url,
-              status: "downloading",
-              progressPercent: 0,
-              filePath: finalCachedPath,
-              logId
-            });
-
-            downloadFile(nextContent.url, finalCachedPath, (percent) => {
-              const dl = activeDownloads.get(nextContent.id);
-              if (dl) {
-                dl.progressPercent = percent;
-                const logEntry = downloadLogs.find(l => l.id === dl.logId);
-                if (logEntry) {
-                  logEntry.progressPercent = percent;
-                }
-                if (percent % 10 === 0) {
-                  console.log(`[Cache Manager] Progresso do download "${nextContent.title}": ${percent}%`);
-                }
-              }
-            }).then(() => {
-              const dl = activeDownloads.get(nextContent.id);
-              if (dl) {
-                dl.status = "completed";
-                const logEntry = downloadLogs.find(l => l.id === dl.logId);
-                if (logEntry) {
-                  logEntry.status = "completed";
-                  logEntry.progressPercent = 100;
-                }
-                console.log(`[Cache Manager] Pré-download concluído com sucesso: "${nextContent.title}"! Salvo no disco.`);
-              }
-            }).catch((err: any) => {
-              console.error(`[Cache Manager] Erro ao baixar "${nextContent.title}":`, err.message);
-              const dl = activeDownloads.get(nextContent.id);
-              if (dl) {
-                const logEntry = downloadLogs.find(l => l.id === dl.logId);
-                if (logEntry) {
-                  logEntry.status = "failed";
-                  logEntry.error = err.message || String(err);
-                }
-              }
-              activeDownloads.delete(nextContent.id);
-              if (fs.existsSync(finalCachedPath)) {
-                fs.unlink(finalCachedPath, () => {});
-              }
-            });
-          }
+          triggerPreventiveCacheForContent(nextContent);
         }
       }
     } catch (errCache) {
@@ -1667,7 +1519,49 @@ async function startServer() {
     uploadsDir: UPLOADS_DIR,
     overlayMediaDir: OVERLAY_MEDIA_DIR,
     injectCachedUrls,
+    onProducerEarlyEof: (sourceKey: string) => {
+      const state = db.getNowPlaying();
+      const cfg = db.getConfig();
+      if (!state.isPlaying || cfg.playoutMode === "paused" || state.emergencyActive) {
+        return false;
+      }
+      if (sourceKey === lastEarlyEofSourceKey && Date.now() - lastEarlyEofAt < 4000) {
+        return false;
+      }
+      if (state.isBreakActive && state.currentBreakAsset) {
+        const asset = state.currentBreakAsset;
+        const dur = Number(asset.duration || 30);
+        if (sourceKey.includes(`:${asset.id}:`) && state.breakElapsedSeconds >= Math.max(1, dur - 15)) {
+          lastEarlyEofSourceKey = sourceKey;
+          lastEarlyEofAt = Date.now();
+          const nextQueue = [...state.breakQueue];
+          if (nextQueue.length > 0) {
+            const nextAsset = nextQueue.shift()!;
+            db.updateNowPlaying({ currentBreakAsset: nextAsset, breakQueue: nextQueue, breakElapsedSeconds: 0 }, true);
+            broadcastEngine.notifyPlayoutTransition();
+          } else if (state.currentContent && state.currentContent.id.startsWith("c-break-")) {
+            loadScheduleContent(currentScheduleIndex + 1);
+          } else {
+            db.updateNowPlaying({ isBreakActive: false, currentBreakAsset: null, breakQueue: [], breakElapsedSeconds: 0 }, true);
+            broadcastEngine.notifyPlayoutTransition();
+          }
+          return true;
+        }
+      } else if (state.currentContent) {
+        const content = state.currentContent;
+        const endSec = state.currentSegmentEnd !== undefined ? state.currentSegmentEnd : content.duration;
+        if (sourceKey.includes(`:${content.id}:`) && state.elapsedSeconds >= Math.max(2, endSec - 20)) {
+          lastEarlyEofSourceKey = sourceKey;
+          lastEarlyEofAt = Date.now();
+          console.log(`[Playout Early-EOF] Mídia "${content.title}" finalizou no FFmpeg (${state.elapsedSeconds}s/${endSec}s); avançando sem atraso.`);
+          loadScheduleContent(currentScheduleIndex + 1);
+          return true;
+        }
+      }
+      return false;
+    },
   });
+  onPlayoutTransitionCallback = () => broadcastEngine.notifyPlayoutTransition();
   broadcastEngine.init();
 
   const serviceLauncher = new ServiceLauncher({
@@ -2009,11 +1903,6 @@ async function startServer() {
       config: cfg,
       serverTime: Date.now(),
       logs: db.getLogs(),
-      obsConnected: isObsConnected,
-      obsCurrentScene: currentObsScene || db.getNowPlaying().currentObsScene || "",
-      obsPlayoutSceneName: cfg.obsPlayoutSceneName || "Playout",
-      isHeldByObsScene: !!db.getNowPlaying().isHeldByObsScene,
-      obsHoldReason: db.getNowPlaying().obsHoldReason || null,
       system: {
         memoryHeapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
         memoryRssMB: Math.round(mem.rss / 1024 / 1024),
@@ -2030,7 +1919,6 @@ async function startServer() {
         freeMemMB: Math.round(freeMem / 1024 / 1024),
         usedMemPercent: Math.round((usedMem / totalMem) * 100),
         vpsEcoMode: cfg.vpsEcoMode !== false,
-        vpsFpsLimit: cfg.vpsFpsLimit || 30,
         vpsPollIntervalMs: cfg.vpsPollIntervalMs || 2000,
         vpsMaxCacheMB: cfg.vpsMaxCacheMB || 3072,
         vpsHardwareProfile: cfg.vpsHardwareProfile || "vps_basic"
@@ -2046,18 +1934,10 @@ async function startServer() {
   // Fast unified endpoint to reduce CPU & network overhead by 80% on low-end VPS
   app.get("/api/sync", (req, res) => {
     const np = db.getNowPlaying();
-    const cfg = db.getConfig();
     res.json({
       nowPlaying: np,
       isPlaying: np.isPlaying,
       serverTime: Date.now(),
-      obs: {
-        connected: isObsConnected,
-        currentScene: currentObsScene || np.currentObsScene || "",
-        playoutScene: cfg.obsPlayoutSceneName || "Playout",
-        isHeld: !!np.isHeldByObsScene,
-        holdReason: np.obsHoldReason || null
-      },
       versions: {
         contents: db.getContents().length,
         assets: db.getAssets().length,
@@ -2100,59 +1980,6 @@ async function startServer() {
       freedMB: Math.round(freedBytes / 1024 / 1024),
       message: `Cache limpo com sucesso! ${deletedCount} arquivos apagados (${Math.round(freedBytes / 1024 / 1024)} MB liberados).`
     });
-  });
-
-  // Ready-to-use Headless OBS Studio & Xvfb setup script for Debian/Ubuntu VPS
-  app.get("/api/vps/obs-script", (req, res) => {
-    const origin = req.protocol + "://" + req.get("host");
-    const script = `#!/bin/bash
-# ==============================================================================
-# FPLAYOUT & OBS STUDIO HEADLESS SETUP - OTIMIZADO PARA VPS BÁSICA (1-2 vCPU)
-# ==============================================================================
-set -e
-
-echo ">>> [1/5] Atualizando pacotes do sistema..."
-sudo apt-get update -y
-sudo apt-get install -y software-properties-common curl git
-
-echo ">>> [2/5] Instalando OBS Studio, FFmpeg, Xvfb (Virtual Screen) e PulseAudio..."
-sudo add-apt-repository ppa:obsproject/obs-studio -y
-sudo apt-get update -y
-sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio dbus-x11 libgl1-mesa-dri
-
-echo ">>> [3/5] Configurando tela virtual Xvfb e Áudio Dummy para headless..."
-# Cria script de inicialização do display virtual
-cat << 'EOF' > /tmp/start-headless-obs.sh
-#!/bin/bash
-export DISPLAY=:99
-# Inicia Xvfb em 1280x720x24 (resolução ideal para economia de CPU em VPS básica)
-Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset &
-sleep 2
-
-# Inicia PulseAudio virtual
-pulseaudio --start --exit-idle-time=-1
-pacmd load-module module-null-sink sink_name=Virtual_Sink sink_properties=device.description=Virtual_Sink
-pacmd set-default-sink Virtual_Sink
-
-echo "Iniciando OBS Studio com WebSocket ativado..."
-obs --startstreaming --minimize-to-tray &
-EOF
-chmod +x /tmp/start-headless-obs.sh
-
-echo ">>> [4/5] Otimizações x264 recomendadas para OBS em VPS sem GPU:"
-echo "-------------------------------------------------------------------"
-echo "  Encoder: x264 (Software)"
-echo "  Preset de CPU: ultrafast ou veryfast (CRÍTICO para VPS sem GPU)"
-echo "  Perfil: Main / Baseline"
-echo "  Taxa de Bits (Bitrate): 2500 Kbps - 3500 Kbps"
-echo "  Resolução Base / Saída: 1280x720 (720p)"
-echo "  Taxa de Quadros (FPS): 30 FPS"
-echo "  Browser Source URL: ${origin}/?overlay=true&video=true&eco=true"
-echo "-------------------------------------------------------------------"
-echo ">>> [5/5] Pronto! FPlayout MCR pronto para operar com OBS Studio!"
-`;
-    res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.send(script);
   });
 
   app.get("/api/upcoming-schedule", (req, res) => {
@@ -6469,28 +6296,20 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       operatorName,
       operatorPin,
       noRepeatIntervalMinutes, 
-      obsHost, 
-      obsPort, 
-      obsPassword, 
-      obsEnabled, 
       emergencyText, 
       autoSkipIntroOutro,
       hideBreaksFromApi,
       showAutoWatermark,
       showAutoLowerThird,
       showAutoRatingBadge,
-      obsPlayoutSceneName,
-      pauseOnNonPlayoutScene,
       tmdbApiKey,
       realDebridApiKey,
       geminiApiKey,
       webhookUrl,
       stremioAddons,
       vpsEcoMode,
-      vpsFpsLimit,
       vpsPollIntervalMs,
       vpsMaxCacheMB,
-      vpsDisableOverlaysBlur,
       vpsHardwareProfile
     } = req.body;
     
@@ -6499,12 +6318,6 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       operatorName: operatorName !== undefined ? String(operatorName).trim() : undefined,
       operatorPin: operatorPin !== undefined ? String(operatorPin) : undefined,
       noRepeatIntervalMinutes: noRepeatIntervalMinutes !== undefined ? Number(noRepeatIntervalMinutes) : undefined,
-      obsHost: obsHost !== undefined ? String(obsHost).trim() : undefined,
-      obsPort: obsPort !== undefined ? Number(obsPort) : undefined,
-      obsPassword: obsPassword !== undefined ? String(obsPassword) : undefined,
-      obsEnabled: obsEnabled !== undefined ? Boolean(obsEnabled) : undefined,
-      obsPlayoutSceneName: obsPlayoutSceneName !== undefined ? String(obsPlayoutSceneName).trim() : undefined,
-      pauseOnNonPlayoutScene: pauseOnNonPlayoutScene !== undefined ? Boolean(pauseOnNonPlayoutScene) : undefined,
       emergencyText: emergencyText !== undefined ? String(emergencyText) : undefined,
       autoSkipIntroOutro: autoSkipIntroOutro !== undefined ? Boolean(autoSkipIntroOutro) : undefined,
       hideBreaksFromApi: hideBreaksFromApi !== undefined ? Boolean(hideBreaksFromApi) : undefined,
@@ -6517,104 +6330,13 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       webhookUrl: webhookUrl !== undefined ? String(webhookUrl).trim() : undefined,
       stremioAddons: stremioAddons !== undefined ? (Array.isArray(stremioAddons) ? stremioAddons : []) : undefined,
       vpsEcoMode: vpsEcoMode !== undefined ? Boolean(vpsEcoMode) : undefined,
-      vpsFpsLimit: vpsFpsLimit !== undefined ? Number(vpsFpsLimit) as (24 | 30 | 60) : undefined,
       vpsPollIntervalMs: vpsPollIntervalMs !== undefined ? Number(vpsPollIntervalMs) : undefined,
       vpsMaxCacheMB: vpsMaxCacheMB !== undefined ? Number(vpsMaxCacheMB) : undefined,
-      vpsDisableOverlaysBlur: vpsDisableOverlaysBlur !== undefined ? Boolean(vpsDisableOverlaysBlur) : undefined,
       vpsHardwareProfile: vpsHardwareProfile !== undefined ? String(vpsHardwareProfile) as any : undefined,
     });
 
-    // Check if OBS config changed and reconnect or re-evaluate current scene
-    setTimeout(() => {
-      if (isObsConnected && currentObsScene) {
-        evaluateObsSceneHold(currentObsScene);
-      } else {
-        connectObs();
-      }
-    }, 500);
-
     console.log("[Config] Configurações salvas com sucesso no banco de dados local.");
     res.json({ success: true, config: db.getConfig() });
-  });
-
-  // ==========================================
-  // --- OBS STUDIO WEBSOCKET & SCENE CONTROL ENDPOINTS ---
-  // ==========================================
-
-  app.get("/api/obs/status", async (req, res) => {
-    const config = db.getConfig();
-    const state = db.getNowPlaying();
-    let scenesList: string[] = [];
-
-    if (isObsConnected) {
-      try {
-        const scenesRes = await obs.call('GetSceneList');
-        if (scenesRes && Array.isArray((scenesRes as any).scenes)) {
-          scenesList = (scenesRes as any).scenes.map((s: any) => s.sceneName || s['scene-name']);
-        }
-      } catch (_) {}
-    }
-
-    res.json({
-      connected: isObsConnected,
-      currentScene: currentObsScene || state.currentObsScene || "",
-      playoutScene: config.obsPlayoutSceneName || "Playout",
-      pauseOnNonPlayoutScene: config.pauseOnNonPlayoutScene !== false,
-      isHeldByObsScene: !!state.isHeldByObsScene,
-      obsHoldReason: state.obsHoldReason || null,
-      scenes: scenesList
-    });
-  });
-
-  app.post("/api/obs/set-scene", async (req, res) => {
-    const { sceneName } = req.body;
-    if (!sceneName) {
-      res.status(400).json({ error: "Nome da cena é obrigatório." });
-      return;
-    }
-
-    if (!isObsConnected) {
-      res.status(503).json({ error: "OBS WebSocket não está conectado. Verifique as configurações de IP e porta." });
-      return;
-    }
-
-    try {
-      await obs.call('SetCurrentProgramScene', { sceneName });
-      console.log(`[OBS WebSocket] Cena alterada via painel para: "${sceneName}"`);
-      evaluateObsSceneHold(sceneName);
-      res.json({ success: true, sceneName });
-    } catch (err: any) {
-      console.error(`[OBS WebSocket] Erro ao alternar cena para "${sceneName}":`, err.message);
-      res.status(500).json({ error: `Erro no OBS: ${err.message}` });
-    }
-  });
-
-  app.post("/api/obs/override-hold", (req, res) => {
-    const state = db.getNowPlaying();
-    console.log("[OBS WebSocket] Operador solicitou liberação manual da espera do Playout.");
-    const adjustedStartedAt = Date.now() - ((state.elapsedSeconds || 0) * 1000);
-    db.updateNowPlaying({
-      isHeldByObsScene: false,
-      obsHoldReason: undefined,
-      startedAt: adjustedStartedAt
-    }, true);
-    res.json({ success: true, message: "Espera de cena do OBS liberada manualmente." });
-  });
-
-  app.post("/api/obs/reconnect", async (req, res) => {
-    try {
-      if (isObsConnected) {
-        try {
-          await obs.disconnect();
-        } catch (_) {}
-        isObsConnected = false;
-      }
-      isObsConnecting = false;
-      await connectObs();
-      res.json({ success: true, message: "Tentativa de reconexão disparada." });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
   });
 
   // ==========================================
@@ -6980,7 +6702,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`[SPLX Playout Server] rodando na porta ${PORT}`);
     console.log(`[VLC Virtual Player Engine] ativo e monitorando a grade 24/7`);
-    console.log(`[OBS Dynamic Overlays API] disponível em http://localhost:${PORT}/api/overlays`);
+    console.log(`[Overlays Dinâmicos API] disponível em http://localhost:${PORT}/api/overlays`);
     broadcastEngine.startCompositorDelayed();
     console.log(`[VLC Info] Execute "python vlc_player.py" no seu CMD para reproduzir o playout nativamente.`);
     console.log(`[Sincronização & Metadados] Execute "npm run worker" (desenvolvimento) ou "npm run worker:prod" (produção) em outro CMD/Terminal separado para processamento de análise e sincronização contínua.`);

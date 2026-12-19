@@ -71,7 +71,6 @@ function getRecordTitle(item: any, fallback: string): string {
 function stripSecrets(configObj: Record<string, any>) {
   const clone = { ...configObj };
   delete clone.operatorPin;
-  delete clone.obsPassword;
   delete clone.tmdbApiKey;
   delete clone.realDebridApiKey;
   delete clone.geminiApiKey;
@@ -466,7 +465,7 @@ export default function CloudSyncPanel({ onRestored }: CloudSyncPanelProps) {
               className="w-4 h-4 accent-rose-600 rounded cursor-pointer"
             />
             <span>
-              Incluir chaves e senhas locais (TMDB, Real-Debrid, Gemini, senha OBS e PIN do operador) no backup da nuvem
+              Incluir chaves e senhas locais (TMDB, Real-Debrid, Gemini e PIN do operador) no backup da nuvem
             </span>
           </label>
 

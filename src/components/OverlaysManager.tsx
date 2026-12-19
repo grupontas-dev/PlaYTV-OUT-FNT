@@ -234,7 +234,7 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
   const handleSelectLocalFile = async (absolutePath: string, mode: "inject" | "link") => {
     setPickerError(null);
     if (mode === "link") {
-      // Vincula o arquivo para leitura dinâmica no OBS
+      // Vincula o arquivo para leitura dinâmica no sinal ao vivo
       setHtmlFilePath(absolutePath);
       setOverlayType("file");
       setShowPicker("none");
@@ -711,7 +711,7 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
         </div>
         
         <p className="text-slate-300 text-xs leading-relaxed max-w-4xl">
-          Desenhe e programe seus próprios grafismos utilizando código web puro. Crie logomarcas animados, placares esportivos, letreiros deslizantes, banners informativos ou relógios personalizados. O playout possui um <strong>sistema de empilhamento inteligente</strong> onde cada overlay obedece a uma <strong>Prioridade de Camada (Z-Index)</strong>. Todos os grafismos ativos são mesclados em tempo de execução no mesmo output dinâmico para seu OBS Studio.
+          Desenhe e programe seus próprios grafismos utilizando código web puro. Crie logomarcas animados, placares esportivos, letreiros deslizantes, banners informativos ou relógios personalizados. O playout possui um <strong>sistema de empilhamento inteligente</strong> onde cada overlay obedece a uma <strong>Prioridade de Camada (Z-Index)</strong>. Todos os grafismos ativos são renderizados em tempo de execução pelo compositor de vídeo do servidor e queimados diretamente no sinal ao vivo .m3u8.
         </p>
       </div>
 
@@ -1278,7 +1278,7 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                                     type="button"
                                     onClick={() => handleSelectLocalFile(f.absolutePath, "link")}
                                     className="bg-indigo-950 hover:bg-indigo-900 text-indigo-300 font-bold text-[8.5px] px-1.5 py-0.5 rounded border border-indigo-900"
-                                    title="Vincular diretamente para sincronizar ao vivo com o OBS"
+                                    title="Vincular diretamente para sincronizar em tempo real na transmissão"
                                   >
                                     Vincular Arquivo
                                   </button>
@@ -1591,7 +1591,7 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                       className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-2 text-xs text-indigo-400 focus:outline-none focus:border-indigo-500 font-mono"
                     />
                     <div className="p-2 bg-indigo-950/20 border border-indigo-900/30 rounded text-[10px] text-slate-300 leading-normal font-sans">
-                      💡 <strong>Sincronização ao Vivo (OBS):</strong> Com este método, o playout lerá este arquivo diretamente do seu computador a cada segundo. Sempre que você editar e salvar o arquivo .html fora do painel, o OBS se atualizará instantaneamente sem precisar mexer em nada!
+                      💡 <strong>Sincronização ao Vivo:</strong> Com este método, o playout lerá este arquivo diretamente do seu computador em tempo real. Sempre que você editar e salvar o arquivo .html fora do painel, o sinal ao vivo se atualizará instantaneamente sem precisar reiniciar nada!
                     </div>
                   </div>
                 )}

@@ -29,7 +29,7 @@ import {
 
 export interface DvrMarker {
   id: string;
-  kind: "program" | "break" | "obs_live";
+  kind: "program" | "break";
   title: string;
   timestamp: number;
   isoDate: string;
@@ -131,8 +131,6 @@ export class BroadcastEngine {
     hardware: "auto" as EncoderHardwareId,
     activeCodec: "libx264",
     speedPreset: "ultrafast" as EncoderSpeedPreset,
-    programMode: "auto" as "auto" | "playout" | "obs_live",
-    activeSource: "playout" as "playout" | "obs_live",
     startedAt: null as number | null,
     currentSourceKey: "",
     currentOverlaySignature: "",
@@ -147,20 +145,6 @@ export class BroadcastEngine {
     restartTimer: null as ReturnType<typeof setTimeout> | null,
   };
   private useSafeSoftwareFallback = false;
-
-  private obsIngestState = {
-    enabled: true,
-    listening: false,
-    port: 1935,
-    connected: false,
-    connectedAt: null as number | null,
-    lastDataAt: null as number | null,
-    bytesInWindow: 0,
-    bitrateKbps: 0,
-    lastError: null as string | null,
-    process: null as ReturnType<typeof spawn> | null,
-    restartTimer: null as ReturnType<typeof setTimeout> | null,
-  };
 
   private rtmpState = {
     active: false,
@@ -211,15 +195,6 @@ export class BroadcastEngine {
     const cfg = this.deps.db.getConfig();
     const cfgPatch: Partial<PlayoutConfig> = {};
 
-    if (!cfg.rtmpIngestKey || cfg.rtmpIngestKey.length < 12) {
-      cfgPatch.rtmpIngestKey = `wbtv_${crypto.randomBytes(12).toString("hex")}`;
-    }
-    if (!cfg.rtmpIngestPort || cfg.rtmpIngestPort < 1024 || cfg.rtmpIngestPort > 65535) {
-      const envPort = Number(process.env.RTMP_PORT || 1935);
-      cfgPatch.rtmpIngestPort = envPort >= 1024 && envPort <= 65535 ? envPort : 1935;
-    }
-    if (cfg.rtmpIngestEnabled === undefined) cfgPatch.rtmpIngestEnabled = true;
-    if (cfg.rtmpAutoTakeover === undefined) cfgPatch.rtmpAutoTakeover = true;
     if (cfg.webTvAutoBroadcast === undefined) cfgPatch.webTvAutoBroadcast = true;
     if (!cfg.webTvPreset) cfgPatch.webTvPreset = "720p";
     if (!cfg.webTvBitrateKbps) cfgPatch.webTvBitrateKbps = 8000;
@@ -269,9 +244,6 @@ export class BroadcastEngine {
         : 2;
     this.broadcastState.hardware = updated.encoderHardware || "auto";
     this.broadcastState.speedPreset = updated.encoderPreset || "ultrafast";
-
-    this.obsIngestState.enabled = Boolean(updated.rtmpIngestEnabled ?? true);
-    this.obsIngestState.port = Number(updated.rtmpIngestPort || 1935);
     this.rtmpState.preset = (updated.rtmpPushPreset || "720p") as "480p" | "720p" | "1080p";
   }
 
@@ -281,15 +253,10 @@ export class BroadcastEngine {
     this.startWatchdogs();
 
     const hw = detectEncoderHardware(false);
-    if (hw.ffmpegAvailable) {
-      if (this.broadcastState.active) {
-        this.broadcastState.startedAt = Date.now();
-        this.startHlsMuxer(false);
-        this.spawnPlayoutProducer();
-      }
-      if (this.obsIngestState.enabled) {
-        this.startObsIngestListener();
-      }
+    if (hw.ffmpegAvailable && this.broadcastState.active) {
+      this.broadcastState.startedAt = Date.now();
+      this.startHlsMuxer(false);
+      this.spawnPlayoutProducer();
     }
 
     process.on("exit", () => this.shutdown());
@@ -302,7 +269,7 @@ export class BroadcastEngine {
       void this.overlayCompositor
         .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, 60)
         .then((ok) => {
-          if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+          if (ok && this.broadcastState.active) {
             this.pushEngineLog(`Compositor HTML/CDP ativo (${this.broadcastState.width}x${this.broadcastState.height} @ 60fps -> FFmpeg ${this.broadcastState.targetFps}fps).`);
             this.spawnPlayoutProducer();
           }
@@ -341,10 +308,9 @@ export class BroadcastEngine {
     this.broadcastState.bitrate = "0kbits/s";
     this.broadcastState.speed = "0x";
     this.deps.db.updateConfig({ webTvAutoBroadcast: false });
+    this.killStandbyProducer();
     this.killPlayoutProducer();
-    if (this.broadcastState.activeSource !== "obs_live") {
-      this.killHlsMuxer();
-    }
+    this.killHlsMuxer();
     this.pushEngineLog("Transmissão FFmpeg parada pelo operador.");
   }
 
@@ -374,12 +340,11 @@ export class BroadcastEngine {
     this.killPlayoutProducer();
     this.killHlsMuxer();
     this.killRtmpProcess();
-    this.killObsIngestProcess();
   }
 
   public triggerManualOverlay(id: string, durationSeconds: number) {
     this.manualTriggeredOverlayIds.set(id, Date.now() + durationSeconds * 1000);
-    if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+    if (this.broadcastState.active) {
       this.spawnPlayoutProducer();
     }
   }
@@ -397,13 +362,13 @@ export class BroadcastEngine {
   }
 
   public refreshProducerNow() {
-    if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+    if (this.broadcastState.active) {
       this.spawnPlayoutProducer();
     }
   }
 
   public notifyPlayoutTransition() {
-    if (!this.broadcastState.active || this.broadcastState.activeSource !== "playout") return;
+    if (!this.broadcastState.active) return;
     const source = this.getActiveMediaInputForFfmpeg();
     if (source.sourceKey !== this.broadcastState.currentSourceKey || !this.broadcastState.playoutProc) {
       this.spawnPlayoutProducer();
@@ -414,8 +379,6 @@ export class BroadcastEngine {
     return {
       rtmpActive: this.rtmpState.active,
       webTvActive: this.broadcastState.active,
-      programSource: this.broadcastState.activeSource,
-      obsIngestConnected: this.obsIngestState.connected,
       generation: this.generation,
     };
   }
@@ -518,15 +481,13 @@ export class BroadcastEngine {
     const timeStr = new Date(nowMs).toLocaleTimeString("pt-BR", { hour12: false });
 
     const stationText = (cfg.stationName || "FPlayout").trim();
-    const clockText = this.broadcastState.activeSource === "obs_live" ? `AO VIVO · ${timeStr}` : timeStr;
+    const clockText = timeStr;
     const nowText = np.emergencyActive
       ? "FORA DO AR"
-      : this.broadcastState.activeSource === "obs_live"
-        ? "NO AR: OBS STUDIO AO VIVO"
-        : activeItem?.title
-          ? `${isBreak ? "INTERVALO" : "NO AR"}: ${activeItem.title.slice(0, 64)}`
-          : "AGUARDANDO PROGRAMAÇÃO";
-    const nextText = !np.emergencyActive && this.broadcastState.activeSource === "playout" && nextItem?.title
+      : activeItem?.title
+        ? `${isBreak ? "INTERVALO" : "NO AR"}: ${activeItem.title.slice(0, 64)}`
+        : "AGUARDANDO PROGRAMAÇÃO";
+    const nextText = !np.emergencyActive && nextItem?.title
       ? `A SEGUIR: ${nextItem.title.slice(0, 64)}`
       : "";
     const alertText = this.activeLiveAlertText ? `AVISO: ${this.activeLiveAlertText}` : "";
@@ -620,12 +581,6 @@ export class BroadcastEngine {
     }
 
     return out.join("\n") + "\n";
-  }
-
-  private sanitizeSecretText(text: string): string {
-    const key = this.deps.db.getConfig().rtmpIngestKey || "";
-    if (!key) return text;
-    return text.split(key).join("••••••••");
   }
 
   private maskRtmpUrl(rawUrl: string): string {
@@ -1138,7 +1093,7 @@ export class BroadcastEngine {
         "-loop",
         "1",
         "-framerate",
-        String(targetFps),
+        "2",
         "-i",
         offlineSlate.path,
         "-f",
@@ -1183,8 +1138,11 @@ export class BroadcastEngine {
       );
 
       const filterParts: string[] = [];
-      if (source.input || usingSlateImage) {
-        filterParts.push(`[0:v]${aspectChain}[base0]`);
+      const useYuvOverlay = encoderSpec.postFilterSuffix.includes("yuv420p");
+      if (source.input) {
+        filterParts.push(`[0:v]${aspectChain}${useYuvOverlay ? ",format=yuv420p" : ""}[base0]`);
+      } else if (usingSlateImage) {
+        filterParts.push(`[0:v]${aspectChain},fps=${targetFps}${useYuvOverlay ? ",format=yuv420p" : ""}[base0]`);
       } else if (drawtextFilters.length > 0) {
         filterParts.push(`[0:v]setsar=1,${drawtextFilters.join(",")}[base0]`);
       } else {
@@ -1192,9 +1150,9 @@ export class BroadcastEngine {
       }
 
       // Scale overlay stream to exact broadcast dimensions so resolution transitions never crash FFmpeg
-      filterParts.push(`[${ovInputIdx}:v]scale=${width}:${height}:flags=fast_bilinear,format=rgba[ovscaled]`);
+      filterParts.push(`[${ovInputIdx}:v]scale=${width}:${height}:flags=neighbor,format=rgba[ovscaled]`);
       filterParts.push(
-        `[base0][ovscaled]overlay=0:0:eof_action=repeat:shortest=0:format=auto${encoderSpec.postFilterSuffix}[vout]`
+        `[base0][ovscaled]overlay=0:0:eof_action=repeat:shortest=0:format=${useYuvOverlay ? "yuv420" : "auto"}${encoderSpec.postFilterSuffix}[vout]`
       );
 
       args.push("-filter_complex", filterParts.join(";"));
@@ -1272,6 +1230,14 @@ export class BroadcastEngine {
             encoderSpec.postFilterSuffix.replace(/^,/, ""),
           ].filter(Boolean).join(",");
           args.push("-vf", vfChain);
+        } else if (usingSlateImage) {
+          const vfParts = [
+            ...aspectChainParts,
+            `fps=${targetFps}`,
+            ...drawtextFilters,
+            encoderSpec.postFilterSuffix.replace(/^,/, ""),
+          ].filter(Boolean);
+          if (vfParts.length > 0) args.push("-vf", vfParts.join(","));
         } else {
           const vfParts = [...drawtextFilters, encoderSpec.postFilterSuffix.replace(/^,/, "")].filter(Boolean);
           if (vfParts.length > 0) args.push("-vf", vfParts.join(","));
@@ -1308,17 +1274,6 @@ export class BroadcastEngine {
     );
 
     return { args, activeCodec: encoderSpec.codec };
-  }
-
-  private resolveDesiredProgramSource(): "playout" | "obs_live" {
-    const cfg = this.deps.db.getConfig();
-    if (this.broadcastState.programMode === "obs_live" && this.obsIngestState.connected) {
-      return "obs_live";
-    }
-    if (this.broadcastState.programMode === "auto" && cfg.rtmpAutoTakeover !== false && this.obsIngestState.connected) {
-      return "obs_live";
-    }
-    return "playout";
   }
 
   private killProcessSafely(proc: ReturnType<typeof spawn> | null, hardKillAfterMs = 200) {
@@ -1401,18 +1356,6 @@ export class BroadcastEngine {
     }
   }
 
-  private killObsIngestProcess() {
-    if (this.obsIngestState.restartTimer) {
-      clearTimeout(this.obsIngestState.restartTimer);
-      this.obsIngestState.restartTimer = null;
-    }
-    if (this.obsIngestState.process) {
-      this.killProcessSafely(this.obsIngestState.process, 200);
-      this.obsIngestState.process = null;
-    }
-    this.obsIngestState.listening = false;
-  }
-
   private writeAlignedMpegTs(chunk: Buffer, state: { tsRemainder: Buffer }) {
     if (!chunk || chunk.length === 0) return;
     const combined = state.tsRemainder.length > 0 ? Buffer.concat([state.tsRemainder, chunk]) : chunk;
@@ -1492,7 +1435,7 @@ export class BroadcastEngine {
   private startHlsMuxer(clearExisting = false) {
     this.killHlsMuxer(clearExisting);
     const hw = detectEncoderHardware(false);
-    if (!hw.ffmpegAvailable || (!this.broadcastState.active && !this.obsIngestState.connected)) return;
+    if (!hw.ffmpegAvailable || !this.broadcastState.active) return;
     if (clearExisting) {
       this.clearHlsDirectory(this.generation);
       this.streamEpochMs = Date.now();
@@ -1565,8 +1508,7 @@ export class BroadcastEngine {
     if (!this.rtmpState.active || !this.rtmpState.targetUrl || !hw.ffmpegAvailable) return;
 
     this.rtmpState.lastError = null;
-    this.rtmpState.currentTitle =
-      this.broadcastState.activeSource === "obs_live" ? "Ao vivo (OBS Studio)" : this.broadcastState.currentTitle;
+    this.rtmpState.currentTitle = this.broadcastState.currentTitle;
 
     const args = [
       "-hide_banner",
@@ -1674,7 +1616,7 @@ export class BroadcastEngine {
   }
 
   private prepareStandbyProducerIfNeeded() {
-    if (!this.broadcastState.active || this.broadcastState.activeSource !== "playout") {
+    if (!this.broadcastState.active) {
       this.preloadStatus = {
         nextSourceKey: "",
         nextTitle: "",
@@ -1816,7 +1758,7 @@ export class BroadcastEngine {
     proc.removeAllListeners("error");
 
     proc.stdout?.on("data", (chunk: Buffer) => {
-      if (this.broadcastState.activeSource === "playout" && this.broadcastState.playoutProc === proc) {
+      if (this.broadcastState.playoutProc === proc) {
         this.writeAlignedMpegTs(chunk, tsState);
       }
     });
@@ -1898,18 +1840,14 @@ export class BroadcastEngine {
         immediateFallback = true;
       }
 
-      if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+      if (this.broadcastState.active) {
         const hasStandbyMatch =
           this.standbyProducer &&
           this.standbyProducer.ready &&
           code === 0;
         const delay = hasStandbyMatch || immediateFallback ? 10 : code === 0 ? 50 : 1200;
         this.broadcastState.restartTimer = setTimeout(() => {
-          if (
-            this.broadcastState.active &&
-            this.broadcastState.activeSource === "playout" &&
-            !this.broadcastState.playoutProc
-          ) {
+          if (this.broadcastState.active && !this.broadcastState.playoutProc) {
             this.spawnPlayoutProducer();
           }
         }, delay);
@@ -1921,7 +1859,6 @@ export class BroadcastEngine {
     this.killPlayoutProducer();
     const hw = detectEncoderHardware(false);
     if (!this.broadcastState.active || !hw.ffmpegAvailable) return;
-    if (this.broadcastState.activeSource === "obs_live") return;
 
     const source = this.getActiveMediaInputForFfmpeg();
     const isNewSource = source.sourceKey !== this.broadcastState.currentSourceKey;
@@ -2030,21 +1967,7 @@ export class BroadcastEngine {
   }
 
   private reconcileProgramSource(forceRestart = false, clearHls = false) {
-    const desired = this.resolveDesiredProgramSource();
-    const changed = desired !== this.broadcastState.activeSource;
-    this.broadcastState.activeSource = desired;
-
-    if (desired === "obs_live") {
-      this.broadcastState.currentTitle = "Ao vivo (OBS Studio)";
-      if (changed || forceRestart) {
-        console.log("[Web TV] Assumindo sinal AO VIVO vindo do OBS Studio.");
-        this.recordDvrMarker("obs_live", "Ao vivo (OBS Studio)");
-        this.syncOverlayTextFiles(true);
-        this.killPlayoutProducer();
-        this.startHlsMuxer(clearHls);
-        if (this.rtmpState.active) this.startExternalRtmpRelay();
-      }
-    } else if (changed || forceRestart) {
+    if (forceRestart) {
       console.log("[Web TV] Encoder FFmpeg assumindo transmissão autônoma.");
       this.syncOverlayTextFiles(true);
       if (this.broadcastState.active) {
@@ -2052,6 +1975,7 @@ export class BroadcastEngine {
         this.spawnPlayoutProducer();
         if (this.rtmpState.active) this.startExternalRtmpRelay();
       } else {
+        this.killStandbyProducer();
         this.killPlayoutProducer();
         this.killHlsMuxer();
         this.killRtmpProcess();
@@ -2175,7 +2099,7 @@ export class BroadcastEngine {
       const resolutionChanged = prevWidth !== dims.width || prevHeight !== dims.height;
       if (resolutionChanged && this.overlayCompositor.isAvailable()) {
         void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, 60).then((ok) => {
-          if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+          if (ok && this.broadcastState.active) {
             this.spawnPlayoutProducer();
           }
         });
@@ -2208,143 +2132,7 @@ export class BroadcastEngine {
     };
   }
 
-  private startObsIngestListener() {
-    this.killObsIngestProcess();
-    const cfg = this.deps.db.getConfig();
-    this.obsIngestState.enabled = Boolean(cfg.rtmpIngestEnabled ?? true);
-    this.obsIngestState.port = Number(cfg.rtmpIngestPort || 1935);
-    const streamKey = (cfg.rtmpIngestKey || "").trim();
-    const hw = detectEncoderHardware(false);
-
-    if (!hw.ffmpegAvailable || !this.obsIngestState.enabled || !streamKey) {
-      this.obsIngestState.listening = false;
-      this.obsIngestState.connected = false;
-      return;
-    }
-
-    const listenUrl = `rtmp://0.0.0.0:${this.obsIngestState.port}/live/${streamKey}`;
-    const args = [
-      "-hide_banner",
-      "-loglevel",
-      "warning",
-      "-nostdin",
-      "-listen",
-      "1",
-      "-i",
-      listenUrl,
-      "-c:v",
-      "copy",
-      "-c:a",
-      "aac",
-      "-b:a",
-      "128k",
-      "-ar",
-      "44100",
-      "-ac",
-      "2",
-      "-mpegts_flags",
-      "+resend_headers",
-      "-f",
-      "mpegts",
-      "pipe:1",
-    ];
-
-    this.obsIngestState.listening = true;
-    this.obsIngestState.lastError = null;
-    console.log(`[OBS RTMP Ingest] Aguardando transmissão em rtmp://0.0.0.0:${this.obsIngestState.port}/live/••••`);
-
-    try {
-      const proc = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
-      this.obsIngestState.process = proc;
-
-      proc.stdout?.on("data", (chunk: Buffer) => {
-        const now = Date.now();
-        this.obsIngestState.lastDataAt = now;
-        this.obsIngestState.bytesInWindow += chunk.length;
-
-        if (!this.obsIngestState.connected) {
-          this.obsIngestState.connected = true;
-          this.obsIngestState.connectedAt = now;
-          this.obsIngestState.lastError = null;
-          console.log("[OBS RTMP Ingest] Sinal do OBS conectado!");
-          this.reconcileProgramSource();
-        }
-
-        if (this.broadcastState.activeSource === "obs_live") {
-          this.publishProgramChunk(chunk);
-        }
-      });
-
-      proc.stderr?.on("data", (chunk: Buffer) => {
-        const raw = this.sanitizeSecretText(chunk.toString("utf8"));
-        if (/address already in use|eaddrinuse/i.test(raw)) {
-          this.obsIngestState.lastError = `Porta TCP ${this.obsIngestState.port} já está em uso.`;
-        } else if (/permission denied|eacces/i.test(raw)) {
-          this.obsIngestState.lastError = `Sem permissão para abrir a porta TCP ${this.obsIngestState.port}.`;
-        } else if (/error|failed|invalid/i.test(raw) && !/unable to read handshake|end of file|broken pipe/i.test(raw)) {
-          const last = raw.trim().split(/\r?\n/).pop() || raw.trim();
-          this.obsIngestState.lastError = last.slice(0, 160);
-        }
-      });
-
-      proc.on("error", (err) => {
-        this.obsIngestState.lastError = this.sanitizeSecretText(err.message);
-        this.obsIngestState.listening = false;
-        this.obsIngestState.connected = false;
-        this.obsIngestState.connectedAt = null;
-        if (this.obsIngestState.process === proc) this.obsIngestState.process = null;
-        this.reconcileProgramSource();
-      });
-
-      proc.on("close", () => {
-        if (this.obsIngestState.process !== proc) return;
-        this.obsIngestState.process = null;
-        this.obsIngestState.listening = false;
-        const wasConnected = this.obsIngestState.connected;
-        this.obsIngestState.connected = false;
-        this.obsIngestState.connectedAt = null;
-        this.obsIngestState.bitrateKbps = 0;
-        this.obsIngestState.bytesInWindow = 0;
-        if (wasConnected) {
-          console.log("[OBS RTMP Ingest] OBS desconectado. Retornando ao Playout.");
-          this.reconcileProgramSource();
-        }
-        if (this.obsIngestState.enabled) {
-          const hadPortError =
-            this.obsIngestState.lastError?.includes("em uso") || this.obsIngestState.lastError?.includes("permissão");
-          this.obsIngestState.restartTimer = setTimeout(() => {
-            if (this.obsIngestState.enabled && !this.obsIngestState.process) {
-              this.startObsIngestListener();
-            }
-          }, hadPortError ? 15000 : 800);
-        }
-      });
-    } catch (err: any) {
-      this.obsIngestState.lastError = this.sanitizeSecretText(err.message || "Falha ao iniciar servidor RTMP");
-      this.obsIngestState.listening = false;
-    }
-  }
-
   private startWatchdogs() {
-    this.intervals.push(
-      setInterval(() => {
-        this.obsIngestState.bitrateKbps = Math.round((this.obsIngestState.bytesInWindow * 8) / 1000);
-        this.obsIngestState.bytesInWindow = 0;
-
-        if (
-          this.obsIngestState.connected &&
-          this.obsIngestState.lastDataAt &&
-          Date.now() - this.obsIngestState.lastDataAt > 8000
-        ) {
-          this.obsIngestState.connected = false;
-          this.obsIngestState.connectedAt = null;
-          this.obsIngestState.bitrateKbps = 0;
-          this.reconcileProgramSource();
-          this.startObsIngestListener();
-        }
-      }, 1000)
-    );
-
     this.intervals.push(
       setInterval(() => {
         this.syncOverlayTextFiles(false);
@@ -2353,7 +2141,7 @@ export class BroadcastEngine {
 
     this.intervals.push(
       setInterval(() => {
-        if (!this.broadcastState.active || this.broadcastState.activeSource !== "playout") return;
+        if (!this.broadcastState.active) return;
         const source = this.getActiveMediaInputForFfmpeg();
         const dimsMatch =
           this.overlayCompositor.getStatus().width === this.broadcastState.width &&
@@ -2511,7 +2299,7 @@ export class BroadcastEngine {
         const now = Date.now();
         this.deps.db.updateConfig({ offlineSlateUpdatedAt: now });
         this.pushEngineLog(`Imagem Fora do Ar atualizada para data/off_air${ext}.`);
-        if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+        if (this.broadcastState.active) {
           this.spawnPlayoutProducer();
         }
         res.json({
@@ -2538,7 +2326,7 @@ export class BroadcastEngine {
       const now = Date.now();
       this.deps.db.updateConfig({ offlineSlateUpdatedAt: now });
       this.pushEngineLog("Imagem Fora do Ar restaurada para o padrão.");
-      if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+      if (this.broadcastState.active) {
         this.spawnPlayoutProducer();
       }
       res.json({
@@ -2564,11 +2352,9 @@ export class BroadcastEngine {
       const proto = (req.headers["x-forwarded-proto"] as string) || req.protocol || "http";
       const hostHeader = (req.headers["x-forwarded-host"] as string) || req.get("host") || `localhost:${this.deps.port}`;
       const origin = `${proto}://${hostHeader}`;
-      const hostnameOnly = hostHeader.split(":")[0] || "localhost";
       const cfg = this.deps.db.getConfig();
       const np = this.deps.db.getNowPlaying();
       const activeItem = np.isBreakActive ? np.currentBreakAsset : np.currentContent;
-      const ingestPort = this.obsIngestState.port || 1935;
       const playlistPath = this.getCurrentHlsPlaylistPath(this.generation);
       const genSegPrefix = `seg_${this.generation}_`;
       const hlsReady =
@@ -2589,39 +2375,18 @@ export class BroadcastEngine {
           preset: this.broadcastState.preset,
           width: this.broadcastState.width,
           height: this.broadcastState.height,
-          programMode: this.broadcastState.programMode,
-          activeSource: this.broadcastState.activeSource,
           hlsReady,
           startedAt: this.broadcastState.startedAt,
           uptimeSeconds:
             this.broadcastState.active && this.broadcastState.startedAt
               ? Math.floor((Date.now() - this.broadcastState.startedAt) / 1000)
               : 0,
-          currentTitle:
-            this.broadcastState.activeSource === "obs_live"
-              ? "Ao vivo (OBS Studio)"
-              : activeItem?.title || this.broadcastState.currentTitle || "Aguardando programação",
+          currentTitle: activeItem?.title || this.broadcastState.currentTitle || "Aguardando programação",
           fps: this.broadcastState.fps,
           bitrate: this.broadcastState.bitrate,
           speed: this.broadcastState.speed,
           activeCodec: this.broadcastState.activeCodec,
           lastError: this.broadcastState.lastError,
-        },
-        ingest: {
-          enabled: this.obsIngestState.enabled,
-          listening: this.obsIngestState.listening,
-          port: ingestPort,
-          serverUrl: `rtmp://${hostnameOnly}:${ingestPort}/live`,
-          streamKey: cfg.rtmpIngestKey || "",
-          autoTakeover: Boolean(cfg.rtmpAutoTakeover ?? true),
-          connected: this.obsIngestState.connected,
-          connectedAt: this.obsIngestState.connectedAt,
-          uptimeSeconds:
-            this.obsIngestState.connected && this.obsIngestState.connectedAt
-              ? Math.floor((Date.now() - this.obsIngestState.connectedAt) / 1000)
-              : 0,
-          bitrateKbps: this.obsIngestState.bitrateKbps,
-          lastError: this.obsIngestState.lastError,
         },
         rtmp: {
           active: this.rtmpState.active,
@@ -2632,10 +2397,7 @@ export class BroadcastEngine {
             this.rtmpState.active && this.rtmpState.startedAt
               ? Math.floor((Date.now() - this.rtmpState.startedAt) / 1000)
               : 0,
-          currentTitle:
-            this.broadcastState.activeSource === "obs_live"
-              ? "Ao vivo (OBS Studio)"
-              : this.rtmpState.currentTitle || this.broadcastState.currentTitle,
+          currentTitle: this.rtmpState.currentTitle || this.broadcastState.currentTitle,
           fps: this.rtmpState.fps,
           bitrate: this.rtmpState.bitrate,
           speed: this.rtmpState.speed,
@@ -2683,9 +2445,6 @@ export class BroadcastEngine {
         urls: {
           hlsUrl: `${origin}/live/hls/stream.m3u8`,
           livePage: `${origin}/live`,
-          webFeed: `${origin}/?overlay=true&video=true&muted=false`,
-          cleanFeed: `${origin}/?overlay=true&video=true&clean=true&muted=false`,
-          overlaysOnly: `${origin}/?overlay=true`,
           httpStream: `${origin}/api/live/stream`,
         },
       });
@@ -2729,86 +2488,8 @@ export class BroadcastEngine {
     });
 
     app.post("/api/live/broadcast/stop", (_req, res) => {
-      this.broadcastState.active = false;
-      this.broadcastState.startedAt = null;
-      this.broadcastState.fps = "0";
-      this.broadcastState.bitrate = "0kbits/s";
-      this.broadcastState.speed = "0x";
-      this.deps.db.updateConfig({ webTvAutoBroadcast: false });
-      this.killPlayoutProducer();
-      if (this.broadcastState.activeSource !== "obs_live") {
-        this.killHlsMuxer();
-      }
+      this.stopBroadcastNow();
       res.json({ success: true });
-    });
-
-    app.post("/api/live/mode", (req, res) => {
-      const { mode } = req.body || {};
-      if (mode !== "auto" && mode !== "playout" && mode !== "obs_live") {
-        res.status(400).json({ error: "Modo inválido. Use auto, playout ou obs_live." });
-        return;
-      }
-      if (mode === "obs_live" && !this.obsIngestState.connected) {
-        res.status(409).json({ error: "Nenhum sinal do OBS Studio conectado no momento." });
-        return;
-      }
-      this.broadcastState.programMode = mode;
-      this.reconcileProgramSource(true);
-      res.json({
-        success: true,
-        programMode: this.broadcastState.programMode,
-        activeSource: this.broadcastState.activeSource,
-      });
-    });
-
-    app.post("/api/live/ingest/config", (req, res) => {
-      const { enabled, port, autoTakeover } = req.body || {};
-      const patch: Partial<PlayoutConfig> = {};
-      if (enabled !== undefined) patch.rtmpIngestEnabled = Boolean(enabled);
-      if (autoTakeover !== undefined) patch.rtmpAutoTakeover = Boolean(autoTakeover);
-      if (port !== undefined) {
-        const parsedPort = Number(port);
-        if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
-          res.status(400).json({ error: "Porta inválida. Use um número entre 1024 e 65535." });
-          return;
-        }
-        patch.rtmpIngestPort = parsedPort;
-      }
-      this.deps.db.updateConfig(patch);
-
-      if (enabled !== undefined || port !== undefined) {
-        this.obsIngestState.enabled = Boolean(this.deps.db.getConfig().rtmpIngestEnabled ?? true);
-        this.obsIngestState.port = Number(this.deps.db.getConfig().rtmpIngestPort || 1935);
-        if (this.obsIngestState.enabled) {
-          this.startObsIngestListener();
-        } else {
-          this.killObsIngestProcess();
-          this.obsIngestState.connected = false;
-          this.obsIngestState.connectedAt = null;
-          this.reconcileProgramSource();
-        }
-      } else if (autoTakeover !== undefined) {
-        this.reconcileProgramSource();
-      }
-
-      res.json({
-        success: true,
-        enabled: this.obsIngestState.enabled,
-        port: this.obsIngestState.port,
-        autoTakeover: Boolean(this.deps.db.getConfig().rtmpAutoTakeover ?? true),
-      });
-    });
-
-    app.post("/api/live/ingest/regenerate-key", (_req, res) => {
-      const newKey = `wbtv_${crypto.randomBytes(12).toString("hex")}`;
-      this.deps.db.updateConfig({ rtmpIngestKey: newKey });
-      if (this.obsIngestState.enabled) {
-        this.obsIngestState.connected = false;
-        this.obsIngestState.connectedAt = null;
-        this.startObsIngestListener();
-        this.reconcileProgramSource();
-      }
-      res.json({ success: true, streamKey: newKey });
     });
 
     app.post("/api/live/rtmp/start", (req, res) => {
@@ -2836,7 +2517,7 @@ export class BroadcastEngine {
       this.rtmpState.lastError = null;
       this.deps.db.updateConfig({ rtmpPushUrl: this.rtmpState.targetUrl, rtmpPushPreset: validPreset });
 
-      if (!this.broadcastState.active && !this.obsIngestState.connected) {
+      if (!this.broadcastState.active) {
         this.broadcastState.active = true;
         this.broadcastState.startedAt = Date.now();
         this.startHlsMuxer();
@@ -2884,7 +2565,7 @@ export class BroadcastEngine {
         return;
       }
 
-      if (!this.broadcastState.active && !this.obsIngestState.connected) {
+      if (!this.broadcastState.active) {
         this.broadcastState.active = true;
         this.broadcastState.startedAt = Date.now();
         this.deps.db.updateConfig({ webTvAutoBroadcast: true });

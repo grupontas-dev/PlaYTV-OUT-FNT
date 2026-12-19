@@ -400,7 +400,7 @@ export default function VisualScheduleGrid({ onRefreshAll, nowPlaying }: VisualS
                 onClick={handleCompileToPlayout}
                 disabled={isCompiling}
                 className="bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 text-white font-mono text-xs font-bold px-3 py-1.5 rounded transition flex items-center gap-1.5"
-                title="Aplica e compila esta grade para a fila do OBS e Playout"
+                title="Aplica e compila esta grade para a fila do Playout"
               >
                 {isCompiling ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />

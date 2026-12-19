@@ -41,12 +41,12 @@ interface DocumentationProps {
   config: PlayoutConfig | null;
 }
 
-type DocCategory = "all" | "panel" | "api" | "obs" | "vps" | "faq";
+type DocCategory = "all" | "panel" | "api" | "vps" | "faq";
 
 interface ApiEndpointDoc {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
-  category: "Playout & Status" | "OBS Studio & Cenas" | "Grade & Programação" | "Mídias & Catálogo" | "Intervalos & Google Ads" | "Controles & Sistema";
+  category: "Playout & Status" | "Codificador & Sinal Ao Vivo" | "Grade & Programação" | "Mídias & Catálogo" | "Intervalos & Google Ads" | "Controles & Sistema";
   description: string;
   authRequired?: boolean;
   requestBody?: string;
@@ -88,16 +88,13 @@ export default function Documentation({ config }: DocumentationProps) {
       method: "GET",
       path: "/api/now",
       category: "Playout & Status",
-      description: "Retorna em tempo real o estado exato do playout: conteúdo no ar, timecode atual, duração total, próximo item agendado, se está em reprodução ou pausa, e status de Auto-Hold pelo OBS Studio.",
+      description: "Retorna em tempo real o estado exato do playout: conteúdo no ar, timecode atual, duração total, próximo item agendado e status de reprodução.",
       responseExample: JSON.stringify(
         {
           isPlaying: true,
           positionSec: 142.5,
           durationSec: 1800,
           remainingSec: 1657.5,
-          isPausedByObsHold: false,
-          obsActiveScene: "Playout",
-          obsPlayoutScene: "Playout",
           content: {
             id: "cnt-1",
             title: "Planeta Selvagem - Ep 01",
@@ -149,10 +146,7 @@ export default function Documentation({ config }: DocumentationProps) {
           config: {
             stationName: "FPlayout TV",
             operatorName: "Operador MCR",
-            mode: "smart_schedule",
-            obsWsHost: "127.0.0.1",
-            obsWsPort: 4455,
-            pauseOnNonPlayoutScene: true
+            mode: "smart_schedule"
           },
           logs: [
             { id: "log-1", timestamp: "2026-11-01T20:15:00Z", message: "Início de bloco [Planeta Selvagem - Ep 01]", level: "info" }
@@ -165,53 +159,51 @@ export default function Documentation({ config }: DocumentationProps) {
     },
     {
       method: "GET",
-      path: "/api/obs/status",
-      category: "OBS Studio & Cenas",
-      description: "Retorna a telemetria do OBS WebSocket v5: se está conectado ao OBS, nome da cena ativa no switcher, nome da cena de playout configurada, se o Auto-Hold está ativado e se o sinal está atualmente congelado por não estar na cena de Playout.",
+      path: "/api/live/status",
+      category: "Codificador & Sinal Ao Vivo",
+      description: "Retorna o estado completo do codificador FFmpeg autônomo, compositor HTML 60fps, fila DVR e links do sinal ao vivo (.m3u8 e MPEG-TS).",
       responseExample: JSON.stringify(
         {
-          connected: true,
-          currentProgramSceneName: "Ao Vivo",
-          playoutSceneName: "Playout",
-          pauseOnNonPlayoutScene: true,
-          isPlayoutScene: false,
-          isPausedByObsHold: true,
-          overrideActive: false
+          ffmpegAvailable: true,
+          generation: 1,
+          broadcast: {
+            active: true,
+            hlsReady: true,
+            preset: "720p",
+            fps: "60",
+            bitrate: "8000kbps",
+            activeCodec: "libx264"
+          },
+          urls: {
+            hlsUrl: `${originUrl}/live/hls/stream.m3u8`,
+            livePage: `${originUrl}/live`,
+            httpStream: `${originUrl}/api/live/stream`
+          }
         },
         null,
         2
       ),
-      curlExample: `curl -X GET "${originUrl}/api/obs/status"`
+      curlExample: `curl -X GET "${originUrl}/api/live/status"`
     },
     {
       method: "POST",
-      path: "/api/obs/set-scene",
-      category: "OBS Studio & Cenas",
-      description: "Troca imediatamente a cena ativa do OBS Studio via WebSocket (ideal para integração com Stream Deck, automações ou corte programado do estúdio).",
-      requestBody: JSON.stringify({ sceneName: "Playout" }, null, 2),
-      responseExample: JSON.stringify({ success: true, sceneName: "Playout" }, null, 2),
-      curlExample: `curl -X POST "${originUrl}/api/obs/set-scene" \\
+      path: "/api/live/encoder/config",
+      category: "Codificador & Sinal Ao Vivo",
+      description: "Atualiza resolução, taxa de bits (kbps), FPS e placa de vídeo do FFmpeg e reinicia o sinal ao vivo imediatamente sem derrubar o playout.",
+      requestBody: JSON.stringify(
+        {
+          preset: "720p",
+          bitrateKbps: 8000,
+          fps: 60,
+          hardwareAccel: "auto"
+        },
+        null,
+        2
+      ),
+      responseExample: JSON.stringify({ success: true, generation: 2 }, null, 2),
+      curlExample: `curl -X POST "${originUrl}/api/live/encoder/config" \\
   -H "Content-Type: application/json" \\
-  -d '{"sceneName": "Playout"}'`
-    },
-    {
-      method: "POST",
-      path: "/api/obs/override-hold",
-      category: "OBS Studio & Cenas",
-      description: "Permite ao operador forçar a execução do playout mesmo se o OBS estiver em outra cena (útil para testes em segundo plano ou ensaios sem pausar a timeline).",
-      requestBody: JSON.stringify({ override: true }, null, 2),
-      responseExample: JSON.stringify({ success: true, overrideActive: true }, null, 2),
-      curlExample: `curl -X POST "${originUrl}/api/obs/override-hold" \\
-  -H "Content-Type: application/json" \\
-  -d '{"override": true}'`
-    },
-    {
-      method: "POST",
-      path: "/api/obs/reconnect",
-      category: "OBS Studio & Cenas",
-      description: "Força o servidor a restabelecer a conexão WebSocket v5 com o OBS Studio.",
-      responseExample: JSON.stringify({ success: true, message: "Tentando reconectar ao OBS..." }, null, 2),
-      curlExample: `curl -X POST "${originUrl}/api/obs/reconnect"`
+  -d '{"preset": "720p", "bitrateKbps": 8000, "fps": 60, "hardwareAccel": "auto"}'`
     },
     {
       method: "GET",
@@ -309,17 +301,12 @@ http://localhost:3000/media/vinheta.mp4`,
       method: "POST",
       path: "/api/controls/config",
       category: "Controles & Sistema",
-      description: "Salva e atualiza as configurações gerais do painel, chaves de API, credenciais do OBS WebSocket e regras de automação.",
+      description: "Salva e atualiza as configurações gerais do painel, chaves de API e regras de automação.",
       requestBody: JSON.stringify(
         {
           stationName: "FPlayout HD",
           operatorName: "Carlos MCR",
           operatorPin: "1234",
-          obsWsHost: "127.0.0.1",
-          obsWsPort: 4455,
-          obsWsPassword: "minha_senha_obs",
-          obsPlayoutSceneName: "Playout",
-          pauseOnNonPlayoutScene: true,
           mode: "smart_schedule",
           autoSkipIntroOutro: true,
           noRepeatSameDay: true,
@@ -332,7 +319,7 @@ http://localhost:3000/media/vinheta.mp4`,
       responseExample: JSON.stringify({ success: true, message: "Configurações atualizadas." }, null, 2),
       curlExample: `curl -X POST "${originUrl}/api/controls/config" \\
   -H "Content-Type: application/json" \\
-  -d '{"stationName": "FPlayout HD", "pauseOnNonPlayoutScene": true}'`
+  -d '{"stationName": "FPlayout HD", "autoSkipIntroOutro": true}'`
     },
     {
       method: "POST",
@@ -429,12 +416,11 @@ http://localhost:3000/media/vinheta.mp4`,
       method: "GET",
       path: "/api/sync",
       category: "Playout & Status",
-      description: "Endpoint consolidado ultra-leve para economia de CPU/rede em VPS. Retorna nowPlaying, status do OBS e contadores de versão de coleções em um único pacote, reduzindo em 80% as requisições HTTP.",
+      description: "Endpoint consolidado ultra-leve para economia de CPU/rede em VPS. Retorna nowPlaying, flags do sinal ao vivo e contadores de versão de coleções em um único pacote, reduzindo em 80% as requisições HTTP.",
       responseExample: JSON.stringify(
         {
           isPlaying: true,
           serverTime: Date.now(),
-          obs: { connected: true, currentScene: "Playout", isHeld: false },
           versions: { contents: 14, assets: 6, schedules: 20 }
         },
         null,
@@ -458,18 +444,6 @@ http://localhost:3000/media/vinheta.mp4`,
         2
       ),
       curlExample: `curl -X POST "${originUrl}/api/vps/clean-cache"`
-    },
-    {
-      method: "GET",
-      path: "/api/vps/obs-script",
-      category: "OBS Studio & Cenas",
-      description: "Retorna o script shell Bash automatizado para instalar e rodar OBS Studio headless no Linux (Ubuntu/Debian) com display virtual Xvfb e PulseAudio sem placa de vídeo física.",
-      responseExample: `#!/bin/bash
-# FPLAYOUT & OBS STUDIO HEADLESS SETUP - OTIMIZADO PARA VPS BÁSICA (1-2 vCPU)
-sudo apt-get update -y
-sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
-...`,
-      curlExample: `curl -sSL "${originUrl}/api/vps/obs-script" | bash`
     }
   ];
 
@@ -503,43 +477,36 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
       ]
     },
     {
-      title: "Integração OBS Studio (WebSocket v5 & Cenas)",
+      title: "Codificador FFmpeg & Transmissão Autônoma",
       icon: <Tv className="w-5 h-5 text-[#FF004D]" />,
       items: [
         {
-          field: "obsWsHost",
-          label: "OBS WebSocket Host",
-          type: "IP ou Domínio",
-          defaultValue: "127.0.0.1",
-          description: "Endereço onde o OBS Studio está rodando. Use '127.0.0.1' ou 'localhost' caso o FPlayout rode na mesma máquina do OBS, ou o IP local (ex: 192.168.1.100) caso rode em máquinas separadas."
+          field: "preset / width / height",
+          label: "Resolução do Sinal (.m3u8)",
+          type: "360p | 480p | 720p | 1080p | custom",
+          defaultValue: "720p (1280x720)",
+          description: "Resolução final do stream HLS (.m3u8) gerado pelo codificador FFmpeg integrado."
         },
         {
-          field: "obsWsPort",
-          label: "Porta WebSocket v5",
-          type: "Número (Port)",
-          defaultValue: "4455",
-          description: "Porta padrão do OBS WebSocket v5 (OBS Studio 28+). No OBS Studio, verifique em: Ferramentas > Configurações do Servidor WebSocket."
+          field: "bitrateKbps",
+          label: "Taxa de Bits (Kbps)",
+          type: "Número (Kbps)",
+          defaultValue: "8000",
+          description: "Bitrate de vídeo utilizado pelo FFmpeg. Ao salvar novas configurações, o codificador reinicia automaticamente mantendo a programação no ar."
         },
         {
-          field: "obsWsPassword",
-          label: "Senha do WebSocket",
-          type: "Password (String)",
-          defaultValue: "Vazio ou Definido no OBS",
-          description: "Senha configurada no servidor WebSocket do OBS Studio. Deixe em branco se a opção 'Ativar autenticação' estiver desmarcada no OBS."
+          field: "fps",
+          label: "Taxa de Quadros (FPS)",
+          type: "24 | 30 | 60 FPS",
+          defaultValue: "60",
+          description: "Define o FPS de saída do stream FFmpeg e do compositor HTML/Lottie."
         },
         {
-          field: "obsPlayoutSceneName",
-          label: "Nome da Cena de Playout",
-          type: "Texto (Exato)",
-          defaultValue: "Playout",
-          description: "Nome exato da cena no OBS Studio onde está inserida a Browser Source do FPlayout (sensível a maiúsculas/minúsculas)."
-        },
-        {
-          field: "pauseOnNonPlayoutScene",
-          label: "Detecção de Cena / Auto-Hold Ao Vivo",
-          type: "Booleano (Ativo / Inativo)",
-          defaultValue: "true (Recomendado)",
-          description: "Quando ativado, caso o operador corte no OBS para uma cena de transmissão ao vivo (ex: 'Câmera 1', 'Ao Vivo', 'Entrevista'), o FPlayout detecta instantaneamente via WebSocket e CONGELA o playout no timecode exato. Se a live durar 1h40 em vez de 1h30, a programação aguarda pacientemente e RETOMA assim que o operador voltar para a cena de Playout!"
+          field: "hardwareAccel",
+          label: "Placa de Vídeo / Aceleração",
+          type: "auto | cpu | nvenc | qsv | amf | vaapi",
+          defaultValue: "auto",
+          description: "Seleciona automaticamente ou manualmente a GPU de codificação (NVIDIA NVENC, Intel QSV, AMD AMF ou CPU libx264)."
         }
       ]
     },
@@ -653,7 +620,7 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
       ]
     },
     {
-      title: "Otimização para VPS Básica & OBS Studio (Eco Mode)",
+      title: "Otimização para VPS Básica (Eco Mode)",
       icon: <Zap className="w-5 h-5 text-amber-400" />,
       items: [
         {
@@ -662,20 +629,6 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
           type: "Booleano",
           defaultValue: "true",
           description: "Ativa perfil de baixo consumo de recursos, reduzindo chamadas HTTP redundantes, limitando cache e ajustando o pipeline para evitar picos de CPU no servidor."
-        },
-        {
-          field: "vpsFpsLimit",
-          label: "Limite de FPS dos Overlays",
-          type: "24 | 30 | 60 FPS",
-          defaultValue: "30 FPS",
-          description: "Limita a renderização gráfica no Browser Source do OBS. Rodar em 30 FPS economiza mais de 50% de CPU no Chromium CEF em comparação com 60 FPS."
-        },
-        {
-          field: "vpsDisableOverlaysBlur",
-          label: "Desativar Blur / Sombras Pesadas",
-          type: "Booleano",
-          defaultValue: "true",
-          description: "Remove filtros CSS backdrop-filter: blur() dos grafismos. Em VPS sem placa de vídeo dedicada (GPU), o blur por software é o maior consumidor de CPU no OBS Studio."
         },
         {
           field: "vpsPollIntervalMs",
@@ -706,7 +659,6 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
   const filteredEndpoints = useMemo(() => {
     return apiEndpoints.filter((ep) => {
       if (activeCategory === "panel") return false;
-      if (activeCategory === "obs" && ep.category !== "OBS Studio & Cenas") return false;
       if (!searchTerm) return true;
       const term = searchTerm.toLowerCase();
       return (
@@ -719,7 +671,7 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
   }, [activeCategory, searchTerm]);
 
   const filteredPanelSections = useMemo(() => {
-    if (activeCategory === "api" || activeCategory === "obs") return [];
+    if (activeCategory === "api") return [];
     if (!searchTerm) return panelSections;
     const term = searchTerm.toLowerCase();
     return panelSections
@@ -758,7 +710,7 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
               Central de Documentação & Referência Técnica
             </h1>
             <p className="text-slate-400 text-sm max-w-3xl leading-relaxed">
-              Guia completo de todas as configurações do painel local, especificações da API REST em tempo real e integração com o OBS Studio via WebSocket v5 com Auto-Hold para transmissões ao vivo.
+              Guia completo de todas as configurações do painel, especificações da API REST em tempo real e pipeline autônomo de transmissão ao vivo com FFmpeg e HLS (.m3u8).
             </p>
           </div>
 
@@ -790,7 +742,7 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Buscar em configurações, endpoints, comandos OBS ou cURL..."
+              placeholder="Buscar em configurações, endpoints ou comandos cURL..."
               className="w-full bg-[#0A0A0A] border border-[#333333] rounded-xl pl-10 pr-4 py-2.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition font-mono"
             />
             {searchTerm && (
@@ -829,14 +781,6 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
               API REST ({filteredEndpoints.length})
             </button>
             <button
-              onClick={() => setActiveCategory("obs")}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition ${
-                activeCategory === "obs" ? "bg-indigo-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              Integração OBS Studio
-            </button>
-            <button
               onClick={() => setActiveCategory("vps")}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition ${
                 activeCategory === "vps" ? "bg-amber-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
@@ -873,8 +817,8 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
             <Tv className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider font-bold">Cena OBS Playout</div>
-            <div className="text-sm font-bold text-slate-200 font-mono truncate">{config?.obsPlayoutSceneName || "Playout"}</div>
+            <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider font-bold">Sinal HLS (.m3u8)</div>
+            <div className="text-sm font-bold text-slate-200 font-mono truncate">/live/hls/stream.m3u8</div>
           </div>
         </div>
 
@@ -883,9 +827,9 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
             <Zap className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider font-bold">Auto-Hold Ao Vivo</div>
+            <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider font-bold">Codificador FFmpeg</div>
             <div className="text-sm font-bold text-emerald-400 font-mono">
-              {config?.pauseOnNonPlayoutScene ? "HABILITADO" : "DESATIVADO"}
+              AUTÔNOMO (60 FPS)
             </div>
           </div>
         </div>
@@ -900,160 +844,6 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
           </div>
         </div>
       </div>
-
-      {/* SECTION 1: OBS STUDIO INTEGRATION GUIDE */}
-      {(activeCategory === "all" || activeCategory === "obs") && (
-        <div className="bg-[#111111] border border-[#222222] rounded-2xl p-6 sm:p-8 space-y-6 shadow-2xl">
-          <div className="flex items-center justify-between border-b border-[#222222] pb-5">
-            <div className="flex items-center space-x-3">
-              <div className="w-10 h-10 rounded-xl bg-[#FF004D]/10 border border-[#FF004D]/30 flex items-center justify-center text-[#FF004D]">
-                <Tv className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="text-lg font-bold text-slate-100 flex items-center gap-2">
-                  Guia Completo de Integração com OBS Studio
-                  <span className="text-[10px] font-mono uppercase bg-[#FF004D]/20 text-[#FF004D] px-2 py-0.5 rounded border border-[#FF004D]/30">
-                    WebSocket v5
-                  </span>
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Como conectar o FPlayout ao OBS Studio, adicionar fontes de navegador e configurar o Auto-Hold de transmissões ao vivo.
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Step 1 */}
-            <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-3">
-              <div className="flex items-center space-x-2 text-indigo-400 font-bold text-xs font-mono uppercase">
-                <span className="w-6 h-6 rounded-full bg-indigo-950 border border-indigo-700 flex items-center justify-center text-xs">1</span>
-                <span>Configurar WebSocket no OBS</span>
-              </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                No OBS Studio (versão 28 ou superior):
-              </p>
-              <ol className="text-xs text-slate-400 space-y-2 list-decimal list-inside leading-relaxed">
-                <li>Acesse o menu <strong className="text-slate-200">Ferramentas &gt; Configurações do Servidor WebSocket</strong>.</li>
-                <li>Marque a opção <strong className="text-slate-200">Ativar Servidor WebSocket</strong>.</li>
-                <li>Confirme a porta como <code className="bg-[#1A1A1A] px-1.5 py-0.5 rounded text-amber-400 font-mono">4455</code>.</li>
-                <li>Se desejar senha, ative a autenticação e copie a senha para a aba de <strong className="text-slate-200">Configurações & Logins</strong> do FPlayout.</li>
-              </ol>
-            </div>
-
-            {/* Step 2 */}
-            <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-3">
-              <div className="flex items-center space-x-2 text-indigo-400 font-bold text-xs font-mono uppercase">
-                <span className="w-6 h-6 rounded-full bg-indigo-950 border border-indigo-700 flex items-center justify-center text-xs">2</span>
-                <span>Criar Cena de Playout</span>
-              </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                No painel de Cenas do OBS Studio:
-              </p>
-              <ol className="text-xs text-slate-400 space-y-2 list-decimal list-inside leading-relaxed">
-                <li>Crie uma nova cena com o nome exato: <code className="bg-[#1A1A1A] px-1.5 py-0.5 rounded text-emerald-400 font-mono font-bold">{config?.obsPlayoutSceneName || "Playout"}</code>.</li>
-                <li>Adicione uma <strong className="text-slate-200">Fonte de Navegador (Browser Source)</strong>.</li>
-                <li>Defina a URL conforme seu setup:
-                  <div className="mt-1 space-y-1">
-                    <span className="block text-[11px] text-slate-300 font-mono bg-[#141414] p-1.5 rounded border border-[#2A2A2A] break-all">
-                      {originUrl}/?overlay=true
-                    </span>
-                    <span className="text-[10px] text-slate-500 block">Dica: 1920x1080 @ 60 FPS</span>
-                  </div>
-                </li>
-                <li>Desmarque "Desativar quando não visível" para manter o cache sincronizado.</li>
-              </ol>
-            </div>
-
-            {/* Step 3 */}
-            <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-3">
-              <div className="flex items-center space-x-2 text-emerald-400 font-bold text-xs font-mono uppercase">
-                <span className="w-6 h-6 rounded-full bg-emerald-950 border border-emerald-700 flex items-center justify-center text-xs">3</span>
-                <span>Detecção de Cena & Auto-Hold</span>
-              </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                Como funciona a automação inteligente durante transmissões ao vivo:
-              </p>
-              <ul className="text-xs text-slate-400 space-y-2 list-disc list-inside leading-relaxed">
-                <li>Crie outra cena no OBS chamada <strong className="text-slate-200">"Ao Vivo"</strong> ou <strong className="text-slate-200">"Estúdio"</strong>.</li>
-                <li>Ao cortar para essa cena, o FPlayout detecta via WebSocket que a cena não é mais a de Playout e <strong className="text-amber-400">pausa o timecode automaticamente</strong>.</li>
-                <li>Se sua live estava prevista para 1h30 e se estendeu para 1h45, a grade aguarda pacientemente.</li>
-                <li>Assim que o operador corta de volta para <code className="text-emerald-400 font-mono">Playout</code>, a série ou filme continua do exato segundo em que parou!</li>
-              </ul>
-            </div>
-          </div>
-
-          {/* OBS Browser Source URLs Box */}
-          <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-4">
-            <h3 className="text-xs font-mono uppercase tracking-widest text-slate-300 font-bold flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-indigo-400" />
-              URLs Prontas para Browser Source do OBS Studio
-            </h3>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="bg-[#141414] border border-[#2A2A2A] rounded-lg p-3.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-mono text-[#FF004D] font-bold uppercase tracking-wider">
-                    1. Apenas Grafismos (Overlays Transparentes)
-                  </span>
-                  <button
-                    onClick={() => handleCopy(`${originUrl}/?overlay=true`, "url-overlay")}
-                    className="text-slate-400 hover:text-slate-100 p-1"
-                  >
-                    {copiedId === "url-overlay" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-                <div className="text-[11px] font-mono text-slate-300 break-all bg-[#0A0A0A] p-2 rounded border border-[#222222] select-all">
-                  {originUrl}/?overlay=true
-                </div>
-                <p className="text-[10px] text-slate-400">
-                  Ideal para sobrepor Marca d'água, Relógio, Classificação Indicativa e Lower-Thirds sobre sua fonte de vídeo NDI/HDMI.
-                </p>
-              </div>
-
-              <div className="bg-[#141414] border border-[#2A2A2A] rounded-lg p-3.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-mono text-indigo-400 font-bold uppercase tracking-wider">
-                    2. Sinal Completo (Dirty Feed - Vídeo + Overlays + Áudio)
-                  </span>
-                  <button
-                    onClick={() => handleCopy(`${originUrl}/?overlay=true&video=true&muted=false`, "url-dirty")}
-                    className="text-slate-400 hover:text-slate-100 p-1"
-                  >
-                    {copiedId === "url-dirty" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-                <div className="text-[11px] font-mono text-indigo-300 break-all bg-[#0A0A0A] p-2 rounded border border-[#222222] select-all">
-                  {originUrl}/?overlay=true&video=true&muted=false
-                </div>
-                <p className="text-[10px] text-slate-400">
-                  Renderiza o vídeo com áudio em português (PT-BR) e todas as camadas gráficas. Marque "Controlar áudio via OBS" no OBS.
-                </p>
-              </div>
-
-              <div className="bg-[#141414] border border-[#2A2A2A] rounded-lg p-3.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-mono text-emerald-400 font-bold uppercase tracking-wider">
-                    3. Sinal Limpo (Clean Feed - Sem Overlays)
-                  </span>
-                  <button
-                    onClick={() => handleCopy(`${originUrl}/?overlay=true&video=true&clean=true`, "url-clean")}
-                    className="text-slate-400 hover:text-slate-100 p-1"
-                  >
-                    {copiedId === "url-clean" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-                <div className="text-[11px] font-mono text-emerald-300 break-all bg-[#0A0A0A] p-2 rounded border border-[#222222] select-all">
-                  {originUrl}/?overlay=true&video=true&clean=true
-                </div>
-                <p className="text-[10px] text-slate-400">
-                  Apenas o vídeo bruto sem marcas d'água ou banners, ideal para gravação master de arquivo ou switcher externo.
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* SECTION 2: PANEL CONFIGURATIONS ENCYCLOPEDIA */}
       {(activeCategory === "all" || activeCategory === "panel") && (
@@ -1249,7 +1039,7 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
         </div>
       )}
 
-      {/* SECTION: VPS BÁSICA & OBS STUDIO HEADLESS SETUP */}
+      {/* SECTION: VPS BÁSICA */}
       {(activeCategory === "all" || activeCategory === "vps") && (
         <div className="bg-[#111111] border border-[#222222] rounded-2xl p-6 sm:p-8 space-y-6 shadow-2xl">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#222222] pb-5">
@@ -1259,33 +1049,15 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
               </div>
               <div>
                 <h2 className="text-lg font-bold text-slate-100 flex items-center gap-2">
-                  Guia: Rodando em VPS Básica (1-2 vCPUs) com OBS Studio
+                  Guia: Rodando em VPS Básica (1-2 vCPUs)
                   <span className="text-[10px] font-mono uppercase bg-amber-950/80 text-amber-300 px-2 py-0.5 rounded border border-amber-700/60">
-                    Eco Mode & Headless
+                    Eco Mode & FFmpeg
                   </span>
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Como operar uma emissora 24/7 em servidores de baixo custo ($5 a $10/mês) sem placa de vídeo física.
+                  Como operar uma emissora 24/7 em servidores de baixo custo com codificação direta pelo FFmpeg.
                 </p>
               </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const res = await fetch("/api/vps/obs-script");
-                    const text = await res.text();
-                    await navigator.clipboard.writeText(text);
-                    handleCopy(text, "vps-script-doc");
-                  } catch (_) {}
-                }}
-                className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-mono text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-md"
-              >
-                {copiedId === "vps-script-doc" ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedId === "vps-script-doc" ? "Script Copiado!" : "Copiar Script Linux .sh"}</span>
-              </button>
             </div>
           </div>
 
@@ -1293,63 +1065,47 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
             <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-3">
               <div className="flex items-center space-x-2 text-amber-400 font-bold text-xs font-mono uppercase">
                 <span className="w-6 h-6 rounded-full bg-amber-950 border border-amber-700 flex items-center justify-center text-xs">1</span>
-                <span>Sem GPU: x264 Ultrafast</span>
+                <span>Sem GPU: x264 / 30 FPS</span>
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Em VPS sem placa de vídeo (como Hetzner, Contabo, DigitalOcean, Linode ou AWS t3/c5):
+                Em VPS sem placa de vídeo dedicada (Hetzner, Contabo, DigitalOcean, Linode ou AWS):
               </p>
               <ul className="text-xs text-slate-400 space-y-1.5 list-disc list-inside leading-relaxed">
-                <li>Configure o codificador de vídeo do OBS para <code className="text-emerald-400 font-mono">x264</code>.</li>
-                <li>Defina o preset de CPU para <strong className="text-amber-400 font-mono">ultrafast</strong> ou <strong className="text-amber-400 font-mono">veryfast</strong>. Isso reduz o peso de codificação em mais de 70%!</li>
-                <li>Taxa de Bits: <strong>2500 a 3500 Kbps</strong> em <strong>1280x720 (720p) a 30 FPS</strong>.</li>
+                <li>Na aba <strong className="text-slate-200">Codificador FFmpeg</strong>, escolha <code className="text-emerald-400 font-mono">CPU (libx264)</code>.</li>
+                <li>Defina <strong className="text-amber-400 font-mono">720p a 30 FPS</strong> e bitrate entre <strong>2500 e 4500 Kbps</strong>.</li>
+                <li>O painel reinicia o stream rapidamente assim que você salva o ajuste.</li>
               </ul>
             </div>
 
             <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-3">
               <div className="flex items-center space-x-2 text-indigo-400 font-bold text-xs font-mono uppercase">
                 <span className="w-6 h-6 rounded-full bg-indigo-950 border border-indigo-700 flex items-center justify-center text-xs">2</span>
-                <span>Desativar Backdrop Blur</span>
+                <span>Cache & Pré-carregamento</span>
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
-                O Chromium CEF (motor da Browser Source do OBS) sofre muito renderizando efeitos de desfoque sem aceleração gráfica:
+                Para evitar engasgos na troca de filmes ou comerciais:
               </p>
               <ul className="text-xs text-slate-400 space-y-1.5 list-disc list-inside leading-relaxed">
-                <li>O FPlayout possui o toggle <strong className="text-slate-200">"Desativar Blur nos Overlays"</strong>.</li>
-                <li>Na Browser Source do OBS, adicione o parâmetro <code className="text-indigo-300 font-mono">?eco=true</code> na URL:</li>
-                <code className="block bg-[#141414] p-2 rounded text-[11px] font-mono text-slate-300 select-all border border-[#222222] break-all">
-                  {originUrl}/?overlay=true&video=true&eco=true
-                </code>
-                <li>Isto substitui o blur por fundos escuros semi-transparentes sólidos, cortando 50% de CPU!</li>
+                <li>O sistema pré-aquece automaticamente o próximo arquivo da fila antes do término do atual.</li>
+                <li>Ajuste <code className="text-indigo-300 font-mono">vpsMaxCacheMB</code> conforme o espaço em disco da sua máquina.</li>
+                <li>Use o botão <strong className="text-slate-200">Limpar Cache de Vídeo</strong> quando precisar liberar SSD.</li>
               </ul>
             </div>
 
             <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-3">
               <div className="flex items-center space-x-2 text-emerald-400 font-bold text-xs font-mono uppercase">
                 <span className="w-6 h-6 rounded-full bg-emerald-950 border border-emerald-700 flex items-center justify-center text-xs">3</span>
-                <span>Display & Áudio Virtuais (Xvfb)</span>
+                <span>Saída Única .m3u8 & RTMP</span>
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Para rodar o OBS em uma VPS Linux sem interface gráfica ou monitor físico plugado:
+                Distribuição direta sem software externo:
               </p>
               <ul className="text-xs text-slate-400 space-y-1.5 list-disc list-inside leading-relaxed">
-                <li>O FPlayout gera uma tela virtual de 1280x720x24 via <code className="text-emerald-400 font-mono">Xvfb :99</code>.</li>
-                <li>Cria uma placa de som virtual usando <code className="text-slate-300 font-mono">pulseaudio module-null-sink</code>.</li>
-                <li>Inicia o OBS Studio em segundo plano pronto para transmitir via RTMP para YouTube, Twitch ou CDN própria!</li>
+                <li>Sinal HLS pronto em <code className="text-emerald-400 font-mono">/live/hls/stream.m3u8</code> com todos os overlays queimados.</li>
+                <li>Retransmissão opcional direta para YouTube, Twitch ou servidor RTMP pela aba Ao vivo.</li>
+                <li>Stream MPEG-TS direto para VLC e players IPTV em <code className="text-slate-300 font-mono">/api/live/stream</code>.</li>
               </ul>
             </div>
-          </div>
-
-          <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-3">
-            <h4 className="text-xs font-mono uppercase tracking-widest text-slate-300 font-bold flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-emerald-400" />
-              Executar Instalação com 1 Comando no Terminal da VPS (Ubuntu / Debian)
-            </h4>
-            <div className="bg-[#141414] p-3 rounded-lg border border-[#2A2A2A] flex items-center justify-between font-mono text-xs text-amber-400 select-all overflow-x-auto">
-              <code>curl -sSL {originUrl}/api/vps/obs-script | bash</code>
-            </div>
-            <p className="text-[11px] text-slate-400">
-              Este comando instala automaticamente o OBS Studio mais recente, FFmpeg, Xvfb, PulseAudio e configura a inicialização automática na porta 4455.
-            </p>
           </div>
         </div>
       )}
@@ -1371,10 +1127,10 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
             <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-2">
               <h4 className="text-xs font-bold text-slate-200 flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-amber-400" />
-                O OBS Studio não conecta no WebSocket?
+                Como ajustar resolução, kbps ou placa de vídeo?
               </h4>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Verifique se o OBS Studio está aberto e se o WebSocket v5 está ativo em <strong className="text-slate-300">Ferramentas &gt; Configurações do Servidor WebSocket</strong> na porta 4455. Se estiver usando senha no OBS, certifique-se de salvar a mesma senha em <strong className="text-slate-300">Configurações & Logins &gt; OBS WebSocket</strong> e clique em "Reconectar OBS".
+                Acesse <strong className="text-slate-300">Configurações &gt; Codificador FFmpeg</strong> ou clique em <strong className="text-slate-300">Configurar FFmpeg</strong> na aba Ao vivo. Ao salvar, o servidor aplica os novos parâmetros e reinicia a geração do sinal <code className="text-emerald-400 font-mono">.m3u8</code> automaticamente.
               </p>
             </div>
 
@@ -1384,7 +1140,7 @@ sudo apt-get install -y obs-studio ffmpeg xvfb pulseaudio
                 Como usar Stream Deck ou Bitfocus Companion?
               </h4>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Configure botões HTTP Generic no Companion enviando requisições <code className="text-emerald-400 font-mono">POST</code> para <code className="text-indigo-300 font-mono">{originUrl}/api/controls/skip</code> (para pular bloco) ou <code className="text-indigo-300 font-mono">{originUrl}/api/obs/set-scene</code> para chavear câmeras.
+                Configure botões HTTP Generic no Companion enviando requisições <code className="text-emerald-400 font-mono">POST</code> para <code className="text-indigo-300 font-mono">{originUrl}/api/controls/skip</code> (para pular bloco), <code className="text-indigo-300 font-mono">{originUrl}/api/controls/play-pause</code> ou <code className="text-indigo-300 font-mono">{originUrl}/api/controls/trigger-break</code>.
               </p>
             </div>
 

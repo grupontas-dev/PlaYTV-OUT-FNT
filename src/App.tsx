@@ -71,9 +71,8 @@ function detectOverlayMode(): boolean {
   if (typeof window === "undefined") return false;
   const params = new URLSearchParams(window.location.search);
   return (
-    params.get("overlay") === "true" ||
-    params.get("feed") === "true" ||
-    window.location.pathname === "/live"
+    window.location.pathname === "/live" ||
+    (params.get("overlay") === "true" && params.get("compositor") === "true")
   );
 }
 

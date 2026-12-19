@@ -5,7 +5,6 @@
 
 import * as fs from "fs";
 import * as path from "path";
-import * as crypto from "crypto";
 import { Content, Asset, PlaylistScheduleItem, PlayoutConfig, NowPlayingState, PlayoutLog, ContentCategory, AssetType, CustomOverlay, Series, ShortcutFolder, ProgramSchedule, Playlist } from "./types.js";
 
 const DB_DIR = process.env.USER_DATA_PATH 
@@ -38,10 +37,6 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   operatorName: "Operador MCR",
   operatorPin: "",
   noRepeatIntervalMinutes: 30,
-  obsHost: "localhost",
-  obsPort: 4455,
-  obsPassword: "",
-  obsEnabled: false,
   playoutMode: "continuous",
   emergencyActive: false,
   emergencyText: "SINAL TEMPORARIAMENTE FORA DO AR - FPLAYOUT",
@@ -51,13 +46,9 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   showAutoLowerThird: true,
   stremioAddons: [],
   showAutoRatingBadge: true,
-  obsPlayoutSceneName: "Playout",
-  pauseOnNonPlayoutScene: true,
   vpsEcoMode: true,
-  vpsFpsLimit: 30,
   vpsPollIntervalMs: 2000,
   vpsMaxCacheMB: 3072,
-  vpsDisableOverlaysBlur: true,
   vpsHardwareProfile: "vps_basic",
   webTvAutoBroadcast: true,
   webTvPreset: "720p",
@@ -69,10 +60,6 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   webTvKeyintSeconds: 2,
   encoderHardware: "auto",
   encoderPreset: "ultrafast",
-  rtmpIngestEnabled: true,
-  rtmpIngestPort: 1935,
-  rtmpIngestKey: `wbtv_${crypto.randomBytes(12).toString("hex")}`,
-  rtmpAutoTakeover: true,
   rtmpPushUrl: "",
   rtmpPushPreset: "720p"
 };
@@ -90,11 +77,7 @@ const DEFAULT_NOW_PLAYING: NowPlayingState = {
   afterContent: null,
   emergencyActive: false,
   emergencyText: "SINAL TEMPORARIAMENTE FORA DO AR - FPLAYOUT",
-  serverTime: Date.now(),
-  currentObsScene: "",
-  isHeldByObsScene: false,
-  obsHoldReason: "",
-  isObsConnected: false
+  serverTime: Date.now()
 };
 
 const DEFAULT_CUSTOM_OVERLAYS: CustomOverlay[] = [
@@ -106,7 +89,7 @@ const DEFAULT_CUSTOM_OVERLAYS: CustomOverlay[] = [
     createdAt: Date.now() - 50000,
     code: `<div style="position: absolute; bottom: 0; left: 0; right: 0; height: 50px; background: rgba(15, 23, 42, 0.95); border-top: 3px solid #3b82f6; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; box-sizing: border-box; font-family: 'Inter', system-ui, sans-serif; z-index: 999; color: white;">
   <div style="background: #3b82f6; color: white; padding: 6px 12px; font-weight: 800; border-radius: 4px; font-size: 13px; margin-right: 15px; white-space: nowrap; box-shadow: 0 0 10px rgba(59, 130, 246, 0.5); letter-spacing: 1px;">FPLAYOUT NEWS</div>
-  <marquee style="font-size: 14px; flex-grow: 1; font-weight: 500; letter-spacing: 0.5px;">CANAL FPLAYOUT EXIBINDO PROGRAMAÇÃO LINEAR AUTOMÁTICA • TRANSMISSÃO PROFISSIONAL COM SUPORTE A OBS STUDIO, M3U E EPG • AUTOMAÇÃO DE BREAKS E OVERLAYS EM TEMPO REAL!</marquee>
+  <marquee style="font-size: 14px; flex-grow: 1; font-weight: 500; letter-spacing: 0.5px;">CANAL FPLAYOUT EXIBINDO PROGRAMAÇÃO LINEAR AUTOMÁTICA • TRANSMISSÃO PROFISSIONAL EM HLS (.M3U8), M3U E EPG • AUTOMAÇÃO DE BREAKS E OVERLAYS EM TEMPO REAL!</marquee>
   <div id="overlay-clock-layer" style="background: rgba(30, 41, 59, 1); border: 1px solid rgba(255,255,255,0.15); padding: 6px 12px; font-weight: 700; font-family: monospace; font-size: 14px; border-radius: 4px; margin-left: 15px; white-space: nowrap; min-width: 80px; text-align: center; color: #60a5fa; box-shadow: inset 0 0 5px rgba(0,0,0,0.5);">00:00:00</div>
 </div>
 <script>
@@ -692,13 +675,39 @@ export class PlayoutDatabase {
       try {
         const raw = fs.readFileSync(DB_FILE, "utf-8");
         const parsed = JSON.parse(raw) as DatabaseSchema;
+        const sanitizedConfig: any = { ...DEFAULT_CONFIG, ...(parsed.config || {}) };
+        for (const legacyKey of [
+          "obsHost",
+          "obsPort",
+          "obsPassword",
+          "obsEnabled",
+          "obsPlayoutSceneName",
+          "pauseOnNonPlayoutScene",
+          "rtmpIngestEnabled",
+          "rtmpIngestPort",
+          "rtmpIngestKey",
+          "rtmpAutoTakeover",
+          "vpsFpsLimit",
+          "vpsDisableOverlaysBlur"
+        ]) {
+          delete sanitizedConfig[legacyKey];
+        }
+        const sanitizedNowPlaying: any = { ...DEFAULT_NOW_PLAYING, ...(parsed.nowPlaying || {}) };
+        for (const legacyNpKey of [
+          "currentObsScene",
+          "isHeldByObsScene",
+          "obsHoldReason",
+          "isObsConnected"
+        ]) {
+          delete sanitizedNowPlaying[legacyNpKey];
+        }
         // Make sure fields exist
         return {
           contents: parsed.contents || DEFAULT_CONTENTS,
           assets: parsed.assets || DEFAULT_ASSETS,
           schedules: parsed.schedules || DEFAULT_SCHEDULES,
-          config: parsed.config || DEFAULT_CONFIG,
-          nowPlaying: parsed.nowPlaying || DEFAULT_NOW_PLAYING,
+          config: sanitizedConfig,
+          nowPlaying: sanitizedNowPlaying,
           logs: parsed.logs || [],
           customOverlays: (() => {
             const list = parsed.customOverlays || [...DEFAULT_CUSTOM_OVERLAYS];

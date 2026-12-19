@@ -16,7 +16,6 @@ import {
   Sparkles, 
   Key, 
   Cpu, 
-  Monitor, 
   ShieldAlert, 
   Eye, 
   EyeOff, 
@@ -68,17 +67,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
   const [showOperatorPin, setShowOperatorPin] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState("");
 
-  // Form states - OBS Studio WebSocket
-  const [obsHost, setObsHost] = useState("localhost");
-  const [obsPort, setObsPort] = useState(4455);
-  const [obsPassword, setObsPassword] = useState("");
-  const [showObsPassword, setShowObsPassword] = useState(false);
-  const [obsEnabled, setObsEnabled] = useState(false);
-  const [obsPlayoutSceneName, setObsPlayoutSceneName] = useState("Playout");
-  const [pauseOnNonPlayoutScene, setPauseOnNonPlayoutScene] = useState(true);
-  const [obsActionLoading, setObsActionLoading] = useState(false);
-  const [obsActionMessage, setObsActionMessage] = useState<string | null>(null);
-
   // Form states - API Keys & Tokens
   const [tmdbApiKey, setTmdbApiKey] = useState("");
   const [showTmdbKey, setShowTmdbKey] = useState(false);
@@ -101,14 +89,11 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
 
   // Form states - VPS & Low-Resource Optimization
   const [vpsEcoMode, setVpsEcoMode] = useState(true);
-  const [vpsFpsLimit, setVpsFpsLimit] = useState<24 | 30 | 60>(30);
   const [vpsPollIntervalMs, setVpsPollIntervalMs] = useState(2000);
   const [vpsMaxCacheMB, setVpsMaxCacheMB] = useState(3072);
-  const [vpsDisableOverlaysBlur, setVpsDisableOverlaysBlur] = useState(true);
   const [vpsHardwareProfile, setVpsHardwareProfile] = useState<"vps_basic" | "vps_standard" | "dedicated">("vps_basic");
   const [vpsCleaningCache, setVpsCleaningCache] = useState(false);
   const [vpsCleanMessage, setVpsCleanMessage] = useState<string | null>(null);
-  const [copiedScript, setCopiedScript] = useState(false);
 
   // System actions & feedback
   const [saving, setSaving] = useState(false);
@@ -138,12 +123,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setOperatorPin(config.operatorPin || "");
       setWebhookUrl(config.webhookUrl || "");
       setNoRepeatMinutes(config.noRepeatIntervalMinutes || 30);
-      setObsHost(config.obsHost || "localhost");
-      setObsPort(config.obsPort || 4455);
-      setObsPassword(config.obsPassword || "");
-      setObsEnabled(!!config.obsEnabled);
-      setObsPlayoutSceneName(config.obsPlayoutSceneName || "Playout");
-      setPauseOnNonPlayoutScene(config.pauseOnNonPlayoutScene !== false);
       setEmergencyText(config.emergencyText || "SINAL TEMPORARIAMENTE FORA DO AR - FPLAYOUT");
       setAutoSkipIntroOutro(!!config.autoSkipIntroOutro);
       setHideBreaksFromApi(!!config.hideBreaksFromApi);
@@ -155,10 +134,8 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setGeminiApiKey(config.geminiApiKey || "");
       setStremioAddonsRaw((config.stremioAddons || []).join("\n"));
       setVpsEcoMode(config.vpsEcoMode !== false);
-      setVpsFpsLimit(config.vpsFpsLimit || 30);
       setVpsPollIntervalMs(config.vpsPollIntervalMs || 2000);
       setVpsMaxCacheMB(config.vpsMaxCacheMB || 3072);
-      setVpsDisableOverlaysBlur(config.vpsDisableOverlaysBlur !== false);
       setVpsHardwareProfile(config.vpsHardwareProfile || "vps_basic");
       setIsInitialized(true);
     }
@@ -203,64 +180,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
     }
   }, [activeTab]);
 
-  // OBS Remote Actions
-  const handleSwitchToPlayoutScene = async () => {
-    try {
-      setObsActionLoading(true);
-      const res = await fetch("/api/obs/set-scene", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sceneName: obsPlayoutSceneName || "Playout" })
-      });
-      if (res.ok) {
-        setObsActionMessage(`Cena alterada no OBS para "${obsPlayoutSceneName || 'Playout'}"!`);
-        fetchStatus();
-        onRefresh();
-      } else {
-        const data = await res.json();
-        setObsActionMessage(`Erro: ${data.error || 'Falha ao mudar cena'}`);
-      }
-    } catch (e: any) {
-      setObsActionMessage(`Erro: ${e.message}`);
-    } finally {
-      setObsActionLoading(false);
-      setTimeout(() => setObsActionMessage(null), 4000);
-    }
-  };
-
-  const handleReconnectObs = async () => {
-    try {
-      setObsActionLoading(true);
-      const res = await fetch("/api/obs/reconnect", { method: "POST" });
-      if (res.ok) {
-        setObsActionMessage("Tentativa de reconexão disparada.");
-        setTimeout(() => { fetchStatus(); onRefresh(); }, 1000);
-      }
-    } catch (e: any) {
-      setObsActionMessage(`Erro: ${e.message}`);
-    } finally {
-      setObsActionLoading(false);
-      setTimeout(() => setObsActionMessage(null), 4000);
-    }
-  };
-
-  const handleOverrideObsHold = async () => {
-    try {
-      setObsActionLoading(true);
-      const res = await fetch("/api/obs/override-hold", { method: "POST" });
-      if (res.ok) {
-        setObsActionMessage("Espera liberada manualmente. Playout retomado!");
-        fetchStatus();
-        onRefresh();
-      }
-    } catch (e: any) {
-      setObsActionMessage(`Erro: ${e.message}`);
-    } finally {
-      setObsActionLoading(false);
-      setTimeout(() => setObsActionMessage(null), 4000);
-    }
-  };
-
   // Handle Save All Settings
   const handleSaveConfig = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -283,12 +202,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           operatorPin: operatorPin.trim(),
           webhookUrl: webhookUrl.trim(),
           noRepeatIntervalMinutes: noRepeatMinutes,
-          obsHost: obsHost.trim(),
-          obsPort: obsPort,
-          obsPassword: obsPassword,
-          obsEnabled: obsEnabled,
-          obsPlayoutSceneName: obsPlayoutSceneName.trim(),
-          pauseOnNonPlayoutScene: pauseOnNonPlayoutScene,
           emergencyText: emergencyText.trim(),
           autoSkipIntroOutro: autoSkipIntroOutro,
           hideBreaksFromApi: hideBreaksFromApi,
@@ -300,10 +213,8 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           geminiApiKey: geminiApiKey.trim(),
           stremioAddons: addonsList,
           vpsEcoMode: vpsEcoMode,
-          vpsFpsLimit: vpsFpsLimit,
           vpsPollIntervalMs: vpsPollIntervalMs,
           vpsMaxCacheMB: vpsMaxCacheMB,
-          vpsDisableOverlaysBlur: vpsDisableOverlaysBlur,
           vpsHardwareProfile: vpsHardwareProfile
         })
       });
@@ -329,21 +240,15 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
     setVpsHardwareProfile(profile);
     if (profile === "vps_basic") {
       setVpsEcoMode(true);
-      setVpsFpsLimit(30);
       setVpsPollIntervalMs(2500);
-      setVpsDisableOverlaysBlur(true);
       setVpsMaxCacheMB(2048);
     } else if (profile === "vps_standard") {
       setVpsEcoMode(true);
-      setVpsFpsLimit(30);
       setVpsPollIntervalMs(2000);
-      setVpsDisableOverlaysBlur(true);
       setVpsMaxCacheMB(4096);
     } else {
       setVpsEcoMode(false);
-      setVpsFpsLimit(60);
       setVpsPollIntervalMs(1000);
-      setVpsDisableOverlaysBlur(false);
       setVpsMaxCacheMB(8192);
     }
   };
@@ -500,7 +405,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
               </span>
             </div>
             <p className="text-xs text-slate-400 font-sans mt-0.5">
-              Gerencie credenciais, integrações OBS, chaves de API, regras de transmissão e segurança.
+              Gerencie credenciais, codificador FFmpeg, chaves de API, regras de transmissão e segurança.
             </p>
           </div>
         </div>
@@ -680,226 +585,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
             </div>
           </div>
 
-          {/* SECTION 2: OBS STUDIO WEBSOCKET CONNECTION */}
-          <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-6 shadow-xl space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-              <div className="flex items-center space-x-2.5">
-                <Monitor className="w-4 h-4 text-indigo-400" />
-                <h3 className="text-xs uppercase tracking-wider font-bold text-slate-200 font-mono">
-                  OBS Studio • Integração WebSocket v5 (Controle de Cenas & Automação)
-                </h3>
-              </div>
-              <div className="flex items-center gap-2">
-                {systemStatus?.obsConnected ? (
-                  <span className="text-[10px] font-bold font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-800/60 px-2.5 py-0.5 rounded-full flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span> CONECTADO
-                  </span>
-                ) : (
-                  <span className="text-[10px] font-bold font-mono text-slate-400 bg-slate-950 border border-slate-800 px-2.5 py-0.5 rounded-full">
-                    {obsEnabled ? "TENTANDO CONEXÃO..." : "DESATIVADO"}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="bg-slate-950 p-4 rounded-lg border border-slate-800/80 flex items-center justify-between">
-              <div className="space-y-0.5">
-                <label htmlFor="obsEnabledToggle" className="text-xs font-bold text-slate-200 font-mono uppercase tracking-wide cursor-pointer flex items-center gap-2">
-                  <span>Habilitar Controle Remoto do OBS Studio via WebSocket</span>
-                </label>
-                <p className="text-[11px] text-slate-400 font-sans">
-                  Conecta ao OBS Studio para monitorar cenas e pausar/retomar a exibição linear de forma síncrona.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                id="obsEnabledToggle"
-                checked={obsEnabled}
-                onChange={e => setObsEnabled(e.target.checked)}
-                className="w-5 h-5 accent-indigo-600 rounded cursor-pointer shrink-0"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono">
-                  Endereço IP / Host do OBS
-                </label>
-                <input
-                  type="text"
-                  value={obsHost}
-                  onChange={e => setObsHost(e.target.value)}
-                  placeholder="localhost ou 127.0.0.1"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3.5 py-2.5 text-sm text-slate-100 outline-none focus:border-indigo-500 font-mono"
-                />
-                <p className="text-[10px] text-slate-500 font-sans">
-                  Use "localhost" se o OBS estiver na mesma máquina ou o IP da rede local.
-                </p>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono">
-                  Porta WebSocket
-                </label>
-                <input
-                  type="number"
-                  value={obsPort}
-                  onChange={e => setObsPort(parseInt(e.target.value) || 4455)}
-                  placeholder="4455"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3.5 py-2.5 text-sm text-slate-100 outline-none focus:border-indigo-500 font-mono"
-                />
-                <p className="text-[10px] text-slate-500 font-sans">
-                  Porta padrão do OBS v28+: <strong>4455</strong> (Configurações &gt; Servidor WebSocket).
-                </p>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono">
-                  Senha de Autenticação do OBS
-                </label>
-                <div className="relative">
-                  <input
-                    type={showObsPassword ? "text" : "password"}
-                    value={obsPassword}
-                    onChange={e => setObsPassword(e.target.value)}
-                    placeholder="Senha definida no OBS"
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3.5 py-2.5 pr-10 text-sm text-slate-100 outline-none focus:border-indigo-500 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowObsPassword(!showObsPassword)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 p-1"
-                    title={showObsPassword ? "Ocultar" : "Exibir"}
-                  >
-                    {showObsPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-                <p className="text-[10px] text-slate-500 font-sans">
-                  Deixe vazio caso a autenticação por senha esteja desativada no OBS.
-                </p>
-              </div>
-            </div>
-
-            {/* ADAPTAÇÃO INTELIGENTE POR CENA OBS (AO VIVO & PROGRAMAS) */}
-            <div className="p-4 bg-slate-950/80 rounded-lg border border-slate-800 space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <Radio className="w-4 h-4 text-amber-400" />
-                    <span className="text-xs font-bold text-slate-100 font-mono uppercase tracking-wider">
-                      Detecção de Cena e Adaptação Dinâmica a Transmissões Ao Vivo
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    Se o operador no OBS alternar para uma cena ao vivo externa (ex: culto, transmissão, jornalismo), o sistema congela e espera a volta para a cena Playout.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  id="pauseOnNonPlayoutToggle"
-                  checked={pauseOnNonPlayoutScene}
-                  onChange={e => setPauseOnNonPlayoutScene(e.target.checked)}
-                  className="w-5 h-5 accent-amber-500 rounded cursor-pointer shrink-0"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono">
-                    Nome da Cena Playout no OBS
-                  </label>
-                  <input
-                    type="text"
-                    value={obsPlayoutSceneName}
-                    onChange={e => setObsPlayoutSceneName(e.target.value)}
-                    placeholder="Playout"
-                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3.5 py-2 text-sm text-slate-100 outline-none focus:border-amber-500 font-mono"
-                  />
-                  <p className="text-[10px] text-slate-500 font-sans">
-                    Nome exato da cena no OBS onde o sinal de TV do Playout é exibido (padrão: <strong>Playout</strong>).
-                  </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono">
-                    Como funciona na prática?
-                  </label>
-                  <div className="bg-slate-900/60 p-2.5 rounded border border-slate-800/60 text-[11px] text-slate-300 space-y-1">
-                    <p>
-                      • Ao mudar para qualquer cena diferente de <span className="text-amber-300 font-mono">"{obsPlayoutSceneName || 'Playout'}"</span> (ex: <em>Ao Vivo</em>), o playout entra em pausa automática.
-                    </p>
-                    <p>
-                      • <strong>Exemplo:</strong> Se você programou um Ao Vivo de 1h30 mas ele durou 1h40, a grade espera os 10min excedentes e retoma exatamente no momento em que você cortar para a cena Playout!
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* LIVE OBS STATUS BAR */}
-              <div className="pt-2 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 bg-slate-900/40 p-3 rounded-lg border border-slate-800/60 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-slate-400 font-mono text-[11px]">CENA ATIVA NO OBS:</span>
-                  <span className={`px-2.5 py-0.5 rounded font-mono font-bold text-xs ${
-                    systemStatus?.obsCurrentScene 
-                      ? (systemStatus?.isHeldByObsScene ? "bg-amber-500/20 text-amber-300 border border-amber-500/30" : "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30") 
-                      : "bg-slate-800 text-slate-400"
-                  }`}>
-                    {systemStatus?.obsCurrentScene || "Não detectada"}
-                  </span>
-
-                  {systemStatus?.isHeldByObsScene && (
-                    <span className="px-2 py-0.5 bg-amber-500/20 text-amber-400 border border-amber-500/30 rounded text-[10px] font-bold font-mono animate-pulse">
-                      PAUSADO EM ESPERA DA CENA PLAYOUT
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {systemStatus?.obsConnected && (
-                    <button
-                      type="button"
-                      onClick={handleSwitchToPlayoutScene}
-                      disabled={obsActionLoading}
-                      className="px-3 py-1 bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 rounded text-[11px] font-bold font-mono transition-colors"
-                      title="Muda a cena do OBS para a cena Playout configurada"
-                    >
-                      Cortar para Cena Playout
-                    </button>
-                  )}
-
-                  {systemStatus?.isHeldByObsScene && (
-                    <button
-                      type="button"
-                      onClick={handleOverrideObsHold}
-                      disabled={obsActionLoading}
-                      className="px-3 py-1 bg-amber-600/30 hover:bg-amber-600/50 border border-amber-500/40 text-amber-200 rounded text-[11px] font-bold font-mono transition-colors"
-                      title="Força a retomada do playout sem alterar a cena do OBS"
-                    >
-                      Liberar Espera
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={handleReconnectObs}
-                    disabled={obsActionLoading}
-                    className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-mono flex items-center gap-1 transition-colors"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${obsActionLoading ? 'animate-spin' : ''}`} />
-                    Reconectar
-                  </button>
-                </div>
-              </div>
-
-              {obsActionMessage && (
-                <div className="text-[11px] font-mono text-indigo-400 bg-indigo-950/40 border border-indigo-800/40 px-3 py-1.5 rounded">
-                  {obsActionMessage}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* SECTION 3: APIS & TOKENS DE PROVEDORES */}
+          {/* SECTION 2: APIS & TOKENS DE PROVEDORES */}
           <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-6 shadow-xl space-y-5">
             <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
               <div className="flex items-center space-x-2.5">
@@ -1386,28 +1072,12 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
         </div>
       )}
 
-      {/* TAB CONTENT 5: DIAGNÓSTICO & OBS / LibVLC */}
+      {/* TAB CONTENT 5: DIAGNÓSTICO & LibVLC */}
       {activeTab === "diagnostics" && (
         <div className="space-y-6 animate-fadeIn" id="tab-diagnostics-content">
           
           {/* TELEMETRY CARDS */}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            
-            <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-4 shadow-xl space-y-2">
-              <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-500">OBS WebSocket Status</span>
-              <div className="flex items-center justify-between">
-                {systemStatus?.obsConnected ? (
-                  <span className="text-xs font-bold text-emerald-400 font-mono flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> CONECTADO
-                  </span>
-                ) : (
-                  <span className="text-xs font-bold text-red-400 font-mono flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-red-400"></span> DESCONECTADO
-                  </span>
-                )}
-                <span className="text-[10px] font-mono text-slate-400">Porta {obsPort}</span>
-              </div>
-            </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
 
             <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-4 shadow-xl space-y-2">
               <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-500">Memória RAM do Servidor</span>
@@ -1448,42 +1118,8 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
 
           </div>
 
-          {/* OBS BROWSER SOURCE & VLC INTEGRATION */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            
-            {/* OBS Browser Source */}
-            <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-6 shadow-xl space-y-4">
-              <div className="flex items-center space-x-2 text-indigo-400">
-                <Monitor className="w-4 h-4" />
-                <h4 className="text-xs font-bold uppercase tracking-wider font-mono">OBS Studio • Browser Source URL</h4>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Adicione esta URL no OBS como uma <strong>Fonte de Navegador (Browser Source)</strong> com resolução 1920x1080 para receber todos os grafismos com transparência nativa:
-              </p>
-              
-              <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 flex items-center justify-between gap-2">
-                <code className="text-xs font-mono text-indigo-300 truncate">
-                  {typeof window !== "undefined" ? window.location.origin : "http://localhost:3000"}/?overlay=true
-                </code>
-                <button
-                  type="button"
-                  onClick={() => copyToClipboard(`${typeof window !== "undefined" ? window.location.origin : "http://localhost:3000"}/?overlay=true`, "obs-url")}
-                  className="text-xs text-indigo-400 hover:text-white font-mono font-bold shrink-0 px-2 py-1 bg-slate-900 rounded border border-slate-800"
-                >
-                  {copiedCmd === "obs-url" ? "Copiado!" : "Copiar"}
-                </button>
-              </div>
-
-              <div className="space-y-1.5 text-xs text-slate-400 font-sans border-t border-slate-800/60 pt-3">
-                <span className="font-bold text-slate-300 font-mono text-[10px] uppercase">Parâmetros recomendados para o OBS:</span>
-                <ul className="list-disc list-inside space-y-1 text-[11px] text-slate-400">
-                  <li>Largura: <strong className="text-slate-300 font-mono">1920</strong> | Altura: <strong className="text-slate-300 font-mono">1080</strong></li>
-                  <li>FPS: <strong className="text-slate-300 font-mono">60</strong></li>
-                  <li>Desativar quando invisível: <strong className="text-slate-300 font-mono">Inativo</strong></li>
-                </ul>
-              </div>
-            </div>
-
+          {/* LIBVLC NATIVE PLAYER */}
+          <div className="grid grid-cols-1 gap-6">
             {/* Python LibVLC Native Player */}
             <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-6 shadow-xl space-y-4">
               <div className="flex items-center space-x-2 text-emerald-400">
@@ -1624,7 +1260,7 @@ import os, sys, time, json, urllib.request
         </div>
       )}
 
-      {/* TAB CONTENT 6: OTIMIZAÇÃO VPS BÁSICA & OBS STUDIO */}
+      {/* TAB CONTENT 6: OTIMIZAÇÃO VPS BÁSICA */}
       {activeTab === "vps" && (
         <div className="space-y-6 animate-fadeIn" id="tab-vps-content">
           
@@ -1637,13 +1273,13 @@ import os, sys, time, json, urllib.request
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                    Otimizador para VPS Básica & OBS Studio
+                    Otimizador de Desempenho para VPS & Servidor Local
                     <span className="text-[10px] font-mono uppercase bg-amber-950/80 border border-amber-700/60 text-amber-300 px-2 py-0.5 rounded">
                       1-2 vCPU • 2-4GB RAM
                     </span>
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Configure o FPlayout para operar com consumo ultra-baixo de CPU e memória, permitindo rodar o OBS Studio na mesma máquina sem travamentos.
+                    Configure cache de mídia e intervalo de sincronia para rodar o servidor FPlayout e o codificador FFmpeg com consumo reduzido de CPU e memória.
                   </p>
                 </div>
               </div>
@@ -1804,11 +1440,10 @@ import os, sys, time, json, urllib.request
                 <div className="font-bold text-slate-200 text-sm">VPS Básica (Econômica)</div>
                 <div className="text-[11px] font-mono text-amber-400 mt-0.5">1 a 2 vCPUs • 2GB RAM</div>
                 <ul className="text-xs text-slate-400 mt-3 space-y-1 list-disc list-inside">
-                  <li>Overlays travados em <strong className="text-slate-200">30 FPS</strong></li>
-                  <li>Blur CSS desativado (economiza 50% CPU no CEF)</li>
+                  <li>Modo Eco ativado no painel</li>
                   <li>Sincronia a cada <strong className="text-slate-200">2.5s</strong></li>
                   <li>Cache máx: 2.048 MB (2 GB)</li>
-                  <li>OBS Encoder: <code className="text-amber-400 font-mono">x264 ultrafast</code></li>
+                  <li>Recomendado no FFmpeg: <code className="text-amber-400 font-mono">x264 / 30 FPS</code></li>
                 </ul>
               </button>
 
@@ -1830,11 +1465,10 @@ import os, sys, time, json, urllib.request
                 <div className="font-bold text-slate-200 text-sm">VPS Standard (Equilibrada)</div>
                 <div className="text-[11px] font-mono text-indigo-400 mt-0.5">2 a 4 vCPUs • 4GB RAM</div>
                 <ul className="text-xs text-slate-400 mt-3 space-y-1 list-disc list-inside">
-                  <li>Overlays em <strong className="text-slate-200">30 FPS</strong></li>
-                  <li>Filtros pesados desligados</li>
+                  <li>Modo Eco equilibrado</li>
                   <li>Sincronia a cada <strong className="text-slate-200">2.0s</strong></li>
                   <li>Cache máx: 4.096 MB (4 GB)</li>
-                  <li>OBS Encoder: <code className="text-indigo-400 font-mono">x264 veryfast</code></li>
+                  <li>Recomendado no FFmpeg: <code className="text-indigo-400 font-mono">720p • x264</code></li>
                 </ul>
               </button>
 
@@ -1856,11 +1490,10 @@ import os, sys, time, json, urllib.request
                 <div className="font-bold text-slate-200 text-sm">Servidor Dedicado / PC Físico</div>
                 <div className="text-[11px] font-mono text-emerald-400 mt-0.5">4+ Núcleos • GPU Dedicada</div>
                 <ul className="text-xs text-slate-400 mt-3 space-y-1 list-disc list-inside">
-                  <li>Overlays em <strong className="text-slate-200">60 FPS</strong> nativos</li>
-                  <li>Glassmorphism e blur ativados</li>
+                  <li>Máxima fidelidade de transmissão</li>
                   <li>Sincronia em tempo real (1.0s)</li>
                   <li>Cache máx: 8.192 MB (8 GB)</li>
-                  <li>OBS Encoder: <code className="text-emerald-400 font-mono">NVENC / QSV / x264</code></li>
+                  <li>Recomendado no FFmpeg: <code className="text-emerald-400 font-mono">1080p 60fps • GPU</code></li>
                 </ul>
               </button>
             </div>
@@ -1881,7 +1514,7 @@ import os, sys, time, json, urllib.request
                     Modo VPS Econômico (Eco Mode)
                   </label>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Ativa automaticamente estratégias de baixo consumo no player, overlays e rotas REST para evitar picos de CPU.
+                    Ativa automaticamente estratégias de baixo consumo no player e rotas REST para evitar picos de CPU.
                   </p>
                 </div>
                 <input
@@ -1891,46 +1524,6 @@ import os, sys, time, json, urllib.request
                   onChange={(e) => setVpsEcoMode(e.target.checked)}
                   className="w-5 h-5 accent-amber-500 rounded cursor-pointer shrink-0 mt-1"
                 />
-              </div>
-
-              {/* Switch 2: Disable Blur */}
-              <div className="flex items-start justify-between space-x-4 bg-slate-950/50 p-4 rounded-xl border border-slate-800/80">
-                <div className="space-y-1">
-                  <label htmlFor="vps-blur-toggle" className="text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer">
-                    <Palette className="w-3.5 h-3.5 text-indigo-400" />
-                    Desativar Backdrop Blur nos Overlays
-                  </label>
-                  <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Remove sombras e o efeito <code className="text-indigo-300 font-mono">backdrop-filter: blur()</code>, reduzindo drasticamente o consumo do Chromium CEF no OBS sem placa de vídeo.
-                  </p>
-                </div>
-                <input
-                  id="vps-blur-toggle"
-                  type="checkbox"
-                  checked={vpsDisableOverlaysBlur}
-                  onChange={(e) => setVpsDisableOverlaysBlur(e.target.checked)}
-                  className="w-5 h-5 accent-indigo-500 rounded cursor-pointer shrink-0 mt-1"
-                />
-              </div>
-
-              {/* Select: FPS Limit */}
-              <div className="space-y-1.5 bg-slate-950/50 p-4 rounded-xl border border-slate-800/80">
-                <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                  <Monitor className="w-3.5 h-3.5 text-emerald-400" />
-                  Taxa de Quadros (FPS) do Browser Source
-                </label>
-                <select
-                  value={vpsFpsLimit}
-                  onChange={(e) => setVpsFpsLimit(Number(e.target.value) as any)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono focus:border-indigo-500"
-                >
-                  <option value={24}>24 FPS (Consumo Mínimo de CPU)</option>
-                  <option value={30}>30 FPS (Recomendado para VPS Básica)</option>
-                  <option value={60}>60 FPS (Apenas para Máquinas com GPU)</option>
-                </select>
-                <p className="text-[10px] text-slate-500">
-                  Definir 30 FPS no OBS Browser Source reduz o uso de CPU pela metade em comparação com 60 FPS.
-                </p>
               </div>
 
               {/* Number: Poll Interval */}
@@ -1976,73 +1569,6 @@ import os, sys, time, json, urllib.request
                 <p className="text-[10px] text-slate-500">
                   Evita que a VPS fique sem espaço em disco caso você utilize discos SSD pequenos (ex: 20GB ou 40GB).
                 </p>
-              </div>
-            </div>
-          </div>
-
-          {/* SCRIPT SHELL DE INSTALAÇÃO DO OBS STUDIO HEADLESS EM LINUX */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
-              <div>
-                <h4 className="text-xs font-mono uppercase tracking-wider text-slate-300 font-bold flex items-center gap-2">
-                  <Terminal className="w-4 h-4 text-emerald-400" />
-                  Script de Instalação Headless OBS Studio no Linux (Ubuntu / Debian)
-                </h4>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Execute este script no terminal da sua VPS para configurar tela virtual (Xvfb), áudio virtual e OBS Studio rodando em segundo plano.
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const res = await fetch("/api/vps/obs-script");
-                      const text = await res.text();
-                      await navigator.clipboard.writeText(text);
-                      setCopiedScript(true);
-                      setTimeout(() => setCopiedScript(false), 2000);
-                    } catch (_) {}
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-mono text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-md"
-                >
-                  {copiedScript ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedScript ? "Script Copiado!" : "Copiar Script .sh"}</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-[11px] font-mono text-slate-400">
-                Comando rápido de 1 linha para baixar e rodar na sua VPS:
-              </div>
-              <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 flex items-center justify-between font-mono text-xs text-amber-400 select-all overflow-x-auto">
-                <code>curl -sSL {typeof window !== "undefined" ? window.location.origin : "http://localhost:3000"}/api/vps/obs-script | bash</code>
-              </div>
-            </div>
-
-            <div className="bg-slate-950/60 p-4 rounded-xl border border-slate-800/80 space-y-3">
-              <div className="text-xs font-bold text-slate-200">
-                Checklist de Parâmetros do OBS Studio para VPS Básica (Sem GPU):
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs font-mono">
-                <div className="bg-slate-900 p-2.5 rounded border border-slate-800">
-                  <span className="text-slate-500 block text-[10px]">ENCODER DE VÍDEO</span>
-                  <span className="text-emerald-400 font-bold">x264 (Software)</span>
-                </div>
-                <div className="bg-slate-900 p-2.5 rounded border border-slate-800">
-                  <span className="text-slate-500 block text-[10px]">PRESET DE CPU</span>
-                  <span className="text-amber-400 font-bold">ultrafast</span>
-                </div>
-                <div className="bg-slate-900 p-2.5 rounded border border-slate-800">
-                  <span className="text-slate-500 block text-[10px]">RESOLUÇÃO / FPS</span>
-                  <span className="text-blue-400 font-bold">1280x720 @ 30 FPS</span>
-                </div>
-                <div className="bg-slate-900 p-2.5 rounded border border-slate-800">
-                  <span className="text-slate-500 block text-[10px]">TAXA DE BITS (BITRATE)</span>
-                  <span className="text-indigo-400 font-bold">2500 - 3500 Kbps</span>
-                </div>
               </div>
             </div>
           </div>

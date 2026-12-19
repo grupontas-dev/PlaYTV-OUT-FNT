@@ -18,9 +18,6 @@ import {
   ExternalLink,
   Tv,
   Zap,
-  Eye,
-  EyeOff,
-  RefreshCw,
   Sliders,
   History
 } from "lucide-react";
@@ -38,7 +35,7 @@ import EncoderSettingsPanel from "./EncoderSettingsPanel.js";
 
 interface DvrMarker {
   id: string;
-  kind: "program" | "break" | "obs_live";
+  kind: "program" | "break";
   title: string;
   timestamp: number;
   isoDate: string;
@@ -93,8 +90,6 @@ interface LiveStatusResponse {
     preset: "360p" | "480p" | "720p" | "1080p" | "custom";
     width?: number;
     height?: number;
-    programMode: "auto" | "playout" | "obs_live";
-    activeSource: "playout" | "obs_live";
     hlsReady: boolean;
     startedAt: number | null;
     uptimeSeconds: number;
@@ -103,19 +98,6 @@ interface LiveStatusResponse {
     bitrate: string;
     speed: string;
     activeCodec?: string;
-    lastError: string | null;
-  };
-  ingest: {
-    enabled: boolean;
-    listening: boolean;
-    port: number;
-    serverUrl: string;
-    streamKey: string;
-    autoTakeover: boolean;
-    connected: boolean;
-    connectedAt: number | null;
-    uptimeSeconds: number;
-    bitrateKbps: number;
     lastError: string | null;
   };
   rtmp: {
@@ -136,9 +118,6 @@ interface LiveStatusResponse {
   urls: {
     hlsUrl: string;
     livePage: string;
-    webFeed: string;
-    cleanFeed: string;
-    overlaysOnly: string;
     httpStream: string;
   };
 }
@@ -182,9 +161,6 @@ export default function Dashboard({
   const [isMuted, setIsMuted] = useState(true);
   const [showEncoderPanel, setShowEncoderPanel] = useState(false);
   const hlsPlayerRef = useRef<LiveHlsPlayerHandle | null>(null);
-
-  // OBS RTMP Ingest UI state
-  const [showStreamKey, setShowStreamKey] = useState(false);
 
   // External RTMP relay form
   const [rtmpUrl, setRtmpUrl] = useState("");
@@ -231,8 +207,7 @@ export default function Dashboard({
   const isPlaying = Boolean(nowPlaying?.isPlaying);
   const emergencyActive = Boolean(nowPlaying?.emergencyActive);
 
-  const isObsOnAir = liveStatus?.broadcast.activeSource === "obs_live";
-  const broadcastActive = Boolean(liveStatus?.broadcast.active || isObsOnAir);
+  const broadcastActive = Boolean(liveStatus?.broadcast.active);
   const hlsAvailable = Boolean(liveStatus?.broadcast.hlsReady);
   const streamGeneration = Number(liveStatus?.generation || 1);
   const dvrMarkers = liveStatus?.dvrMarkers || [];
@@ -338,9 +313,6 @@ export default function Dashboard({
   const urls = liveStatus?.urls || {
     hlsUrl: `${fallbackOrigin}/live/hls/stream.m3u8`,
     livePage: `${fallbackOrigin}/live`,
-    webFeed: `${fallbackOrigin}/?overlay=true&video=true&muted=false`,
-    cleanFeed: `${fallbackOrigin}/?overlay=true&video=true&clean=true&muted=false`,
-    overlaysOnly: `${fallbackOrigin}/?overlay=true`,
     httpStream: `${fallbackOrigin}/api/live/stream`
   };
 
@@ -383,30 +355,6 @@ export default function Dashboard({
         </div>
       )}
 
-      {nowPlaying?.isHeldByObsScene && (
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg bg-[#13161B] border border-amber-500/40 text-sm">
-          <span className="text-amber-200">
-            Playout em espera pela cena do OBS ({nowPlaying.currentObsScene || "outra cena"}).
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => runControl("obs-scene", "/api/obs/set-scene", { sceneName: "Playout" })}
-              className="px-3 py-1.5 rounded-md bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer"
-            >
-              Cena Playout
-            </button>
-            <button
-              type="button"
-              onClick={() => runControl("obs-override", "/api/obs/override-hold")}
-              className="px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer"
-            >
-              Liberar agora
-            </button>
-          </div>
-        </div>
-      )}
-
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* LEFT COLUMN */}
         <div className="xl:col-span-7 space-y-5 min-w-0">
@@ -416,9 +364,7 @@ export default function Dashboard({
               <div className="flex items-center gap-2 min-w-0">
                 <Tv className="w-4 h-4 text-slate-400 shrink-0" />
                 <span className="text-sm font-medium text-slate-100 truncate">
-                  {isObsOnAir
-                    ? "Ao vivo · OBS Studio"
-                    : activeItem?.title || "Monitor da Web TV"}
+                  {activeItem?.title || "Monitor da Web TV"}
                 </span>
               </div>
               <div className="text-xs font-mono text-slate-400 tabular-nums shrink-0 whitespace-nowrap">
@@ -449,92 +395,70 @@ export default function Dashboard({
               }
             />
 
-            {!isObsOnAir && (
-              <div className="h-1 bg-[#252A33] w-full">
-                <div
-                  className="h-full bg-rose-600 transition-all duration-500"
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
-            )}
+            <div className="h-1 bg-[#252A33] w-full">
+              <div
+                className="h-full bg-rose-600 transition-all duration-500"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
 
             <div className="p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span className="font-medium text-slate-200">
-                  {isObsOnAir
-                    ? "OBS Studio ao vivo"
-                    : isBreakActive
-                      ? "Intervalo comercial"
-                      : "Playout único sincronizado"}
+                  {isBreakActive ? "Intervalo comercial" : "Playout único sincronizado"}
                   {liveStatus?.overlaysBurnedIn ? " · Overlays integrados no vídeo" : ""}
                 </span>
                 <span className="font-mono tabular-nums">
-                  {isObsOnAir
-                    ? formatTime(liveStatus?.ingest.uptimeSeconds || 0)
-                    : `${formatTime(elapsedSeconds)} / ${formatTime(totalDuration)}`}
+                  {`${formatTime(elapsedSeconds)} / ${formatTime(totalDuration)}`}
                 </span>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {isObsOnAir ? (
-                  <button
-                    type="button"
-                    onClick={() => runControl("mode-playout", "/api/live/mode", { mode: "playout" })}
-                    disabled={busyAction !== null}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    <Tv className="w-3.5 h-3.5" />
-                    <span>Voltar para o Playout</span>
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => runControl("playpause", "/api/controls/play-pause")}
-                      disabled={busyAction !== null}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                      <span>{isPlaying ? "Pausar" : "Retomar"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSeek(elapsedSeconds - 10)}
-                      disabled={busyAction !== null || !activeItem}
-                      className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>-10s</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSeek(elapsedSeconds + 10)}
-                      disabled={busyAction !== null || !activeItem}
-                      className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      <RotateCw className="w-3.5 h-3.5" />
-                      <span>+10s</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => runControl("skip", "/api/controls/skip")}
-                      disabled={busyAction !== null}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      <SkipForward className="w-3.5 h-3.5" />
-                      <span>Pular</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => runControl("break", "/api/controls/trigger-break")}
-                      disabled={busyAction !== null}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      <Zap className="w-3.5 h-3.5" />
-                      <span>Intervalo</span>
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  onClick={() => runControl("playpause", "/api/controls/play-pause")}
+                  disabled={busyAction !== null}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  <span>{isPlaying ? "Pausar" : "Retomar"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSeek(elapsedSeconds - 10)}
+                  disabled={busyAction !== null || !activeItem}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>-10s</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSeek(elapsedSeconds + 10)}
+                  disabled={busyAction !== null || !activeItem}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span>+10s</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runControl("skip", "/api/controls/skip")}
+                  disabled={busyAction !== null}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <SkipForward className="w-3.5 h-3.5" />
+                  <span>Pular</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runControl("break", "/api/controls/trigger-break")}
+                  disabled={busyAction !== null}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>Intervalo</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => runControl("emergency", "/api/controls/toggle-emergency")}
@@ -565,7 +489,7 @@ export default function Dashboard({
             </div>
             {dvrMarkers.length === 0 ? (
               <p className="text-xs text-slate-500">
-                Os marcadores aparecem automaticamente no início de cada filme, intervalo ou entrada ao vivo.
+                Os marcadores aparecem automaticamente no início de cada filme ou intervalo comercial.
               </p>
             ) : (
               <div className="flex flex-wrap gap-2">
@@ -575,12 +499,7 @@ export default function Dashboard({
                     minute: "2-digit",
                     second: "2-digit"
                   });
-                  const label =
-                    marker.kind === "break"
-                      ? "Intervalo"
-                      : marker.kind === "obs_live"
-                        ? "OBS"
-                        : "Filme";
+                  const label = marker.kind === "break" ? "Intervalo" : "Filme";
                   return (
                     <button
                       key={marker.id}
@@ -594,9 +513,7 @@ export default function Dashboard({
                         className={
                           marker.kind === "break"
                             ? "text-amber-400 mr-1"
-                            : marker.kind === "obs_live"
-                              ? "text-rose-400 mr-1"
-                              : "text-emerald-400 mr-1"
+                            : "text-emerald-400 mr-1"
                         }
                       >
                         {label}:
@@ -700,130 +617,7 @@ export default function Dashboard({
 
         {/* RIGHT COLUMN */}
         <div className="xl:col-span-5 space-y-5 min-w-0">
-          {/* 1. OBS Studio RTMP Ingest */}
-          <section className="bg-[#13161B] border border-[#252A33] rounded-xl p-4 space-y-3.5">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-100">
-                  Entrada ao vivo (OBS Studio)
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  {liveStatus?.ingest.connected
-                    ? `Conectado · ${liveStatus.ingest.bitrateKbps} kbps`
-                    : liveStatus?.ingest.enabled
-                      ? `Aguardando sinal na porta ${liveStatus.ingest.port}`
-                      : "Desativada"}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  runControl("ingest-toggle", "/api/live/ingest/config", {
-                    enabled: !(liveStatus?.ingest.enabled ?? true)
-                  })
-                }
-                disabled={busyAction === "ingest-toggle"}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
-                  liveStatus?.ingest.enabled
-                    ? "bg-[#1B1F26] text-slate-200 hover:bg-[#252A33]"
-                    : "bg-rose-600 text-white hover:bg-rose-500"
-                }`}
-              >
-                {liveStatus?.ingest.enabled ? "Desativar" : "Ativar"}
-              </button>
-            </div>
-
-            {liveStatus?.ingest.lastError && (
-              <p className="text-xs text-rose-400">{liveStatus.ingest.lastError}</p>
-            )}
-
-            <div className="space-y-2.5">
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={liveStatus?.ingest.serverUrl || ""}
-                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#0D0F12] border border-[#252A33] text-xs font-mono text-slate-200"
-                />
-                <button
-                  type="button"
-                  onClick={() => copyText("rtmp-server", liveStatus?.ingest.serverUrl || "")}
-                  className="px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 cursor-pointer shrink-0"
-                  title="Copiar servidor RTMP"
-                >
-                  {copiedKey === "rtmp-server" ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-                </button>
-              </div>
-
-              <div className="flex gap-2">
-                <input
-                  type={showStreamKey ? "text" : "password"}
-                  readOnly
-                  value={liveStatus?.ingest.streamKey || ""}
-                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#0D0F12] border border-[#252A33] text-xs font-mono text-slate-200"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowStreamKey((v) => !v)}
-                  className="px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 cursor-pointer shrink-0"
-                  title={showStreamKey ? "Ocultar chave" : "Mostrar chave"}
-                >
-                  {showStreamKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => copyText("rtmp-key", liveStatus?.ingest.streamKey || "")}
-                  className="px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 cursor-pointer shrink-0"
-                  title="Copiar chave RTMP"
-                >
-                  {copiedKey === "rtmp-key" ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => runControl("regen-key", "/api/live/ingest/regenerate-key")}
-                  disabled={busyAction === "regen-key"}
-                  className="px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 cursor-pointer shrink-0 disabled:opacity-50"
-                  title="Gerar nova chave"
-                >
-                  <RefreshCw className={`w-4 h-4 ${busyAction === "regen-key" ? "animate-spin" : ""}`} />
-                </button>
-              </div>
-            </div>
-
-            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={Boolean(liveStatus?.ingest.autoTakeover)}
-                onChange={(e) =>
-                  runControl("ingest-auto", "/api/live/ingest/config", {
-                    autoTakeover: e.target.checked
-                  })
-                }
-                className="accent-rose-600"
-              />
-              <span>Assumir ao vivo automaticamente quando conectar</span>
-            </label>
-
-            {liveStatus?.ingest.connected && (
-              <button
-                type="button"
-                onClick={() =>
-                  runControl("mode-switch", "/api/live/mode", {
-                    mode: isObsOnAir ? "playout" : "obs_live"
-                  })
-                }
-                className={`w-full px-3 py-2 rounded-lg text-xs font-medium cursor-pointer ${
-                  isObsOnAir
-                    ? "bg-[#1B1F26] hover:bg-[#252A33] text-slate-100"
-                    : "bg-rose-600 hover:bg-rose-500 text-white"
-                }`}
-              >
-                {isObsOnAir ? "Voltar para o Playout" : "Colocar OBS no ar agora"}
-              </button>
-            )}
-          </section>
-
-          {/* 2. Autonomous Web TV Output + FFmpeg Encoder Controls */}
+          {/* Autonomous Web TV Output + FFmpeg Encoder Controls */}
           <section className="bg-[#13161B] border border-[#252A33] rounded-xl p-4 space-y-3.5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">

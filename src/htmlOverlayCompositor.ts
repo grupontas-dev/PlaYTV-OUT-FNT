@@ -572,7 +572,7 @@ export class HtmlOverlayCompositor {
       if (!this.running) return;
       const intervalMs = Math.max(15, Math.floor(1000 / this.targetFps));
       const elapsed = Date.now() - t0;
-      const delay = Math.max(1, intervalMs - elapsed);
+      const delay = Math.max(4, intervalMs - elapsed);
       this.loopTimer = setTimeout(() => {
         void tick();
       }, delay);

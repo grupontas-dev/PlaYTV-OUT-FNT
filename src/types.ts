@@ -82,10 +82,6 @@ export interface PlayoutConfig {
   operatorName?: string;
   operatorPin?: string;
   noRepeatIntervalMinutes: number;
-  obsHost: string;
-  obsPort: number;
-  obsPassword: string;
-  obsEnabled: boolean;
   playoutMode: "continuous" | "paused";
   emergencyActive: boolean;
   emergencyText: string;
@@ -99,18 +95,14 @@ export interface PlayoutConfig {
   showAutoWatermark?: boolean;   // Logotipo de Marca d'água automática (FPlayout TV)
   showAutoLowerThird?: boolean;  // Nome do programa no canto inferior (No Ar / A Seguir)
   showAutoRatingBadge?: boolean; // Classificação Indicativa de faixa etária baseada no TMDB
-  obsPlayoutSceneName?: string;  // Nome da cena de exibição no OBS (padrão: "Playout")
-  pauseOnNonPlayoutScene?: boolean; // Pausar/esperar automaticamente se o OBS estiver em outra cena (ex: Ao Vivo)
 
-  // Otimização para VPS Básica & OBS Studio
+  // Otimização de Recursos & Servidor (VPS)
   vpsEcoMode?: boolean; // Modo econômico de baixo consumo de CPU/RAM para VPS básica (1-2 vCPU, 2-4GB RAM)
-  vpsFpsLimit?: 24 | 30 | 60; // Limite de FPS dos Overlays no Browser Source (30 FPS economiza 50% CPU do CEF)
   vpsPollIntervalMs?: number; // Intervalo de sincronização da interface (ms, padrão 2000ms para poupar CPU)
   vpsMaxCacheMB?: number; // Limite máximo de cache em disco local (padrão 3072 MB = 3GB)
-  vpsDisableOverlaysBlur?: boolean; // Desativa backdrop-filter blur nos grafismos do OBS para não sobrecarregar CPU sem GPU
   vpsHardwareProfile?: "vps_basic" | "vps_standard" | "dedicated"; // Perfil rápido de hardware
 
-  // Web TV Autônoma, Codificador FFmpeg & Entrada RTMP (OBS Studio)
+  // Web TV Autônoma, Codificador FFmpeg & Retransmissão RTMP
   webTvAutoBroadcast?: boolean;
   webTvPreset?: "360p" | "480p" | "720p" | "1080p" | "custom";
   webTvWidth?: number;
@@ -121,10 +113,6 @@ export interface PlayoutConfig {
   webTvKeyintSeconds?: 1 | 2 | 3 | 4;
   encoderHardware?: "auto" | "cpu" | "nvenc" | "qsv" | "amf" | "vaapi" | "videotoolbox";
   encoderPreset?: "ultrafast" | "veryfast" | "fast" | "medium";
-  rtmpIngestEnabled?: boolean;
-  rtmpIngestPort?: number;
-  rtmpIngestKey?: string;
-  rtmpAutoTakeover?: boolean;
   rtmpPushUrl?: string;
   rtmpPushPreset?: "480p" | "720p" | "1080p";
   autoBroadcastOnBoot?: boolean;
@@ -150,12 +138,6 @@ export interface NowPlayingState {
   emergencyText: string;
   
   serverTime: number;
-
-  // OBS Studio Live Scene Integration
-  currentObsScene?: string;
-  isHeldByObsScene?: boolean;
-  obsHoldReason?: string;
-  isObsConnected?: boolean;
 
   // Real-time chapter and segment tracking
   currentScheduleItemId?: string;
