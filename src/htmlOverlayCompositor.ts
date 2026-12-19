@@ -144,7 +144,7 @@ export class HtmlOverlayCompositor {
   private port = 3000;
   private width = 1280;
   private height = 720;
-  private targetFps = 8;
+  private targetFps = 60;
   private actualFps = 0;
   private frameCounter = 0;
   private lastFpsTick = Date.now();
@@ -189,11 +189,13 @@ export class HtmlOverlayCompositor {
     };
   }
 
-  public async start(port: number, width: number, height: number, targetFps = 8): Promise<boolean> {
+  public async start(port: number, width: number, height: number, targetFps = 60): Promise<boolean> {
     this.port = port;
     this.width = Math.max(320, Math.min(1920, Math.round(width)));
     this.height = Math.max(180, Math.min(1080, Math.round(height)));
-    this.targetFps = Math.max(2, Math.min(30, Math.round(targetFps)));
+    const nextFps = Math.max(2, Math.min(60, Math.round(targetFps)));
+    const fpsChanged = nextFps !== this.targetFps;
+    this.targetFps = nextFps;
 
     if (!this.browserInfo) {
       this.lastError = "Nenhum navegador Chrome, Edge ou Chromium encontrado no sistema.";
@@ -203,6 +205,7 @@ export class HtmlOverlayCompositor {
 
     if (this.isActive()) {
       await this.resize(this.width, this.height);
+      if (fpsChanged) this.startCaptureLoop();
       return true;
     }
 
@@ -337,7 +340,7 @@ export class HtmlOverlayCompositor {
   public async stop() {
     this.running = false;
     if (this.loopTimer) {
-      clearInterval(this.loopTimer);
+      clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
     if (this.restartTimer) {
@@ -545,7 +548,8 @@ export class HtmlOverlayCompositor {
     try {
       const shot = await this.sendCdp("Page.captureScreenshot", {
         format: "png",
-        fromSurface: true
+        fromSurface: true,
+        optimizeForSpeed: true
       });
       if (shot?.data) {
         const buf = Buffer.from(shot.data, "base64");
@@ -558,13 +562,24 @@ export class HtmlOverlayCompositor {
 
   private startCaptureLoop() {
     if (this.loopTimer) {
-      clearInterval(this.loopTimer);
+      clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
-    const intervalMs = Math.max(16, Math.round(1000 / this.targetFps));
-    this.loopTimer = setInterval(() => {
-      void this.captureOneFrame();
-    }, intervalMs);
+    const tick = async () => {
+      if (!this.running) return;
+      const t0 = Date.now();
+      await this.captureOneFrame();
+      if (!this.running) return;
+      const intervalMs = Math.max(15, Math.floor(1000 / this.targetFps));
+      const elapsed = Date.now() - t0;
+      const delay = Math.max(1, intervalMs - elapsed);
+      this.loopTimer = setTimeout(() => {
+        void tick();
+      }, delay);
+    };
+    this.loopTimer = setTimeout(() => {
+      void tick();
+    }, 16);
   }
 
   private async captureOneFrame() {
@@ -573,7 +588,7 @@ export class HtmlOverlayCompositor {
     try {
       const shot = await this.sendCdp(
         "Page.captureScreenshot",
-        { format: "png", fromSurface: true },
+        { format: "png", fromSurface: true, optimizeForSpeed: true },
         4000
       );
       if (shot?.data) {

@@ -44,6 +44,7 @@ export interface BroadcastEngineDeps {
   uploadsDir: string;
   overlayMediaDir: string;
   injectCachedUrls: (state: any) => any;
+  onProducerEarlyEof?: (sourceKey: string) => boolean;
 }
 
 interface BurnInOverlaySpec {
@@ -86,6 +87,37 @@ export class BroadcastEngine {
   private generation = 1;
   private lastRestartDurationMs = 0;
   private lastRestartAt: number | null = null;
+  private streamEpochMs = Date.now();
+  private warmedSourceKeys = new Set<string>();
+  private preloadStatus: {
+    nextSourceKey: string;
+    nextTitle: string;
+    warmed: boolean;
+    standbyReady: boolean;
+    remainingSeconds: number | null;
+  } = {
+    nextSourceKey: "",
+    nextTitle: "",
+    warmed: false,
+    standbyReady: false,
+    remainingSeconds: null,
+  };
+  private standbyProducer: {
+    sourceKey: string;
+    overlaySignature: string;
+    useChromiumPipe: boolean;
+    activeCodec: string;
+    seekSeconds: number;
+    title: string;
+    proc: ReturnType<typeof spawn>;
+    chunks: Buffer[];
+    queuedBytes: number;
+    ready: boolean;
+    pipeTimer: NodeJS.Timeout | null;
+    stderrHistory: string[];
+    tsState: { tsRemainder: Buffer };
+    spawnedAt: number;
+  } | null = null;
 
   private broadcastState = {
     active: true,
@@ -268,10 +300,10 @@ export class BroadcastEngine {
     if (!hw.ffmpegAvailable || !this.overlayCompositor.isAvailable()) return;
     setTimeout(() => {
       void this.overlayCompositor
-        .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, 8)
+        .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, 60)
         .then((ok) => {
           if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
-            this.pushEngineLog(`Compositor HTML/CDP ativo (${this.broadcastState.width}x${this.broadcastState.height} @ 8fps -> FFmpeg ${this.broadcastState.targetFps}fps).`);
+            this.pushEngineLog(`Compositor HTML/CDP ativo (${this.broadcastState.width}x${this.broadcastState.height} @ 60fps -> FFmpeg ${this.broadcastState.targetFps}fps).`);
             this.spawnPlayoutProducer();
           }
         });
@@ -338,6 +370,7 @@ export class BroadcastEngine {
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals = [];
     void this.overlayCompositor.stop();
+    this.killStandbyProducer();
     this.killPlayoutProducer();
     this.killHlsMuxer();
     this.killRtmpProcess();
@@ -365,6 +398,14 @@ export class BroadcastEngine {
 
   public refreshProducerNow() {
     if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+      this.spawnPlayoutProducer();
+    }
+  }
+
+  public notifyPlayoutTransition() {
+    if (!this.broadcastState.active || this.broadcastState.activeSource !== "playout") return;
+    const source = this.getActiveMediaInputForFfmpeg();
+    if (source.sourceKey !== this.broadcastState.currentSourceKey || !this.broadcastState.playoutProc) {
       this.spawnPlayoutProducer();
     }
   }
@@ -616,7 +657,10 @@ export class BroadcastEngine {
     }
   }
 
-  private getActiveMediaInputForFfmpeg(): {
+  private resolveMediaItemForFfmpeg(
+    activeItem: { id?: string; title?: string; url?: string } | null | undefined,
+    seekSeconds: number
+  ): {
     input: string | null;
     isLocal: boolean;
     seekSeconds: number;
@@ -624,19 +668,6 @@ export class BroadcastEngine {
     sourceKey: string;
     isEmergency: boolean;
   } {
-    const injected = this.deps.injectCachedUrls(this.deps.db.getNowPlaying());
-    if (injected.emergencyActive) {
-      return {
-        input: null,
-        isLocal: false,
-        seekSeconds: 0,
-        title: "Sinal de espera",
-        sourceKey: "emergency",
-        isEmergency: true,
-      };
-    }
-
-    const activeItem = injected.isBreakActive ? injected.currentBreakAsset : injected.currentContent;
     if (!activeItem || !activeItem.url) {
       return {
         input: null,
@@ -648,10 +679,6 @@ export class BroadcastEngine {
       };
     }
 
-    const seekSeconds = Math.max(
-      0,
-      Math.floor(injected.isBreakActive ? injected.breakElapsedSeconds || 0 : injected.elapsedSeconds || 0)
-    );
     const rawUrl = activeItem.url.trim();
     let localPath: string | null = null;
 
@@ -679,9 +706,9 @@ export class BroadcastEngine {
       return {
         input: localPath,
         isLocal: true,
-        seekSeconds,
+        seekSeconds: Math.max(0, Math.floor(seekSeconds)),
         title: activeItem.title || "Sem título",
-        sourceKey: `local:${activeItem.id}:${localPath}`,
+        sourceKey: `local:${activeItem.id || "item"}:${localPath}`,
         isEmergency: false,
       };
     }
@@ -693,9 +720,9 @@ export class BroadcastEngine {
       return {
         input: resolvedUrl,
         isLocal: false,
-        seekSeconds,
+        seekSeconds: Math.max(0, Math.floor(seekSeconds)),
         title: activeItem.title || "Sem título",
-        sourceKey: `url:${activeItem.id}:${resolvedUrl}`,
+        sourceKey: `url:${activeItem.id || "item"}:${resolvedUrl}`,
         isEmergency: false,
       };
     }
@@ -708,6 +735,103 @@ export class BroadcastEngine {
       sourceKey: "idle",
       isEmergency: false,
     };
+  }
+
+  private getActiveMediaInputForFfmpeg(): {
+    input: string | null;
+    isLocal: boolean;
+    seekSeconds: number;
+    title: string;
+    sourceKey: string;
+    isEmergency: boolean;
+  } {
+    const injected = this.deps.injectCachedUrls(this.deps.db.getNowPlaying());
+    if (injected.emergencyActive) {
+      return {
+        input: null,
+        isLocal: false,
+        seekSeconds: 0,
+        title: "Sinal de espera",
+        sourceKey: "emergency",
+        isEmergency: true,
+      };
+    }
+
+    const activeItem = injected.isBreakActive ? injected.currentBreakAsset : injected.currentContent;
+    const seekSeconds = injected.isBreakActive ? injected.breakElapsedSeconds || 0 : injected.elapsedSeconds || 0;
+    return this.resolveMediaItemForFfmpeg(activeItem, seekSeconds);
+  }
+
+  private getUpcomingMediaInputForFfmpeg(): {
+    source: {
+      input: string | null;
+      isLocal: boolean;
+      seekSeconds: number;
+      title: string;
+      sourceKey: string;
+      isEmergency: boolean;
+    } | null;
+    remainingSeconds: number | null;
+  } {
+    const injected = this.deps.injectCachedUrls(this.deps.db.getNowPlaying());
+    if (injected.emergencyActive) {
+      return { source: null, remainingSeconds: null };
+    }
+
+    if (injected.isBreakActive && injected.currentBreakAsset) {
+      const dur = Number(injected.currentBreakAsset.duration || 0);
+      const elapsed = Number(injected.breakElapsedSeconds || 0);
+      const remaining = dur > 0 ? Math.max(0, dur - elapsed) : null;
+
+      if (Array.isArray(injected.breakQueue) && injected.breakQueue.length > 0) {
+        return {
+          source: this.resolveMediaItemForFfmpeg(injected.breakQueue[0], 0),
+          remainingSeconds: remaining,
+        };
+      }
+      if (injected.currentContent && !String(injected.currentContent.id || "").startsWith("c-break-")) {
+        return {
+          source: this.resolveMediaItemForFfmpeg(injected.currentContent, Number(injected.elapsedSeconds || 0)),
+          remainingSeconds: remaining,
+        };
+      }
+      if (injected.nextContent) {
+        const schedules = this.deps.db.getSchedules();
+        const curIdx = injected.currentScheduleItemId
+          ? schedules.findIndex((s) => s.id === injected.currentScheduleItemId)
+          : -1;
+        const nextSched = curIdx >= 0 && schedules.length > 0 ? schedules[(curIdx + 1) % schedules.length] : null;
+        return {
+          source: this.resolveMediaItemForFfmpeg(injected.nextContent, nextSched?.segmentStart || 0),
+          remainingSeconds: remaining,
+        };
+      }
+      return { source: null, remainingSeconds: remaining };
+    }
+
+    if (injected.currentContent) {
+      const endSec =
+        injected.currentSegmentEnd !== undefined
+          ? Number(injected.currentSegmentEnd)
+          : Number(injected.currentContent.duration || 0);
+      const elapsed = Number(injected.elapsedSeconds || 0);
+      const remaining = endSec > 0 ? Math.max(0, endSec - elapsed) : null;
+
+      if (injected.nextContent) {
+        const schedules = this.deps.db.getSchedules();
+        const curIdx = injected.currentScheduleItemId
+          ? schedules.findIndex((s) => s.id === injected.currentScheduleItemId)
+          : -1;
+        const nextSched = curIdx >= 0 && schedules.length > 0 ? schedules[(curIdx + 1) % schedules.length] : null;
+        return {
+          source: this.resolveMediaItemForFfmpeg(injected.nextContent, nextSched?.segmentStart || 0),
+          remainingSeconds: remaining,
+        };
+      }
+      return { source: null, remainingSeconds: remaining };
+    }
+
+    return { source: null, remainingSeconds: null };
   }
 
   private buildLiveOverlayFilters(height: number, isSlate: boolean, skipAlert = false): string[] {
@@ -933,16 +1057,42 @@ export class BroadcastEngine {
     }
   }
 
+  /**
+   * Aspect Ratio rules:
+   * - Normalize non-square SAR first so `a` (iw/ih) equals DAR.
+   * - Ultrawide / 21:9 (a > ultraWideThreshold): zoom to fullscreen height (`scale=-2:height`) and center-crop horizontally to width x height.
+   * - 4:3 and <= 16:9: preserve original proportions with clean pad/pillarbox.
+   */
+  private buildAspectRatioFilterChain(width: number, height: number): string[] {
+    const targetRatio = (width / Math.max(1, height)).toFixed(4);
+    const ultraWideThreshold = Math.max(1.9, (width / Math.max(1, height)) * 1.07).toFixed(4);
+    return [
+      "scale=w='trunc(iw*sar/2)*2':h=ih",
+      "setsar=1",
+      `scale=w='if(gt(a,${ultraWideThreshold}),-2,if(gt(a,${targetRatio}),${width},-2))':h='if(gt(a,${ultraWideThreshold}),${height},if(gt(a,${targetRatio}),-2,${height}))'`,
+      `crop=w='min(iw,${width})':h='min(ih,${height})':x='(iw-min(iw,${width}))/2':y='(ih-min(ih,${height}))/2'`,
+      `pad=${width}:${height}:(${width}-iw)/2:(${height}-ih)/2`,
+      "setsar=1",
+    ];
+  }
+
+  private getStreamOffsetSeconds(extraSeconds = 0): number {
+    return Number(Math.max(0, (Date.now() - this.streamEpochMs) / 1000 + extraSeconds).toFixed(3));
+  }
+
   private buildPlayoutProducerArgs(
     source: { input: string | null; isLocal: boolean; seekSeconds: number },
     burnOverlays: BurnInOverlaySpec[],
-    useChromiumPipe: boolean
+    useChromiumPipe: boolean,
+    outputTsOffsetSec = 0
   ): { args: string[]; activeCodec: string } {
     const width = this.broadcastState.width;
     const height = this.broadcastState.height;
     const targetFps = this.broadcastState.targetFps;
     const bitrateKbps = this.broadcastState.bitrateKbps;
     const isSlate = !source.input;
+    const aspectChainParts = this.buildAspectRatioFilterChain(width, height);
+    const aspectChain = aspectChainParts.join(",");
 
     const encoderSpec = buildVideoEncoderSpec({
       hardware: this.broadcastState.hardware,
@@ -1034,9 +1184,7 @@ export class BroadcastEngine {
 
       const filterParts: string[] = [];
       if (source.input || usingSlateImage) {
-        filterParts.push(
-          `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1[base0]`
-        );
+        filterParts.push(`[0:v]${aspectChain}[base0]`);
       } else if (drawtextFilters.length > 0) {
         filterParts.push(`[0:v]setsar=1,${drawtextFilters.join(",")}[base0]`);
       } else {
@@ -1074,9 +1222,7 @@ export class BroadcastEngine {
       if (burnOverlays.length > 0) {
         const filterParts: string[] = [];
         if (source.input) {
-          filterParts.push(
-            `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1[base0]`
-          );
+          filterParts.push(`[0:v]${aspectChain}[base0]`);
         } else {
           filterParts.push(`[0:v]setsar=1[base0]`);
         }
@@ -1121,9 +1267,7 @@ export class BroadcastEngine {
         if (source.input) {
           args.push("-map", "0:v:0", "-map", "0:a:m:language:por?", "-map", "0:a:0?");
           const vfChain = [
-            `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
-            `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
-            "setsar=1",
+            ...aspectChainParts,
             ...drawtextFilters,
             encoderSpec.postFilterSuffix.replace(/^,/, ""),
           ].filter(Boolean).join(",");
@@ -1149,6 +1293,11 @@ export class BroadcastEngine {
       "44100",
       "-ac",
       "2",
+      "-muxdelay",
+      "0",
+      "-muxpreload",
+      "0",
+      ...(outputTsOffsetSec > 0 ? ["-output_ts_offset", String(outputTsOffsetSec)] : []),
       "-flush_packets",
       "1",
       "-mpegts_flags",
@@ -1192,6 +1341,17 @@ export class BroadcastEngine {
         timer.unref?.();
       }
     } catch {}
+  }
+
+  private killStandbyProducer() {
+    const standby = this.standbyProducer;
+    if (!standby) return;
+    this.standbyProducer = null;
+    if (standby.pipeTimer) {
+      clearInterval(standby.pipeTimer);
+      standby.pipeTimer = null;
+    }
+    this.killProcessSafely(standby.proc, 120);
   }
 
   private killPlayoutProducer(immediate = false) {
@@ -1253,6 +1413,52 @@ export class BroadcastEngine {
     this.obsIngestState.listening = false;
   }
 
+  private writeAlignedMpegTs(chunk: Buffer, state: { tsRemainder: Buffer }) {
+    if (!chunk || chunk.length === 0) return;
+    const combined = state.tsRemainder.length > 0 ? Buffer.concat([state.tsRemainder, chunk]) : chunk;
+    const alignedLen = Math.floor(combined.length / 188) * 188;
+    if (alignedLen > 0) {
+      this.publishProgramChunk(combined.subarray(0, alignedLen));
+    }
+    state.tsRemainder = alignedLen < combined.length ? Buffer.from(combined.subarray(alignedLen)) : Buffer.alloc(0);
+  }
+
+  private attachChromiumPipe(proc: ReturnType<typeof spawn>, maxBufferedBytes = 4 * 1024 * 1024): NodeJS.Timeout | null {
+    if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return null;
+    proc.stdin.on("error", () => {});
+    const pipeFps = Math.max(2, this.overlayCompositor.getTargetFps());
+    const frameIntervalMs = 1000 / pipeFps;
+    let nextTickAt = Date.now() + frameIntervalMs;
+
+    const pushOne = () => {
+      if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return false;
+      if (proc.stdin.writableLength > maxBufferedBytes) return false;
+      try {
+        proc.stdin.write(this.overlayCompositor.getLatestFrame());
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    pushOne();
+    return setInterval(() => {
+      const now = Date.now();
+      let pushed = 0;
+      while (nextTickAt <= now && pushed < 2) {
+        if (!pushOne()) {
+          nextTickAt = now + frameIntervalMs;
+          break;
+        }
+        nextTickAt += frameIntervalMs;
+        pushed++;
+      }
+      if (nextTickAt < now - frameIntervalMs * 2) {
+        nextTickAt = now + frameIntervalMs;
+      }
+    }, Math.max(8, Math.floor(frameIntervalMs / 2)));
+  }
+
   private publishProgramChunk(chunk: Buffer) {
     for (const clientRes of this.mpegTsClients) {
       if (clientRes.writableEnded || clientRes.destroyed) {
@@ -1287,7 +1493,10 @@ export class BroadcastEngine {
     this.killHlsMuxer(clearExisting);
     const hw = detectEncoderHardware(false);
     if (!hw.ffmpegAvailable || (!this.broadcastState.active && !this.obsIngestState.connected)) return;
-    if (clearExisting) this.clearHlsDirectory(this.generation);
+    if (clearExisting) {
+      this.clearHlsDirectory(this.generation);
+      this.streamEpochMs = Date.now();
+    }
 
     const gen = this.generation;
     this.hlsPlaylistPath = this.getCurrentHlsPlaylistPath(gen);
@@ -1421,6 +1630,293 @@ export class BroadcastEngine {
     }
   }
 
+  private warmSourceInBackground(source: { input: string | null; isLocal: boolean; sourceKey: string }) {
+    if (!source.input || source.sourceKey === "idle" || source.sourceKey === "emergency") return;
+    if (this.warmedSourceKeys.has(source.sourceKey)) return;
+    this.warmedSourceKeys.add(source.sourceKey);
+    if (this.warmedSourceKeys.size > 40) {
+      const first = this.warmedSourceKeys.values().next().value;
+      if (first) this.warmedSourceKeys.delete(first);
+    }
+
+    if (source.isLocal) {
+      try {
+        const rs = fs.createReadStream(source.input, {
+          start: 0,
+          end: 4 * 1024 * 1024 - 1,
+          highWaterMark: 256 * 1024,
+        });
+        rs.on("data", () => {});
+        rs.on("error", () => {});
+      } catch {}
+    } else if (/^https?:\/\//i.test(source.input) && !/127\.0\.0\.1|localhost/.test(source.input)) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 4000);
+      timer.unref?.();
+      fetch(source.input, {
+        headers: { Range: "bytes=0-2097151" },
+        signal: ac.signal,
+      })
+        .then(async (r) => {
+          const reader = r.body?.getReader();
+          if (!reader) return;
+          let readBytes = 0;
+          while (readBytes < 2 * 1024 * 1024) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            readBytes += value.byteLength;
+          }
+          await reader.cancel().catch(() => {});
+        })
+        .catch(() => {})
+        .finally(() => clearTimeout(timer));
+    }
+  }
+
+  private prepareStandbyProducerIfNeeded() {
+    if (!this.broadcastState.active || this.broadcastState.activeSource !== "playout") {
+      this.preloadStatus = {
+        nextSourceKey: "",
+        nextTitle: "",
+        warmed: false,
+        standbyReady: false,
+        remainingSeconds: null,
+      };
+      return;
+    }
+
+    const { source: upcoming, remainingSeconds } = this.getUpcomingMediaInputForFfmpeg();
+    if (!upcoming || !upcoming.input || upcoming.sourceKey === "idle" || upcoming.sourceKey === this.broadcastState.currentSourceKey) {
+      this.preloadStatus = {
+        nextSourceKey: "",
+        nextTitle: "",
+        warmed: false,
+        standbyReady: Boolean(this.standbyProducer?.ready),
+        remainingSeconds,
+      };
+      return;
+    }
+
+    if (remainingSeconds !== null && remainingSeconds <= 30) {
+      this.warmSourceInBackground(upcoming);
+    }
+
+    const compositorDims = this.overlayCompositor.getStatus();
+    const dimsMatch =
+      compositorDims.width === this.broadcastState.width &&
+      compositorDims.height === this.broadcastState.height;
+    const useChromiumPipe = this.overlayCompositor.isActive() && dimsMatch;
+    const { overlays: burnOverlays, signature: overlaySig } = this.getActiveFfmpegBurnOverlays();
+    const expectedSig = useChromiumPipe ? "chromium" : overlaySig;
+
+    if (remainingSeconds !== null && remainingSeconds <= 5 && remainingSeconds > 0) {
+      const existing = this.standbyProducer;
+      const matches =
+        existing &&
+        existing.sourceKey === upcoming.sourceKey &&
+        existing.overlaySignature === expectedSig &&
+        existing.useChromiumPipe === useChromiumPipe;
+
+      if (!matches) {
+        this.killStandbyProducer();
+        const hw = detectEncoderHardware(false);
+        if (hw.ffmpegAvailable) {
+          const offsetSec = this.getStreamOffsetSeconds(Math.max(0.5, remainingSeconds));
+          const { args, activeCodec } = this.buildPlayoutProducerArgs(
+            upcoming,
+            burnOverlays,
+            useChromiumPipe,
+            offsetSec
+          );
+          try {
+            const proc = spawn("ffmpeg", args, {
+              stdio: [useChromiumPipe ? "pipe" : "ignore", "pipe", "pipe"],
+            });
+            const standby = {
+              sourceKey: upcoming.sourceKey,
+              overlaySignature: expectedSig,
+              useChromiumPipe,
+              activeCodec,
+              seekSeconds: upcoming.seekSeconds,
+              title: upcoming.title,
+              proc,
+              chunks: [] as Buffer[],
+              queuedBytes: 0,
+              ready: false,
+              pipeTimer: null as NodeJS.Timeout | null,
+              stderrHistory: [] as string[],
+              tsState: { tsRemainder: Buffer.alloc(0) },
+              spawnedAt: Date.now(),
+            };
+            this.standbyProducer = standby;
+            if (useChromiumPipe) {
+              standby.pipeTimer = this.attachChromiumPipe(proc, 512 * 1024);
+            }
+            proc.stdout?.on("data", (chunk: Buffer) => {
+              if (this.standbyProducer !== standby) return;
+              standby.chunks.push(chunk);
+              standby.queuedBytes += chunk.length;
+              if (standby.queuedBytes >= 48 * 1024 && !standby.ready) {
+                standby.ready = true;
+                proc.stdout?.pause();
+              }
+            });
+            proc.stderr?.on("data", (chunk: Buffer) => {
+              const text = chunk.toString("utf8");
+              for (const rawLine of text.split(/\r?\n/)) {
+                const line = rawLine.trim();
+                if (!line || /^frame=\s*\d+/.test(line)) continue;
+                standby.stderrHistory.push(line);
+                if (standby.stderrHistory.length > 10) standby.stderrHistory.shift();
+              }
+            });
+            proc.on("close", () => {
+              if (this.standbyProducer === standby) {
+                if (standby.pipeTimer) clearInterval(standby.pipeTimer);
+                this.standbyProducer = null;
+              }
+            });
+            proc.on("error", () => {
+              if (this.standbyProducer === standby) {
+                if (standby.pipeTimer) clearInterval(standby.pipeTimer);
+                this.standbyProducer = null;
+              }
+            });
+            console.log(`[Preload Standby] Pré-carregando próximo arquivo em segundo plano: "${upcoming.title}" (resta ${Math.round(remainingSeconds)}s)`);
+          } catch {}
+        }
+      }
+    }
+
+    this.preloadStatus = {
+      nextSourceKey: upcoming.sourceKey,
+      nextTitle: upcoming.title,
+      warmed: this.warmedSourceKeys.has(upcoming.sourceKey),
+      standbyReady: Boolean(
+        this.standbyProducer &&
+          this.standbyProducer.sourceKey === upcoming.sourceKey &&
+          this.standbyProducer.ready
+      ),
+      remainingSeconds: remainingSeconds !== null ? Math.round(remainingSeconds) : null,
+    };
+  }
+
+  private bindActiveProducerListeners(
+    proc: ReturnType<typeof spawn>,
+    source: { input: string | null; isLocal: boolean; seekSeconds: number; title: string; sourceKey: string; isEmergency: boolean },
+    activeCodec: string,
+    useChromiumPipe: boolean,
+    tsState: { tsRemainder: Buffer },
+    stderrHistory: string[],
+    spawnedAt: number
+  ) {
+    proc.stdout?.removeAllListeners("data");
+    proc.stderr?.removeAllListeners("data");
+    proc.removeAllListeners("close");
+    proc.removeAllListeners("error");
+
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      if (this.broadcastState.activeSource === "playout" && this.broadcastState.playoutProc === proc) {
+        this.writeAlignedMpegTs(chunk, tsState);
+      }
+    });
+
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      const fpsMatch = text.match(/fps=\s*([\d.]+)/);
+      const brMatch = text.match(/bitrate=\s*([^\s]+)/);
+      const spMatch = text.match(/speed=\s*([^\s]+)/);
+      if (fpsMatch) this.broadcastState.fps = fpsMatch[1];
+      if (brMatch) this.broadcastState.bitrate = brMatch[1];
+      if (spMatch) this.broadcastState.speed = spMatch[1];
+
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (/^frame=\s*\d+/.test(line)) continue;
+        stderrHistory.push(line);
+        if (stderrHistory.length > 12) stderrHistory.shift();
+      }
+
+      if (/error|failed|refused|invalid|cannot|unsupported|not found/i.test(text)) {
+        const errLines = stderrHistory.filter((l) => !/^frame=\s*\d+/.test(l));
+        const msg = (errLines.slice(-2).join(" | ") || text.trim()).slice(0, 260);
+        this.broadcastState.lastError = msg;
+        this.pushEngineLog(`[ERRO] ${msg}`);
+      }
+    });
+
+    proc.on("error", (err) => {
+      this.broadcastState.lastError = err.message;
+      if (this.broadcastState.playoutProc === proc) this.broadcastState.playoutProc = null;
+    });
+
+    proc.on("close", (code) => {
+      if (this.broadcastState.playoutProc === proc) {
+        if (this.overlayPipeTimer) {
+          clearInterval(this.overlayPipeTimer);
+          this.overlayPipeTimer = null;
+        }
+        this.broadcastState.playoutProc = null;
+      }
+
+      const ranMs = Date.now() - spawnedAt;
+      const errorSummary = stderrHistory.slice(-3).join(" | ").slice(0, 260) || this.broadcastState.lastError || `exit ${code}`;
+      if (code !== 0 && code !== null) {
+        console.error(`[FFmpeg Encoder #${this.generation}] Processo encerrou (code=${code}, ${ranMs}ms, codec=${activeCodec}): ${errorSummary}`);
+      } else if (code === 0) {
+        this.useSafeSoftwareFallback = false;
+        if (source.input && ranMs > 1500) {
+          const advanced = this.deps.onProducerEarlyEof?.(source.sourceKey);
+          if (advanced) return;
+        }
+      }
+
+      let immediateFallback = false;
+      if (code !== 0 && code !== null && activeCodec !== "libx264") {
+        console.warn(
+          `[FFmpeg Encoder] Codec ${activeCodec} falhou em tempo de execução; ativando fallback automático para CPU libx264.`
+        );
+        markHardwareCodecFailed(activeCodec, errorSummary);
+        if (this.broadcastState.hardware !== "auto" && this.broadcastState.hardware !== "cpu") {
+          this.broadcastState.hardware = "auto";
+          this.deps.db.updateConfig({ encoderHardware: "auto" });
+        }
+        immediateFallback = true;
+      } else if (
+        code !== 0 &&
+        code !== null &&
+        activeCodec === "libx264" &&
+        ranMs < 5000 &&
+        !this.useSafeSoftwareFallback &&
+        /error while opening encoder|error initializing output stream|incorrect parameters/i.test(errorSummary)
+      ) {
+        console.warn(
+          `[FFmpeg Encoder] libx264 falhou ao abrir com parâmetros estritos; ativando perfil compatível.`
+        );
+        this.useSafeSoftwareFallback = true;
+        immediateFallback = true;
+      }
+
+      if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
+        const hasStandbyMatch =
+          this.standbyProducer &&
+          this.standbyProducer.ready &&
+          code === 0;
+        const delay = hasStandbyMatch || immediateFallback ? 10 : code === 0 ? 50 : 1200;
+        this.broadcastState.restartTimer = setTimeout(() => {
+          if (
+            this.broadcastState.active &&
+            this.broadcastState.activeSource === "playout" &&
+            !this.broadcastState.playoutProc
+          ) {
+            this.spawnPlayoutProducer();
+          }
+        }, delay);
+      }
+    });
+  }
+
   private spawnPlayoutProducer() {
     this.killPlayoutProducer();
     const hw = detectEncoderHardware(false);
@@ -1452,17 +1948,70 @@ export class BroadcastEngine {
     this.broadcastState.usingChromiumOverlay = useChromiumPipe;
     this.broadcastState.currentOverlaySignature = useChromiumPipe ? "chromium" : overlaySig;
 
-    const { args, activeCodec } = this.buildPlayoutProducerArgs(source, burnOverlays, useChromiumPipe);
+    // Fast 0ms promotion if standby FFmpeg producer is already warmed & holding first GOP in RAM
+    const standby = this.standbyProducer;
+    if (
+      standby &&
+      standby.sourceKey === source.sourceKey &&
+      standby.overlaySignature === this.broadcastState.currentOverlaySignature &&
+      standby.useChromiumPipe === useChromiumPipe &&
+      Math.abs(standby.seekSeconds - source.seekSeconds) <= 2 &&
+      !standby.proc.killed &&
+      standby.proc.exitCode === null
+    ) {
+      this.standbyProducer = null;
+      if (standby.pipeTimer) {
+        clearInterval(standby.pipeTimer);
+        standby.pipeTimer = null;
+      }
+
+      const proc = standby.proc;
+      this.broadcastState.playoutProc = proc;
+      this.broadcastState.activeCodec = standby.activeCodec;
+
+      if (useChromiumPipe) {
+        this.overlayPipeTimer = this.attachChromiumPipe(proc);
+      }
+
+      this.bindActiveProducerListeners(
+        proc,
+        source,
+        standby.activeCodec,
+        useChromiumPipe,
+        standby.tsState,
+        standby.stderrHistory,
+        standby.spawnedAt
+      );
+
+      for (const bufferedChunk of standby.chunks) {
+        this.writeAlignedMpegTs(bufferedChunk, standby.tsState);
+      }
+      standby.chunks.length = 0;
+      proc.stdout?.resume();
+
+      const promoLine = `[FFmpeg Encoder #${this.generation}] Transição instantânea (pré-carregado ${Math.round(standby.queuedBytes / 1024)}KB): ${source.title} · Overlay ${useChromiumPipe ? "HTML/CDP 60fps" : "FFmpeg"}`;
+      console.log(promoLine);
+      this.pushEngineLog(promoLine);
+      return;
+    }
+
+    if (standby) {
+      this.killStandbyProducer();
+    }
+
+    const offsetSec = this.getStreamOffsetSeconds(0);
+    const { args, activeCodec } = this.buildPlayoutProducerArgs(source, burnOverlays, useChromiumPipe, offsetSec);
     this.broadcastState.activeCodec = activeCodec;
 
     const startLine = `[FFmpeg Encoder #${this.generation}] ${this.broadcastState.width}x${this.broadcastState.height} ${this.broadcastState.targetFps}fps @ ${this.broadcastState.bitrateKbps}kbps · Codec: ${activeCodec} (${this.broadcastState.speedPreset}) · Fonte: ${source.title} · Overlays: ${
-      useChromiumPipe ? "HTML/CDP" : burnOverlays.length > 0 ? `FFmpeg(${burnOverlays.length})` : "drawtext"
+      useChromiumPipe ? "HTML/CDP 60fps" : burnOverlays.length > 0 ? `FFmpeg(${burnOverlays.length})` : "drawtext"
     }`;
     console.log(startLine);
     this.pushEngineLog(startLine);
 
     const spawnedAt = Date.now();
     const stderrHistory: string[] = [];
+    const tsState = { tsRemainder: Buffer.alloc(0) };
 
     try {
       const proc = spawn("ffmpeg", args, {
@@ -1470,114 +2019,11 @@ export class BroadcastEngine {
       });
       this.broadcastState.playoutProc = proc;
 
-      if (useChromiumPipe && proc.stdin) {
-        proc.stdin.on("error", () => {});
-        const writeFrame = () => {
-          if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return;
-          if (proc.stdin.writableLength > 6 * 1024 * 1024) return;
-          try {
-            proc.stdin.write(this.overlayCompositor.getLatestFrame());
-          } catch {}
-        };
-        writeFrame();
-        const intervalMs = Math.max(66, Math.round(1000 / this.overlayCompositor.getTargetFps()));
-        this.overlayPipeTimer = setInterval(writeFrame, intervalMs);
+      if (useChromiumPipe) {
+        this.overlayPipeTimer = this.attachChromiumPipe(proc);
       }
 
-      proc.stdout?.on("data", (chunk: Buffer) => {
-        if (this.broadcastState.activeSource === "playout") {
-          this.publishProgramChunk(chunk);
-        }
-      });
-
-      proc.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        const fpsMatch = text.match(/fps=\s*([\d.]+)/);
-        const brMatch = text.match(/bitrate=\s*([^\s]+)/);
-        const spMatch = text.match(/speed=\s*([^\s]+)/);
-        if (fpsMatch) this.broadcastState.fps = fpsMatch[1];
-        if (brMatch) this.broadcastState.bitrate = brMatch[1];
-        if (spMatch) this.broadcastState.speed = spMatch[1];
-
-        for (const rawLine of text.split(/\r?\n/)) {
-          const line = rawLine.trim();
-          if (!line) continue;
-          // Skip high-frequency stats progress lines
-          if (/^frame=\s*\d+/.test(line)) continue;
-          stderrHistory.push(line);
-          if (stderrHistory.length > 12) stderrHistory.shift();
-        }
-
-        if (/error|failed|refused|invalid|cannot|unsupported|not found/i.test(text)) {
-          const errLines = stderrHistory.filter((l) => !/^frame=\s*\d+/.test(l));
-          const msg = (errLines.slice(-2).join(" | ") || text.trim()).slice(0, 260);
-          this.broadcastState.lastError = msg;
-          this.pushEngineLog(`[ERRO] ${msg}`);
-        }
-      });
-
-      proc.on("error", (err) => {
-        this.broadcastState.lastError = err.message;
-        if (this.broadcastState.playoutProc === proc) this.broadcastState.playoutProc = null;
-      });
-
-      proc.on("close", (code) => {
-        if (this.broadcastState.playoutProc === proc) {
-          if (this.overlayPipeTimer) {
-            clearInterval(this.overlayPipeTimer);
-            this.overlayPipeTimer = null;
-          }
-          this.broadcastState.playoutProc = null;
-        }
-
-        const ranMs = Date.now() - spawnedAt;
-        const errorSummary = stderrHistory.slice(-3).join(" | ").slice(0, 260) || this.broadcastState.lastError || `exit ${code}`;
-        if (code !== 0 && code !== null) {
-          console.error(`[FFmpeg Encoder #${this.generation}] Processo encerrou (code=${code}, ${ranMs}ms, codec=${activeCodec}): ${errorSummary}`);
-        } else if (code === 0) {
-          this.useSafeSoftwareFallback = false;
-        }
-
-        // Auto-fallback to CPU libx264 whenever ANY non-CPU codec fails (including in "auto" mode!)
-        let immediateFallback = false;
-        if (code !== 0 && code !== null && activeCodec !== "libx264") {
-          console.warn(
-            `[FFmpeg Encoder] Codec ${activeCodec} falhou em tempo de execução; ativando fallback automático para CPU libx264.`
-          );
-          markHardwareCodecFailed(activeCodec, errorSummary);
-          if (this.broadcastState.hardware !== "auto" && this.broadcastState.hardware !== "cpu") {
-            this.broadcastState.hardware = "auto";
-            this.deps.db.updateConfig({ encoderHardware: "auto" });
-          }
-          immediateFallback = true;
-        } else if (
-          code !== 0 &&
-          code !== null &&
-          activeCodec === "libx264" &&
-          ranMs < 5000 &&
-          !this.useSafeSoftwareFallback &&
-          /error while opening encoder|error initializing output stream|incorrect parameters/i.test(errorSummary)
-        ) {
-          console.warn(
-            `[FFmpeg Encoder] libx264 falhou ao abrir com parâmetros estritos; ativando perfil compatível.`
-          );
-          this.useSafeSoftwareFallback = true;
-          immediateFallback = true;
-        }
-
-        if (this.broadcastState.active && this.broadcastState.activeSource === "playout") {
-          const delay = immediateFallback ? 250 : code === 0 ? 350 : 1800;
-          this.broadcastState.restartTimer = setTimeout(() => {
-            if (
-              this.broadcastState.active &&
-              this.broadcastState.activeSource === "playout" &&
-              !this.broadcastState.playoutProc
-            ) {
-              this.spawnPlayoutProducer();
-            }
-          }, delay);
-        }
-      });
+      this.bindActiveProducerListeners(proc, source, activeCodec, useChromiumPipe, tsState, stderrHistory, spawnedAt);
     } catch (err: any) {
       this.broadcastState.lastError = err.message || "Falha ao iniciar encoder FFmpeg";
     }
@@ -1709,9 +2155,11 @@ export class BroadcastEngine {
       encoderPreset: nextSpeed,
     });
 
-    // Kill producer & HLS muxer immediately with SIGKILL and isolate the new generation playlist
+    // Kill standby, producer & HLS muxer immediately with SIGKILL and isolate the new generation playlist
+    this.killStandbyProducer();
     this.killPlayoutProducer(true);
     this.killHlsMuxer(true);
+    this.streamEpochMs = Date.now();
     this.hlsPlaylistPath = this.getCurrentHlsPlaylistPath(this.generation);
     this.clearHlsDirectory(this.generation);
     const cleanupGen = this.generation;
@@ -1726,7 +2174,7 @@ export class BroadcastEngine {
       // Update Chromium overlay viewport asynchronously if resolution changed so FFmpeg comes up immediately
       const resolutionChanged = prevWidth !== dims.width || prevHeight !== dims.height;
       if (resolutionChanged && this.overlayCompositor.isAvailable()) {
-        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, 8).then((ok) => {
+        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, 60).then((ok) => {
           if (ok && this.broadcastState.active && this.broadcastState.activeSource === "playout") {
             this.spawnPlayoutProducer();
           }
@@ -1925,7 +2373,8 @@ export class BroadcastEngine {
         if (!this.broadcastState.hlsMuxerProc) {
           this.startHlsMuxer(false);
         }
-      }, 1200)
+        this.prepareStandbyProducerIfNeeded();
+      }, 400)
     );
   }
 
@@ -2201,6 +2650,7 @@ export class BroadcastEngine {
         nowPlayingTitle: activeItem?.title || null,
         overlaysBurnedIn: this.overlayCompositor.isActive() || Boolean(this.fontBold),
         compositor: this.overlayCompositor.getStatus(),
+        preload: this.preloadStatus,
         bitrateKbps: this.broadcastState.bitrateKbps,
         fpsTarget: this.broadcastState.targetFps,
         burnedOverlays: this.getActiveFfmpegBurnOverlays(np).overlays.map((o) => ({
