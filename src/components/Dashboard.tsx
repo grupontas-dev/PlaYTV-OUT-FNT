@@ -19,7 +19,11 @@ import {
   Tv,
   Zap,
   Sliders,
-  History
+  History,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  RadioReceiver
 } from "lucide-react";
 import {
   NowPlayingState,
@@ -32,10 +36,11 @@ import {
 } from "../types.js";
 import LiveHlsPlayer, { LiveHlsPlayerHandle } from "./LiveHlsPlayer.js";
 import EncoderSettingsPanel from "./EncoderSettingsPanel.js";
+import AudienceStatsPanel from "./AudienceStatsPanel.js";
 
 interface DvrMarker {
   id: string;
-  kind: "program" | "break";
+  kind: "program" | "break" | "obs_live";
   title: string;
   timestamp: number;
   isoDate: string;
@@ -87,6 +92,8 @@ interface LiveStatusResponse {
   dvrMarkers?: DvrMarker[];
   broadcast: {
     active: boolean;
+    programMode?: "auto" | "playout" | "obs_live";
+    activeSource?: "playout" | "obs_live";
     preset: "360p" | "480p" | "720p" | "1080p" | "custom";
     width?: number;
     height?: number;
@@ -99,6 +106,25 @@ interface LiveStatusResponse {
     speed: string;
     activeCodec?: string;
     lastError: string | null;
+  };
+  ingest?: {
+    enabled: boolean;
+    listening: boolean;
+    port: number;
+    serverUrl: string;
+    streamKey: string;
+    autoTakeover: boolean;
+    connected: boolean;
+    connectedAt: number | null;
+    uptimeSeconds: number;
+    bitrateKbps: number;
+    lastError: string | null;
+  };
+  audience?: {
+    liveViewers: number;
+    hlsViewers: number;
+    tsViewers: number;
+    peakViewers: number;
   };
   rtmp: {
     active: boolean;
@@ -167,6 +193,9 @@ export default function Dashboard({
   const [rtmpPreset, setRtmpPreset] = useState<"480p" | "720p" | "1080p">("720p");
   const [rtmpError, setRtmpError] = useState<string | null>(null);
 
+  // OBS RTMP Ingest UI state
+  const [showStreamKey, setShowStreamKey] = useState(false);
+
   // Alert banner form
   const [alertInput, setAlertInput] = useState("");
 
@@ -209,6 +238,8 @@ export default function Dashboard({
 
   const broadcastActive = Boolean(liveStatus?.broadcast.active);
   const hlsAvailable = Boolean(liveStatus?.broadcast.hlsReady);
+  const isObsOnAir =
+    liveStatus?.broadcast.activeSource === "obs_live" && Boolean(liveStatus?.ingest?.connected);
   const streamGeneration = Number(liveStatus?.generation || 1);
   const dvrMarkers = liveStatus?.dvrMarkers || [];
 
@@ -362,9 +393,9 @@ export default function Dashboard({
           <section className="bg-[#13161B] border border-[#252A33] rounded-xl overflow-hidden">
             <div className="flex items-center justify-between px-4 py-3 border-b border-[#252A33] gap-3">
               <div className="flex items-center gap-2 min-w-0">
-                <Tv className="w-4 h-4 text-slate-400 shrink-0" />
+                <Tv className={`w-4 h-4 shrink-0 ${isObsOnAir ? "text-sky-400" : "text-slate-400"}`} />
                 <span className="text-sm font-medium text-slate-100 truncate">
-                  {activeItem?.title || "Monitor da Web TV"}
+                  {isObsOnAir ? "OBS Studio ao vivo" : activeItem?.title || "Monitor da Web TV"}
                 </span>
               </div>
               <div className="text-xs font-mono text-slate-400 tabular-nums shrink-0 whitespace-nowrap">
@@ -405,11 +436,17 @@ export default function Dashboard({
             <div className="p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span className="font-medium text-slate-200">
-                  {isBreakActive ? "Intervalo comercial" : "Playout único sincronizado"}
-                  {liveStatus?.overlaysBurnedIn ? " · Overlays integrados no vídeo" : ""}
+                  {isObsOnAir
+                    ? "Entrada OBS Studio (RTMP) no ar"
+                    : isBreakActive
+                      ? "Intervalo comercial"
+                      : "Playout único sincronizado"}
+                  {!isObsOnAir && liveStatus?.overlaysBurnedIn ? " · Overlays integrados no vídeo" : ""}
                 </span>
                 <span className="font-mono tabular-nums">
-                  {`${formatTime(elapsedSeconds)} / ${formatTime(totalDuration)}`}
+                  {isObsOnAir
+                    ? `No ar há ${formatTime(liveStatus?.ingest?.uptimeSeconds || 0)}`
+                    : `${formatTime(elapsedSeconds)} / ${formatTime(totalDuration)}`}
                 </span>
               </div>
 
@@ -499,7 +536,12 @@ export default function Dashboard({
                     minute: "2-digit",
                     second: "2-digit"
                   });
-                  const label = marker.kind === "break" ? "Intervalo" : "Filme";
+                  const label =
+                    marker.kind === "break"
+                      ? "Intervalo"
+                      : marker.kind === "obs_live"
+                        ? "OBS"
+                        : "Filme";
                   return (
                     <button
                       key={marker.id}
@@ -513,7 +555,9 @@ export default function Dashboard({
                         className={
                           marker.kind === "break"
                             ? "text-amber-400 mr-1"
-                            : "text-emerald-400 mr-1"
+                            : marker.kind === "obs_live"
+                              ? "text-sky-400 mr-1"
+                              : "text-emerald-400 mr-1"
                         }
                       >
                         {label}:
@@ -630,7 +674,7 @@ export default function Dashboard({
                         liveStatus.broadcast.fps
                       } fps · ${liveStatus.broadcast.bitrate} · ${
                         liveStatus.encoder?.activeCodec || "libx264"
-                      } · ${liveStatus.httpViewers} no TS`
+                      } · ${liveStatus.audience?.liveViewers ?? liveStatus.httpViewers} online`
                     : "Codificador parado"}
                 </p>
                 {liveStatus?.broadcast.active && (
@@ -732,6 +776,160 @@ export default function Dashboard({
             </div>
           </section>
 
+          {/* 2. OBS Studio RTMP Ingest */}
+          <section className="bg-[#13161B] border border-[#252A33] rounded-xl p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <RadioReceiver className="w-4 h-4 text-sky-400 shrink-0" />
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Entrada ao vivo (OBS Studio RTMP)
+                  </h2>
+                </div>
+                <p className="text-xs mt-0.5 tabular-nums">
+                  {liveStatus?.ingest?.connected ? (
+                    <span className="text-sky-400">
+                      OBS conectado · {liveStatus.ingest.bitrateKbps} kbps ·{" "}
+                      {formatTime(liveStatus.ingest.uptimeSeconds)}
+                      {isObsOnAir ? " · No ar agora" : " · Em espera"}
+                    </span>
+                  ) : liveStatus?.ingest?.listening ? (
+                    <span className="text-emerald-400">
+                      Aguardando conexão do OBS na porta {liveStatus.ingest.port}
+                    </span>
+                  ) : liveStatus?.ingest?.enabled ? (
+                    <span className="text-amber-400">Iniciando receptor RTMP...</span>
+                  ) : (
+                    <span className="text-slate-500">Entrada RTMP desativada</span>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  runControl("ingest-toggle", "/api/live/ingest/config", {
+                    enabled: !liveStatus?.ingest?.enabled
+                  })
+                }
+                className={`px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer border whitespace-nowrap ${
+                  liveStatus?.ingest?.enabled
+                    ? "bg-[#1B1F26] border-[#252A33] text-slate-200 hover:bg-[#252A33]"
+                    : "bg-sky-600 border-sky-500 text-white hover:bg-sky-500"
+                }`}
+              >
+                {liveStatus?.ingest?.enabled ? "Desativar" : "Ativar"}
+              </button>
+            </div>
+
+            {liveStatus?.ingest && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#0D0F12] border border-[#252A33]">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-slate-500">Servidor RTMP (OBS → Transmissão)</div>
+                    <div className="text-xs font-mono text-slate-200 truncate">
+                      {liveStatus.ingest.serverUrl}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyText("ingest-url", liveStatus.ingest?.serverUrl || "")}
+                    className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-[#1B1F26] cursor-pointer shrink-0"
+                    title="Copiar servidor RTMP"
+                  >
+                    {copiedKey === "ingest-url" ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#0D0F12] border border-[#252A33]">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-slate-500">Chave de transmissão</div>
+                    <div className="text-xs font-mono text-slate-200 truncate">
+                      {showStreamKey
+                        ? liveStatus.ingest.streamKey
+                        : "••••••••••••••••••••••••"}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowStreamKey((v) => !v)}
+                      className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-[#1B1F26] cursor-pointer"
+                      title={showStreamKey ? "Ocultar chave" : "Mostrar chave"}
+                    >
+                      {showStreamKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyText("ingest-key", liveStatus.ingest?.streamKey || "")}
+                      className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-[#1B1F26] cursor-pointer"
+                      title="Copiar chave"
+                    >
+                      {copiedKey === "ingest-key" ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => runControl("ingest-regen", "/api/live/ingest/regenerate-key")}
+                      className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-[#1B1F26] cursor-pointer disabled:opacity-50"
+                      title="Gerar nova chave"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(liveStatus.ingest.autoTakeover)}
+                      onChange={(e) =>
+                        runControl("ingest-takeover", "/api/live/ingest/config", {
+                          autoTakeover: e.target.checked
+                        })
+                      }
+                      className="rounded border-[#252A33] bg-[#0D0F12] text-rose-600 focus:ring-0"
+                    />
+                    <span>Entrar no ar automaticamente ao conectar</span>
+                  </label>
+
+                  {isObsOnAir ? (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => runControl("mode-playout", "/api/live/mode", { mode: "playout" })}
+                      className="px-3 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-100 text-xs font-medium cursor-pointer"
+                    >
+                      Voltar para o Playout
+                    </button>
+                  ) : liveStatus.ingest.connected ? (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => runControl("mode-obs", "/api/live/mode", { mode: "obs_live" })}
+                      className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium cursor-pointer"
+                    >
+                      Colocar OBS no ar agora
+                    </button>
+                  ) : null}
+                </div>
+
+                {liveStatus.ingest.lastError && (
+                  <p className="text-xs text-amber-400">{liveStatus.ingest.lastError}</p>
+                )}
+              </div>
+            )}
+          </section>
+
           {/* 3. External RTMP Push */}
           <section className="bg-[#13161B] border border-[#252A33] rounded-xl p-4 space-y-3">
             <div>
@@ -794,6 +992,9 @@ export default function Dashboard({
           </section>
         </div>
       </div>
+
+      {/* Real-time Broadcast Audience (Ibope) */}
+      <AudienceStatsPanel />
 
       {/* Upcoming Queue */}
       <section className="bg-[#13161B] border border-[#252A33] rounded-xl overflow-hidden">

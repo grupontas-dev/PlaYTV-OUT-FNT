@@ -154,7 +154,18 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
         return;
       }
 
-      const hlsUrl = `/live/hls/stream.m3u8?gen=${generation}&r=${reloadNonce}`;
+      let viewerId = "";
+      try {
+        viewerId = window.sessionStorage.getItem("fplayout_vid") || "";
+        if (!viewerId) {
+          viewerId = `v_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+          window.sessionStorage.setItem("fplayout_vid", viewerId);
+        }
+      } catch {
+        viewerId = "";
+      }
+      const vidQuery = viewerId ? `&vid=${encodeURIComponent(viewerId)}` : "";
+      const hlsUrl = `/live/hls/stream.m3u8?gen=${generation}&r=${reloadNonce}${vidQuery}`;
       setPlayerState("connecting");
 
       if (Hls.isSupported()) {
@@ -203,7 +214,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
             if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
             retryTimerRef.current = setTimeout(() => {
               try {
-                hls.loadSource(`/live/hls/stream.m3u8?gen=${generation}&t=${Date.now()}`);
+                hls.loadSource(`/live/hls/stream.m3u8?gen=${generation}&t=${Date.now()}${vidQuery}`);
                 hls.startLoad();
               } catch {
                 setReloadNonce((n) => n + 1);

@@ -46,6 +46,19 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   showAutoLowerThird: true,
   stremioAddons: [],
   showAutoRatingBadge: true,
+  autoWatermarkText: "FPLAYOUT",
+  autoWatermarkImageUrl: "",
+  autoWatermarkPosition: "top-right",
+  autoWatermarkColor: "#6366f1",
+  autoWatermarkOpacity: 0.9,
+  autoLowerThirdNowLabel: "NO AR",
+  autoLowerThirdNextLabel: "A SEGUIR",
+  autoLowerThirdAccentColor: "#6366f1",
+  autoLowerThirdPosition: "bottom-left",
+  autoLowerThirdMode: "always",
+  autoRatingPosition: "bottom-right",
+  autoRatingDurationSeconds: 15,
+  autoRatingDefault: "L",
   vpsEcoMode: true,
   vpsPollIntervalMs: 2000,
   vpsMaxCacheMB: 3072,
@@ -61,7 +74,11 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   encoderHardware: "auto",
   encoderPreset: "ultrafast",
   rtmpPushUrl: "",
-  rtmpPushPreset: "720p"
+  rtmpPushPreset: "720p",
+  rtmpIngestEnabled: true,
+  rtmpIngestPort: 1935,
+  rtmpIngestKey: "",
+  rtmpAutoTakeover: true
 };
 
 const DEFAULT_NOW_PLAYING: NowPlayingState = {
@@ -683,10 +700,6 @@ export class PlayoutDatabase {
           "obsEnabled",
           "obsPlayoutSceneName",
           "pauseOnNonPlayoutScene",
-          "rtmpIngestEnabled",
-          "rtmpIngestPort",
-          "rtmpIngestKey",
-          "rtmpAutoTakeover",
           "vpsFpsLimit",
           "vpsDisableOverlaysBlur"
         ]) {

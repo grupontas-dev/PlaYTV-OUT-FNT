@@ -86,6 +86,19 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
   const [showAutoWatermark, setShowAutoWatermark] = useState(true);
   const [showAutoLowerThird, setShowAutoLowerThird] = useState(true);
   const [showAutoRatingBadge, setShowAutoRatingBadge] = useState(true);
+  const [autoWatermarkText, setAutoWatermarkText] = useState("FPLAYOUT");
+  const [autoWatermarkImageUrl, setAutoWatermarkImageUrl] = useState("");
+  const [autoWatermarkPosition, setAutoWatermarkPosition] = useState<"top-right" | "top-left" | "bottom-right" | "bottom-left">("top-right");
+  const [autoWatermarkColor, setAutoWatermarkColor] = useState("#6366f1");
+  const [autoWatermarkOpacity, setAutoWatermarkOpacity] = useState(0.9);
+  const [autoLowerThirdNowLabel, setAutoLowerThirdNowLabel] = useState("NO AR");
+  const [autoLowerThirdNextLabel, setAutoLowerThirdNextLabel] = useState("A SEGUIR");
+  const [autoLowerThirdAccentColor, setAutoLowerThirdAccentColor] = useState("#6366f1");
+  const [autoLowerThirdPosition, setAutoLowerThirdPosition] = useState<"bottom-left" | "bottom-right">("bottom-left");
+  const [autoLowerThirdMode, setAutoLowerThirdMode] = useState<"always" | "start_end">("always");
+  const [autoRatingPosition, setAutoRatingPosition] = useState<"top-left" | "top-right" | "bottom-left" | "bottom-right">("bottom-right");
+  const [autoRatingDurationSeconds, setAutoRatingDurationSeconds] = useState(15);
+  const [autoRatingDefault, setAutoRatingDefault] = useState("L");
 
   // Form states - VPS & Low-Resource Optimization
   const [vpsEcoMode, setVpsEcoMode] = useState(true);
@@ -129,6 +142,19 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setShowAutoWatermark(config.showAutoWatermark !== false);
       setShowAutoLowerThird(config.showAutoLowerThird !== false);
       setShowAutoRatingBadge(config.showAutoRatingBadge !== false);
+      setAutoWatermarkText(config.autoWatermarkText || config.stationName || "FPLAYOUT");
+      setAutoWatermarkImageUrl(config.autoWatermarkImageUrl || "");
+      setAutoWatermarkPosition(config.autoWatermarkPosition || "top-right");
+      setAutoWatermarkColor(config.autoWatermarkColor || "#6366f1");
+      setAutoWatermarkOpacity(config.autoWatermarkOpacity !== undefined ? Number(config.autoWatermarkOpacity) : 0.9);
+      setAutoLowerThirdNowLabel(config.autoLowerThirdNowLabel || "NO AR");
+      setAutoLowerThirdNextLabel(config.autoLowerThirdNextLabel || "A SEGUIR");
+      setAutoLowerThirdAccentColor(config.autoLowerThirdAccentColor || "#6366f1");
+      setAutoLowerThirdPosition(config.autoLowerThirdPosition || "bottom-left");
+      setAutoLowerThirdMode(config.autoLowerThirdMode || "always");
+      setAutoRatingPosition(config.autoRatingPosition || "bottom-right");
+      setAutoRatingDurationSeconds(config.autoRatingDurationSeconds !== undefined ? Number(config.autoRatingDurationSeconds) : 15);
+      setAutoRatingDefault(config.autoRatingDefault || "L");
       setTmdbApiKey(config.tmdbApiKey || "");
       setRealDebridApiKey(config.realDebridApiKey || "");
       setGeminiApiKey(config.geminiApiKey || "");
@@ -208,6 +234,19 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           showAutoWatermark: showAutoWatermark,
           showAutoLowerThird: showAutoLowerThird,
           showAutoRatingBadge: showAutoRatingBadge,
+          autoWatermarkText: autoWatermarkText.trim() || stationName.trim() || "FPLAYOUT",
+          autoWatermarkImageUrl: autoWatermarkImageUrl.trim(),
+          autoWatermarkPosition,
+          autoWatermarkColor,
+          autoWatermarkOpacity,
+          autoLowerThirdNowLabel: autoLowerThirdNowLabel.trim() || "NO AR",
+          autoLowerThirdNextLabel: autoLowerThirdNextLabel.trim() || "A SEGUIR",
+          autoLowerThirdAccentColor,
+          autoLowerThirdPosition,
+          autoLowerThirdMode,
+          autoRatingPosition,
+          autoRatingDurationSeconds: Math.max(3, Math.min(120, Number(autoRatingDurationSeconds) || 15)),
+          autoRatingDefault,
           tmdbApiKey: tmdbApiKey.trim(),
           realDebridApiKey: realDebridApiKey.trim(),
           geminiApiKey: geminiApiKey.trim(),
@@ -822,20 +861,29 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
         <div className="space-y-6 animate-fadeIn" id="tab-graphics-content">
           
           <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-6 shadow-xl space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
               <div className="flex items-center space-x-2.5">
                 <Palette className="w-4 h-4 text-indigo-400" />
                 <h3 className="text-xs uppercase tracking-wider font-bold text-slate-200 font-mono">
                   Identidade Visual Automática & Grafismos Integrados
                 </h3>
               </div>
+              <button
+                type="button"
+                onClick={() => handleSaveConfig()}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? "Salvando..." : "Salvar grafismos"}</span>
+              </button>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
               
               {/* WATERMARK */}
               <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex flex-col justify-between space-y-3">
-                <div className="space-y-2">
+                <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-200 font-mono">Marca d'Água (Watermark)</span>
                     <input
@@ -845,19 +893,104 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                       className="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
                     />
                   </div>
-                  <p className="text-[11px] text-slate-400 font-sans leading-normal">
-                    Logotipo discreto e animado exibido no canto superior direito do vídeo transmitido.
-                  </p>
+
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="text-[10px] font-mono uppercase text-slate-400">Texto da marca</span>
+                      <input
+                        type="text"
+                        value={autoWatermarkText}
+                        onChange={e => setAutoWatermarkText(e.target.value)}
+                        placeholder="FPLAYOUT"
+                        maxLength={48}
+                        className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 font-mono"
+                      />
+                    </label>
+
+                    <label className="block">
+                      <span className="text-[10px] font-mono uppercase text-slate-400">URL do logo (opcional)</span>
+                      <input
+                        type="url"
+                        value={autoWatermarkImageUrl}
+                        onChange={e => setAutoWatermarkImageUrl(e.target.value)}
+                        placeholder="https://... ou /assets/logo.png"
+                        className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 font-mono"
+                      />
+                    </label>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Posição</span>
+                        <select
+                          value={autoWatermarkPosition}
+                          onChange={e => setAutoWatermarkPosition(e.target.value as any)}
+                          className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-indigo-500"
+                        >
+                          <option value="top-right">Superior dir.</option>
+                          <option value="top-left">Superior esq.</option>
+                          <option value="bottom-right">Inferior dir.</option>
+                          <option value="bottom-left">Inferior esq.</option>
+                        </select>
+                      </label>
+
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Cor do ponto</span>
+                        <input
+                          type="color"
+                          value={autoWatermarkColor}
+                          onChange={e => setAutoWatermarkColor(e.target.value)}
+                          className="mt-1 w-full h-[30px] bg-slate-900 border border-slate-800 rounded-lg px-1 py-0.5 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="block">
+                      <div className="flex justify-between text-[10px] font-mono uppercase text-slate-400">
+                        <span>Opacidade</span>
+                        <span>{Math.round(autoWatermarkOpacity * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={autoWatermarkOpacity}
+                        onChange={e => setAutoWatermarkOpacity(Number(e.target.value))}
+                        className="mt-1 w-full accent-indigo-600 cursor-pointer"
+                      />
+                    </label>
+                  </div>
                 </div>
-                <div className="p-2.5 bg-slate-900/80 rounded border border-slate-800/80 flex items-center justify-between text-xs font-mono">
-                  <span className="text-indigo-400 font-bold">● {stationName || "FPLAYOUT"}</span>
-                  <span className="text-[9px] text-slate-500">SUPERIOR DIR.</span>
+
+                <div
+                  className="p-2.5 bg-slate-900/80 rounded border border-slate-800/80 flex items-center justify-between text-xs font-mono"
+                  style={{ opacity: showAutoWatermark ? autoWatermarkOpacity : 0.4 }}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-bold text-slate-100 truncate">
+                    {autoWatermarkImageUrl ? (
+                      <img src={autoWatermarkImageUrl} alt="" className="h-4 max-w-[80px] object-contain" />
+                    ) : (
+                      <>
+                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: autoWatermarkColor }} />
+                        <span className="truncate">{autoWatermarkText || stationName || "FPLAYOUT"}</span>
+                      </>
+                    )}
+                  </span>
+                  <span className="text-[9px] text-slate-500 uppercase shrink-0">
+                    {autoWatermarkPosition === "top-right"
+                      ? "SUP. DIR."
+                      : autoWatermarkPosition === "top-left"
+                      ? "SUP. ESQ."
+                      : autoWatermarkPosition === "bottom-right"
+                      ? "INF. DIR."
+                      : "INF. ESQ."}
+                  </span>
                 </div>
               </div>
 
               {/* LOWER THIRD */}
               <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex flex-col justify-between space-y-3">
-                <div className="space-y-2">
+                <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-200 font-mono">Lower Third Dinâmico</span>
                     <input
@@ -867,18 +1000,94 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                       className="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
                     />
                   </div>
-                  <p className="text-[11px] text-slate-400 font-sans leading-normal">
-                    Letreiro elegante exibindo "NO AR" e "A SEGUIR" com o título da atração e progresso no canto inferior.
-                  </p>
+
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Selo atual</span>
+                        <input
+                          type="text"
+                          value={autoLowerThirdNowLabel}
+                          onChange={e => setAutoLowerThirdNowLabel(e.target.value)}
+                          placeholder="NO AR"
+                          maxLength={28}
+                          className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 font-mono"
+                        />
+                      </label>
+
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Selo próximo</span>
+                        <input
+                          type="text"
+                          value={autoLowerThirdNextLabel}
+                          onChange={e => setAutoLowerThirdNextLabel(e.target.value)}
+                          placeholder="A SEGUIR"
+                          maxLength={28}
+                          className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 font-mono"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Posição</span>
+                        <select
+                          value={autoLowerThirdPosition}
+                          onChange={e => setAutoLowerThirdPosition(e.target.value as any)}
+                          className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-indigo-500"
+                        >
+                          <option value="bottom-left">Inferior esq.</option>
+                          <option value="bottom-right">Inferior dir.</option>
+                        </select>
+                      </label>
+
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Cor destaque</span>
+                        <input
+                          type="color"
+                          value={autoLowerThirdAccentColor}
+                          onChange={e => setAutoLowerThirdAccentColor(e.target.value)}
+                          className="mt-1 w-full h-[30px] bg-slate-900 border border-slate-800 rounded-lg px-1 py-0.5 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="block">
+                      <span className="text-[10px] font-mono uppercase text-slate-400">Exibição</span>
+                      <select
+                        value={autoLowerThirdMode}
+                        onChange={e => setAutoLowerThirdMode(e.target.value as any)}
+                        className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-indigo-500"
+                      >
+                        <option value="always">Sempre visível</option>
+                        <option value="start_end">Início (15s) e fim (20s)</option>
+                      </select>
+                    </label>
+                  </div>
                 </div>
-                <div className="p-2.5 bg-slate-900/80 rounded border border-slate-800/80 text-[10px] font-mono text-slate-400 truncate">
-                  NO AR: <span className="text-slate-200 font-bold">Título do Programa Atual</span>
+
+                <div
+                  className="p-2.5 bg-slate-900/80 rounded border border-slate-800/80 text-[10px] font-mono text-slate-400 truncate"
+                  style={{
+                    opacity: showAutoLowerThird ? 1 : 0.4,
+                    borderLeft: autoLowerThirdPosition === "bottom-left" ? `3px solid ${autoLowerThirdAccentColor}` : undefined,
+                    borderRight: autoLowerThirdPosition === "bottom-right" ? `3px solid ${autoLowerThirdAccentColor}` : undefined,
+                    textAlign: autoLowerThirdPosition === "bottom-right" ? "right" : "left"
+                  }}
+                >
+                  <span className="font-bold" style={{ color: autoLowerThirdAccentColor }}>
+                    {autoLowerThirdNowLabel || "NO AR"}:
+                  </span>{" "}
+                  <span className="text-slate-200 font-bold">Título do Programa Atual</span>
+                  <div className="text-[9px] text-slate-500 truncate mt-0.5">
+                    {autoLowerThirdNextLabel || "A SEGUIR"}: Próxima Atração
+                  </div>
                 </div>
               </div>
 
               {/* RATING BADGE */}
               <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex flex-col justify-between space-y-3">
-                <div className="space-y-2">
+                <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-200 font-mono">Classificação Indicativa</span>
                     <input
@@ -888,17 +1097,89 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                       className="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
                     />
                   </div>
-                  <p className="text-[11px] text-slate-400 font-sans leading-normal">
-                    Selo de faixa etária oficial (L, 10, 12, 14, 16, 18) puxado automaticamente da base do TMDB.
-                  </p>
-                </div>
-                <div className="p-2 bg-slate-900/80 rounded border border-slate-800/80 flex items-center justify-between">
-                  <div className="flex gap-1">
-                    <span className="px-1.5 py-0.5 bg-emerald-600 text-white font-black text-[9px] rounded">L</span>
-                    <span className="px-1.5 py-0.5 bg-amber-600 text-white font-black text-[9px] rounded">12</span>
-                    <span className="px-1.5 py-0.5 bg-red-600 text-white font-black text-[9px] rounded">16</span>
+
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="text-[10px] font-mono uppercase text-slate-400">Classificação padrão (sem TMDB)</span>
+                      <select
+                        value={autoRatingDefault}
+                        onChange={e => setAutoRatingDefault(e.target.value)}
+                        className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-indigo-500"
+                      >
+                        <option value="L">L — Livre</option>
+                        <option value="10">10 anos</option>
+                        <option value="12">12 anos</option>
+                        <option value="14">14 anos</option>
+                        <option value="16">16 anos</option>
+                        <option value="18">18 anos</option>
+                      </select>
+                    </label>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Posição</span>
+                        <select
+                          value={autoRatingPosition}
+                          onChange={e => setAutoRatingPosition(e.target.value as any)}
+                          className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-indigo-500"
+                        >
+                          <option value="bottom-right">Inferior dir.</option>
+                          <option value="bottom-left">Inferior esq.</option>
+                          <option value="top-right">Superior dir.</option>
+                          <option value="top-left">Superior esq.</option>
+                        </select>
+                      </label>
+
+                      <label className="block">
+                        <span className="text-[10px] font-mono uppercase text-slate-400">Duração (s)</span>
+                        <input
+                          type="number"
+                          min={3}
+                          max={120}
+                          value={autoRatingDurationSeconds}
+                          onChange={e => setAutoRatingDurationSeconds(Math.max(3, Math.min(120, Number(e.target.value) || 15)))}
+                          className="mt-1 w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500 font-mono"
+                        />
+                      </label>
+                    </div>
                   </div>
-                  <span className="text-[9px] font-mono text-slate-500">INÍCIO DO PROGRAMA</span>
+                </div>
+
+                <div
+                  className="p-2 bg-slate-900/80 rounded border border-slate-800/80 flex items-center justify-between"
+                  style={{ opacity: showAutoRatingBadge ? 1 : 0.4 }}
+                >
+                  <div className="flex gap-1 items-center">
+                    <span
+                      className={`px-2 py-0.5 text-white font-black text-[10px] rounded ${
+                        autoRatingDefault === "L"
+                          ? "bg-emerald-600"
+                          : autoRatingDefault === "10"
+                          ? "bg-sky-600"
+                          : autoRatingDefault === "12"
+                          ? "bg-amber-500"
+                          : autoRatingDefault === "14"
+                          ? "bg-orange-600"
+                          : autoRatingDefault === "16"
+                          ? "bg-red-600"
+                          : "bg-slate-950 border border-slate-600"
+                      }`}
+                    >
+                      {autoRatingDefault}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-300">
+                      Padrão ({autoRatingDurationSeconds}s)
+                    </span>
+                  </div>
+                  <span className="text-[9px] font-mono text-slate-500 uppercase">
+                    {autoRatingPosition === "top-right"
+                      ? "SUP. DIR."
+                      : autoRatingPosition === "top-left"
+                      ? "SUP. ESQ."
+                      : autoRatingPosition === "bottom-right"
+                      ? "INF. DIR."
+                      : "INF. ESQ."}
+                  </span>
                 </div>
               </div>
 

@@ -724,33 +724,118 @@ async function startServer() {
     return "off";
   }
 
+  const missingOverlayFilesWarned = new Set<string>();
+
+  function resolveOverlayHtmlFilePath(rawPath: string): string | null {
+    if (!rawPath || typeof rawPath !== "string") return null;
+    let cleaned = rawPath.trim();
+    if (!cleaned) return null;
+    if (/^file:\/\//i.test(cleaned)) {
+      try {
+        const u = new URL(cleaned);
+        cleaned = decodeURIComponent(u.pathname);
+        if (/^\/[a-zA-Z]:/.test(cleaned)) cleaned = cleaned.slice(1);
+      } catch {
+        cleaned = cleaned.replace(/^file:\/\/+/i, "");
+      }
+    }
+    const base = path.basename(cleaned);
+    const candidates = [
+      cleaned,
+      path.resolve(cleaned),
+      path.join(process.cwd(), cleaned),
+      path.join(DATA_DIR, base),
+      path.join(DATA_DIR, "overlay_media", base),
+      path.join(UPLOADS_DIR, base),
+    ];
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function normalizeCategoryToken(value: string): string {
+    return String(value || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .trim();
+  }
+
+  function matchesOverlayCategory(content: any, targetCategories?: string[]): boolean {
+    if (!content || !Array.isArray(targetCategories) || targetCategories.length === 0) return false;
+    const normType = normalizeCategoryToken(content.type || "");
+    const normOverlay = normalizeCategoryToken(content.overlay || "");
+    const titleOrUrl = String(content.title || content.url || "");
+    const meta = parseSeriesMetadata(titleOrUrl);
+
+    const explicitMovie =
+      normType === "filme" || normType === "filmes" || normType === "movie" || normType === "cinema";
+    const explicitAnime = normType === "anime";
+    const explicitSeries =
+      normType === "serie" ||
+      normType === "series" ||
+      normType === "tv" ||
+      normType === "episodio" ||
+      normType === "episode" ||
+      normType === "desenho";
+    const explicitMusic = normType === "musica" || normType === "music" || normType === "show";
+    const explicitNews = normType.includes("jornal") || normType.includes("news");
+
+    const isSeries =
+      explicitSeries ||
+      (!explicitMovie &&
+        (normOverlay.includes("serie") || Boolean(content.seriesId) || Boolean(content.folderPath && meta.isSeries) || meta.isSeries));
+    const isMovie =
+      explicitMovie ||
+      explicitAnime ||
+      (!explicitSeries && !isSeries && (normOverlay.includes("filme") || normOverlay.includes("anime")));
+    const isMusic = explicitMusic || normOverlay.includes("musica");
+    const isNews = explicitNews || normOverlay.includes("news") || normOverlay.includes("jornal");
+
+    return targetCategories.some((tc) => {
+      const normTc = normalizeCategoryToken(tc);
+      if (!normTc) return false;
+      if (normTc === "todas" || normTc === "todos" || normTc === "sempre" || normTc === "all") return true;
+      if (normTc === "filmes" || normTc === "filme" || normTc === "movie" || normTc === "movies" || normTc === "cinema") {
+        return isMovie;
+      }
+      if (normTc === "anime" || normTc === "animes") {
+        return explicitAnime || normOverlay.includes("anime");
+      }
+      if (normTc === "series" || normTc === "serie" || normTc === "tv" || normTc === "episodio" || normTc === "episode") {
+        return isSeries;
+      }
+      if (normTc === "musica" || normTc === "music" || normTc === "show" || normTc === "shows") {
+        return isMusic;
+      }
+      if (normTc === "news" || normTc === "jornal" || normTc === "jornalismo") {
+        return isNews;
+      }
+      if (normTc === "padrao" || normTc === "default") {
+        return !isMovie && !isSeries && !isMusic && !isNews;
+      }
+      if (!normType) return false;
+      return normType.includes(normTc) || normTc.includes(normType);
+    });
+  }
+
   /**
    * Resolve auto-active custom overlays based on content categories
    */
   function getAutoOverlayIdsForContent(content: any): string[] {
     if (!content) return [];
-    const playingCat = content.type || "";
     const processedOverlays = db.getCustomOverlays();
     const matchedIds: string[] = [];
 
     processedOverlays.forEach(o => {
-      if (o.active && o.targetCategories && o.targetCategories.length > 0) {
-        const matches = o.targetCategories.some(tc => {
-          const normCc = playingCat.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-          const normTc = tc.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-          
-          if (normTc === "filmes" && (normCc === "filme" || normCc === "anime")) return true;
-          if (normTc === "series" && normCc === "serie") return true;
-          if (normTc === "musica" && normCc === "musica") return true;
-          if (normTc === "padrao") {
-            return !["filme", "anime", "serie", "musica"].includes(normCc);
-          }
-          return normCc.includes(normTc) || normTc.includes(normCc);
-        });
-
-        if (matches) {
-          matchedIds.push(o.id);
-        }
+      if (o.id === "o-ecp") return;
+      if (o.active && matchesOverlayCategory(content, o.targetCategories)) {
+        matchedIds.push(o.id);
       }
     });
 
@@ -1692,21 +1777,25 @@ async function startServer() {
       );
 
       if (o.active && o.overlayType === "file" && o.htmlFilePath) {
+        const resolvedPath = resolveOverlayHtmlFilePath(o.htmlFilePath);
         if (isVideoFile) {
           isVideo = true;
-          if (o.htmlFilePath.toLowerCase().endsWith(".webm")) {
-            videoUrl = `file:///${o.htmlFilePath.replace(/\\/g, "/")}`;
+          const filePathToUse = resolvedPath || o.htmlFilePath;
+          if (filePathToUse.toLowerCase().endsWith(".webm")) {
+            videoUrl = `/api/media/stream-local?path=${encodeURIComponent(filePathToUse)}`;
           } else {
-            videoUrl = `/api/media/stream-local?path=${encodeURIComponent(o.htmlFilePath)}`;
+            videoUrl = `/api/media/stream-local?path=${encodeURIComponent(filePathToUse)}`;
           }
-        } else {
+        } else if (resolvedPath) {
           try {
-            if (fs.existsSync(o.htmlFilePath)) {
-              code = fs.readFileSync(o.htmlFilePath, "utf-8");
-            }
+            code = fs.readFileSync(resolvedPath, "utf-8");
+            missingOverlayFilesWarned.delete(o.htmlFilePath);
           } catch (err: any) {
-            console.error(`[Overlay File Reader] Erro ao ler arquivo ${o.htmlFilePath} para ${o.name}:`, err.message);
+            console.error(`[Overlay File Reader] Erro ao ler arquivo ${resolvedPath} para ${o.name}:`, err.message);
           }
+        } else if (!missingOverlayFilesWarned.has(o.htmlFilePath)) {
+          missingOverlayFilesWarned.add(o.htmlFilePath);
+          console.warn(`[Overlay File Reader] Arquivo não encontrado para "${o.name}": ${o.htmlFilePath}`);
         }
       }
 
@@ -1790,41 +1879,41 @@ async function startServer() {
     }
     
     // Auto-active matching overlays based on content brand categories
+    // (o-ecp is strictly gated by the final-30s ecpActive rule below)
     if (injected.currentContent && !injected.isBreakActive && !injected.emergencyActive) {
-      const playingCat = injected.currentContent.type || "";
       processedOverlays.forEach(o => {
-        if (o.active && o.targetCategories && o.targetCategories.length > 0) {
-          // Check if playing type matches one of selected targetCategories
-          const matches = o.targetCategories.some(tc => {
-            const normCc = playingCat.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-            const normTc = tc.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-            
-            if (normTc === "filmes" && (normCc === "filme" || normCc === "anime")) return true;
-            if (normTc === "series" && normCc === "serie") return true;
-            if (normTc === "musica" && normCc === "musica") return true;
-            if (normTc === "padrao") {
-              return !["filme", "anime", "serie", "musica"].includes(normCc);
-            }
-            return normCc.includes(normTc) || normTc.includes(normCc);
-          });
-
-          if (matches && !currentOverlayIds.includes(o.id)) {
+        if (!o.active || o.id === "o-ecp") return;
+        if (matchesOverlayCategory(injected.currentContent, o.targetCategories)) {
+          if (!currentOverlayIds.includes(o.id)) {
             currentOverlayIds.push(o.id);
           }
         }
       });
+    } else {
+      currentOverlayIds = currentOverlayIds.filter((id) => id !== "o-ecp");
+    }
+
+    // Ensure o-ecp never leaks outside the final 30s window
+    if (!ecpActive) {
+      currentOverlayIds = currentOverlayIds.filter((id) => id !== "o-ecp");
     }
 
     const nowMs = Date.now();
     const triggeredOverlayIds = broadcastEngine.getManualTriggeredOverlayIds();
 
-    // Activate Lottie / media / video overlays matching trigger rules or manual callouts
+    // Activate Lottie / media / video / HTML-file overlays matching trigger rules or manual callouts
     processedOverlays.forEach(o => {
+      if (!o.active || o.id === "o-ecp") return;
+      const hasCategories = Array.isArray(o.targetCategories) && o.targetCategories.length > 0;
       const isDynamic = o.overlayType === "lottie" || o.overlayType === "media" || Boolean(o.lottieTrigger);
-      if (isDynamic && o.active && broadcastEngine.isOverlayTriggered(o, injected, nowMs)) {
+      const isUntargetedHtmlFile = o.overlayType === "file" && !hasCategories && o.lottieTrigger !== "manual" && !injected.emergencyActive;
+
+      if (isDynamic && broadcastEngine.isOverlayTriggered(o, injected, nowMs)) {
         if (!currentOverlayIds.includes(o.id)) {
           currentOverlayIds.push(o.id);
         }
+      } else if (isUntargetedHtmlFile && !currentOverlayIds.includes(o.id)) {
+        currentOverlayIds.push(o.id);
       }
     });
 
@@ -1872,6 +1961,20 @@ async function startServer() {
       showAutoWatermark: config.showAutoWatermark !== false,
       showAutoLowerThird: config.showAutoLowerThird !== false,
       showAutoRatingBadge: config.showAutoRatingBadge !== false,
+      autoWatermarkText: config.autoWatermarkText || config.stationName || "FPLAYOUT",
+      autoWatermarkImageUrl: config.autoWatermarkImageUrl || "",
+      autoWatermarkPosition: config.autoWatermarkPosition || "top-right",
+      autoWatermarkColor: config.autoWatermarkColor || "#6366f1",
+      autoWatermarkOpacity: config.autoWatermarkOpacity !== undefined ? Math.max(0.1, Math.min(1, Number(config.autoWatermarkOpacity))) : 0.9,
+      autoLowerThirdNowLabel: config.autoLowerThirdNowLabel || "NO AR",
+      autoLowerThirdNextLabel: config.autoLowerThirdNextLabel || "A SEGUIR",
+      autoLowerThirdAccentColor: config.autoLowerThirdAccentColor || "#6366f1",
+      autoLowerThirdPosition: config.autoLowerThirdPosition || "bottom-left",
+      autoLowerThirdMode: config.autoLowerThirdMode || "always",
+      autoRatingPosition: config.autoRatingPosition || "bottom-right",
+      autoRatingDurationSeconds: config.autoRatingDurationSeconds !== undefined ? Math.max(3, Math.min(120, Number(config.autoRatingDurationSeconds))) : 15,
+      autoRatingDefault: config.autoRatingDefault || "L",
+      currentRatingTag: injected.currentContent?.ratingTag || config.autoRatingDefault || "L",
       liveAlertText: broadcastEngine.getLiveAlertText()
     });
   });
@@ -6302,6 +6405,19 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       showAutoWatermark,
       showAutoLowerThird,
       showAutoRatingBadge,
+      autoWatermarkText,
+      autoWatermarkImageUrl,
+      autoWatermarkPosition,
+      autoWatermarkColor,
+      autoWatermarkOpacity,
+      autoLowerThirdNowLabel,
+      autoLowerThirdNextLabel,
+      autoLowerThirdAccentColor,
+      autoLowerThirdPosition,
+      autoLowerThirdMode,
+      autoRatingPosition,
+      autoRatingDurationSeconds,
+      autoRatingDefault,
       tmdbApiKey,
       realDebridApiKey,
       geminiApiKey,
@@ -6312,6 +6428,12 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       vpsMaxCacheMB,
       vpsHardwareProfile
     } = req.body;
+
+    const validCorners = ["top-right", "top-left", "bottom-right", "bottom-left"];
+    const validLowerCorners = ["bottom-left", "bottom-right"];
+    const validRatings = ["L", "10", "12", "14", "16", "18"];
+    const safeColor = (val: any, fallback: string) =>
+      typeof val === "string" && /^#[0-9a-fA-F]{3,8}$/.test(val.trim()) ? val.trim() : fallback;
     
     db.updateConfig({
       stationName: stationName !== undefined ? String(stationName).trim() : undefined,
@@ -6324,6 +6446,40 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       showAutoWatermark: showAutoWatermark !== undefined ? Boolean(showAutoWatermark) : undefined,
       showAutoLowerThird: showAutoLowerThird !== undefined ? Boolean(showAutoLowerThird) : undefined,
       showAutoRatingBadge: showAutoRatingBadge !== undefined ? Boolean(showAutoRatingBadge) : undefined,
+      autoWatermarkText: autoWatermarkText !== undefined ? String(autoWatermarkText).trim().slice(0, 48) : undefined,
+      autoWatermarkImageUrl: autoWatermarkImageUrl !== undefined ? String(autoWatermarkImageUrl).trim().slice(0, 500) : undefined,
+      autoWatermarkPosition:
+        autoWatermarkPosition !== undefined && validCorners.includes(String(autoWatermarkPosition))
+          ? (String(autoWatermarkPosition) as any)
+          : undefined,
+      autoWatermarkColor: autoWatermarkColor !== undefined ? safeColor(autoWatermarkColor, "#6366f1") : undefined,
+      autoWatermarkOpacity:
+        autoWatermarkOpacity !== undefined
+          ? Math.max(0.1, Math.min(1, Number(autoWatermarkOpacity) || 0.9))
+          : undefined,
+      autoLowerThirdNowLabel: autoLowerThirdNowLabel !== undefined ? String(autoLowerThirdNowLabel).trim().slice(0, 28) : undefined,
+      autoLowerThirdNextLabel: autoLowerThirdNextLabel !== undefined ? String(autoLowerThirdNextLabel).trim().slice(0, 28) : undefined,
+      autoLowerThirdAccentColor: autoLowerThirdAccentColor !== undefined ? safeColor(autoLowerThirdAccentColor, "#6366f1") : undefined,
+      autoLowerThirdPosition:
+        autoLowerThirdPosition !== undefined && validLowerCorners.includes(String(autoLowerThirdPosition))
+          ? (String(autoLowerThirdPosition) as any)
+          : undefined,
+      autoLowerThirdMode:
+        autoLowerThirdMode !== undefined && (autoLowerThirdMode === "always" || autoLowerThirdMode === "start_end")
+          ? autoLowerThirdMode
+          : undefined,
+      autoRatingPosition:
+        autoRatingPosition !== undefined && validCorners.includes(String(autoRatingPosition))
+          ? (String(autoRatingPosition) as any)
+          : undefined,
+      autoRatingDurationSeconds:
+        autoRatingDurationSeconds !== undefined
+          ? Math.max(3, Math.min(120, Math.round(Number(autoRatingDurationSeconds) || 15)))
+          : undefined,
+      autoRatingDefault:
+        autoRatingDefault !== undefined && validRatings.includes(String(autoRatingDefault).toUpperCase())
+          ? String(autoRatingDefault).toUpperCase()
+          : undefined,
       tmdbApiKey: tmdbApiKey !== undefined ? String(tmdbApiKey).trim() : undefined,
       realDebridApiKey: realDebridApiKey !== undefined ? String(realDebridApiKey).trim() : undefined,
       geminiApiKey: geminiApiKey !== undefined ? String(geminiApiKey).trim() : undefined,

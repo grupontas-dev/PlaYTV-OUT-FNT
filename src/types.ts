@@ -95,6 +95,19 @@ export interface PlayoutConfig {
   showAutoWatermark?: boolean;   // Logotipo de Marca d'água automática (FPlayout TV)
   showAutoLowerThird?: boolean;  // Nome do programa no canto inferior (No Ar / A Seguir)
   showAutoRatingBadge?: boolean; // Classificação Indicativa de faixa etária baseada no TMDB
+  autoWatermarkText?: string;
+  autoWatermarkImageUrl?: string;
+  autoWatermarkPosition?: "top-right" | "top-left" | "bottom-right" | "bottom-left";
+  autoWatermarkColor?: string;
+  autoWatermarkOpacity?: number;
+  autoLowerThirdNowLabel?: string;
+  autoLowerThirdNextLabel?: string;
+  autoLowerThirdAccentColor?: string;
+  autoLowerThirdPosition?: "bottom-left" | "bottom-right";
+  autoLowerThirdMode?: "always" | "start_end";
+  autoRatingPosition?: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  autoRatingDurationSeconds?: number;
+  autoRatingDefault?: string;
 
   // Otimização de Recursos & Servidor (VPS)
   vpsEcoMode?: boolean; // Modo econômico de baixo consumo de CPU/RAM para VPS básica (1-2 vCPU, 2-4GB RAM)
@@ -115,6 +128,10 @@ export interface PlayoutConfig {
   encoderPreset?: "ultrafast" | "veryfast" | "fast" | "medium";
   rtmpPushUrl?: string;
   rtmpPushPreset?: "480p" | "720p" | "1080p";
+  rtmpIngestEnabled?: boolean;
+  rtmpIngestPort?: number;
+  rtmpIngestKey?: string;
+  rtmpAutoTakeover?: boolean;
   autoBroadcastOnBoot?: boolean;
   autoLaunchServices?: Record<string, boolean>;
   offlineSlateUpdatedAt?: number;
@@ -296,4 +313,55 @@ export interface EncoderConfigSnapshot {
   speedPreset: "ultrafast" | "veryfast" | "fast" | "medium";
 }
 
+export type AudienceSourceKind = "playout" | "obs_live" | "break" | "offline";
 
+export interface AudienceMinuteBucket {
+  minuteTs: number;
+  label: string;
+  activeViewers: number;
+  avgViewers: number;
+  peakViewers: number;
+  uniqueViewers: number;
+  hlsViewers: number;
+  tsViewers: number;
+  requests: number;
+  bytesServed: number;
+  programTitle: string;
+  source: AudienceSourceKind;
+}
+
+export interface AudienceProgramStat {
+  title: string;
+  source: AudienceSourceKind;
+  minutes: number;
+  peakViewers: number;
+  avgViewers: number;
+  bytesServed: number;
+}
+
+export interface AudienceStatsSnapshot {
+  generatedAt: number;
+  windowMinutes: number;
+  live: {
+    totalViewers: number;
+    hlsViewers: number;
+    tsViewers: number;
+    currentMinutePeak: number;
+    currentProgramTitle: string;
+    currentSource: AudienceSourceKind;
+  };
+  summary: {
+    sessionPeakViewers: number;
+    sessionPeakAt: number | null;
+    windowPeakViewers: number;
+    windowPeakAt: number | null;
+    avgViewersWindow: number;
+    uniqueInWindow: number;
+    totalRequests: number;
+    bytesServedWindow: number;
+    totalBytesServed: number;
+    avgWatchSeconds: number;
+  };
+  series: AudienceMinuteBucket[];
+  programRanking: AudienceProgramStat[];
+}

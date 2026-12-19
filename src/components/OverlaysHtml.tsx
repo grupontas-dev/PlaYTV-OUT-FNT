@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import LottieOverlayPlayer, { getOverlayPositionClasses } from "./LottieOverlayPlayer.js";
 import LiveHlsPlayer from "./LiveHlsPlayer.js";
@@ -33,6 +33,8 @@ interface CustomOverlay {
   bakedVideoPath?: string;
 }
 
+type CornerPosition = "top-right" | "top-left" | "bottom-right" | "bottom-left";
+
 interface OverlayState {
   isPlaying: boolean;
   logoVisible: boolean;
@@ -44,6 +46,7 @@ interface OverlayState {
     url: string;
     duration: number;
     overlay: string;
+    ratingTag?: string;
   } | null;
   isBreakActive: boolean;
   currentBreakAsset: {
@@ -75,52 +78,158 @@ interface OverlayState {
   activeBreakDuration?: number;
   stationName?: string;
   liveAlertText?: string;
+  showAutoWatermark?: boolean;
+  showAutoLowerThird?: boolean;
+  showAutoRatingBadge?: boolean;
+  autoWatermarkText?: string;
+  autoWatermarkImageUrl?: string;
+  autoWatermarkPosition?: CornerPosition;
+  autoWatermarkColor?: string;
+  autoWatermarkOpacity?: number;
+  autoLowerThirdNowLabel?: string;
+  autoLowerThirdNextLabel?: string;
+  autoLowerThirdAccentColor?: string;
+  autoLowerThirdPosition?: "bottom-left" | "bottom-right";
+  autoLowerThirdMode?: "always" | "start_end";
+  autoRatingPosition?: CornerPosition;
+  autoRatingDurationSeconds?: number;
+  autoRatingDefault?: string;
+  currentRatingTag?: string;
 }
 
-function CustomOverlayLayer({ overlay, zIndex, shouldFadeOut, data }: { overlay: CustomOverlay; zIndex: number; shouldFadeOut: boolean; data: any; key?: string }) {
+const RATING_META: Record<string, { bg: string; label: string; desc: string }> = {
+  L: { bg: "#16a34a", label: "L", desc: "Livre para todos os públicos" },
+  "10": { bg: "#0284c7", label: "10", desc: "Não recomendado para menores de 10 anos" },
+  "12": { bg: "#eab308", label: "12", desc: "Não recomendado para menores de 12 anos" },
+  "14": { bg: "#f97316", label: "14", desc: "Não recomendado para menores de 14 anos" },
+  "16": { bg: "#dc2626", label: "16", desc: "Não recomendado para menores de 16 anos" },
+  "18": { bg: "#111827", label: "18", desc: "Não recomendado para menores de 18 anos" },
+};
+
+function getCornerClasses(position: CornerPosition = "top-right"): string {
+  switch (position) {
+    case "top-left":
+      return "top-10 left-14";
+    case "bottom-left":
+      return "bottom-12 left-14";
+    case "bottom-right":
+      return "bottom-12 right-14";
+    case "top-right":
+    default:
+      return "top-10 right-14";
+  }
+}
+
+function normalizeRatingTag(raw?: string): string {
+  const token = String(raw || "L").trim().toUpperCase();
+  if (token === "G" || token === "LIVRE" || token === "") return "L";
+  if (["L", "10", "12", "14", "16", "18"].includes(token)) return token;
+  const num = token.match(/\d+/);
+  if (num && ["10", "12", "14", "16", "18"].includes(num[0])) return num[0];
+  return "L";
+}
+
+function populateOverlayPlaceholders(rawCode: string, currentTitle: string, nextTitle: string, afterTitle: string): string {
+  let hashtag = "#VTXPlayout";
+  if (currentTitle) {
+    const clean = currentTitle
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-zA-Z0-9\s]/g, "")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((word: string) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+      .join("");
+    if (clean) hashtag = `#${clean}NaVTX`;
+  }
+
+  return (rawCode || "")
+    .replace(/{agora}/gi, currentTitle)
+    .replace(/{now}/gi, currentTitle)
+    .replace(/{aseguir}/gi, nextTitle)
+    .replace(/{next}/gi, nextTitle)
+    .replace(/{depois}/gi, afterTitle)
+    .replace(/{later}/gi, afterTitle)
+    .replace(/{hashtag}/gi, hashtag);
+}
+
+function buildSandboxedHtmlDoc(populatedCode: string): string {
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const injectedHead = `${origin ? `<base href="${origin}/" />` : ""}<style id="fplayout-overlay-transparency">html, body { background: transparent !important; background-color: transparent !important; margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; pointer-events: none !important; }</style>`;
+
+  if (/<!doctype|<html\b/i.test(populatedCode)) {
+    if (/<head[^>]*>/i.test(populatedCode)) {
+      return populatedCode.replace(/<head([^>]*)>/i, `<head$1>${injectedHead}`);
+    }
+    return populatedCode.replace(/<html([^>]*)>/i, `<html$1><head>${injectedHead}</head>`);
+  }
+
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+${injectedHead}
+</head>
+<body>
+${populatedCode}
+</body>
+</html>`;
+}
+
+function CustomOverlayLayer({
+  overlay,
+  zIndex,
+  shouldFadeOut,
+  data
+}: {
+  overlay: CustomOverlay;
+  zIndex: number;
+  shouldFadeOut: boolean;
+  data: OverlayState;
+  key?: string;
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const lastHtmlRef = useRef<string>("");
 
   const currentTitle = data?.currentContent?.title || "";
   const nextTitle = data?.nextContent?.title || "";
   const afterTitle = data?.afterContent?.title || "";
 
+  const isHtmlOverlay = !overlay.isVideo && overlay.overlayType !== "lottie" && overlay.overlayType !== "media";
+  const populatedCode = useMemo(() => {
+    if (!isHtmlOverlay) return "";
+    return populateOverlayPlaceholders(overlay.code || "", currentTitle, nextTitle, afterTitle);
+  }, [isHtmlOverlay, overlay.code, currentTitle, nextTitle, afterTitle]);
+
+  const shouldUseIframe = useMemo(() => {
+    if (!isHtmlOverlay || !populatedCode.trim()) return false;
+    return (
+      overlay.overlayType === "file" ||
+      /<!doctype|<html\b|<head\b|<body\b|<script\b/i.test(populatedCode)
+    );
+  }, [isHtmlOverlay, overlay.overlayType, populatedCode]);
+
+  const iframeDoc = useMemo(() => {
+    if (!shouldUseIframe) return "";
+    return buildSandboxedHtmlDoc(populatedCode);
+  }, [shouldUseIframe, populatedCode]);
+
   useEffect(() => {
-    if (overlay.isVideo || overlay.overlayType === "lottie" || overlay.overlayType === "media") return;
+    if (!isHtmlOverlay || shouldUseIframe) return;
     if (!containerRef.current) return;
+    if (lastHtmlRef.current === populatedCode) return;
 
+    lastHtmlRef.current = populatedCode;
     containerRef.current.innerHTML = "";
-
     try {
-      let hashtag = "";
-      if (currentTitle) {
-        const clean = currentTitle
-          .normalize("NFD")
-          .replace(/[\u0300-\u036f]/g, "")
-          .replace(/[^a-zA-Z0-9\s]/g, "")
-          .split(/\s+/)
-          .map((word: string) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-          .join("");
-        hashtag = `#${clean}NaVTX`;
-      } else {
-        hashtag = "#VTXPlayout";
-      }
-
-      const populatedCode = overlay.code
-        .replace(/{agora}/gi, currentTitle)
-        .replace(/{now}/gi, currentTitle)
-        .replace(/{aseguir}/gi, nextTitle)
-        .replace(/{next}/gi, nextTitle)
-        .replace(/{depois}/gi, afterTitle)
-        .replace(/{later}/gi, afterTitle)
-        .replace(/{hashtag}/gi, hashtag);
-
       const range = document.createRange();
       const documentFragment = range.createContextualFragment(populatedCode);
       containerRef.current.appendChild(documentFragment);
     } catch (err) {
       console.error(`Erro ao montar overlay customizado ${overlay.id}:`, err);
     }
-  }, [overlay.code, overlay.id, overlay.overlayType, currentTitle, nextTitle, afterTitle, overlay.isVideo]);
+  }, [isHtmlOverlay, shouldUseIframe, populatedCode, overlay.id]);
 
   if (overlay.overlayType === "lottie" && (overlay.lottieJson || overlay.lottieUrl)) {
     const placeholders = {
@@ -229,6 +338,25 @@ function CustomOverlayLayer({ overlay, zIndex, shouldFadeOut, data }: { overlay:
     );
   }
 
+  if (shouldUseIframe) {
+    return (
+      <div
+        className="absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-500 ease-in-out"
+        style={{ zIndex, opacity: shouldFadeOut ? 0 : 1 }}
+      >
+        <iframe
+          key={overlay.id}
+          title={overlay.name || overlay.id}
+          srcDoc={iframeDoc}
+          sandbox="allow-scripts allow-same-origin"
+          allow="autoplay"
+          className="w-full h-full border-0 bg-transparent pointer-events-none"
+          style={{ backgroundColor: "transparent" }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       ref={containerRef}
@@ -324,7 +452,7 @@ export default function OverlaysHtml() {
     };
 
     fetchOverlays();
-    const interval = setInterval(fetchOverlays, isCompositorMode ? 800 : 1200);
+    const interval = setInterval(fetchOverlays, isCompositorMode ? 500 : 1000);
     return () => clearInterval(interval);
   }, [isLiveViewer, isCompositorMode]);
 
@@ -377,6 +505,38 @@ export default function OverlaysHtml() {
     return <div className="fixed inset-0 bg-transparent pointer-events-none" />;
   }
 
+  const isOnAir = Boolean(data.isPlaying && !data.emergencyActive);
+  const showProgramGraphics = Boolean(isOnAir && data.currentContent && !data.isBreakActive);
+  const elapsed = Number(data.elapsedSeconds || 0);
+  const totalDur = Number(data.duration || 0);
+
+  // Automatic Watermark config
+  const wmEnabled = data.showAutoWatermark !== false && isOnAir;
+  const wmText = (data.autoWatermarkText || data.stationName || "FPLAYOUT").trim();
+  const wmImageUrl = (data.autoWatermarkImageUrl || "").trim();
+  const wmPos = getCornerClasses(data.autoWatermarkPosition || "top-right");
+  const wmColor = data.autoWatermarkColor || "#6366f1";
+  const wmOpacity = Math.max(0.1, Math.min(1, Number(data.autoWatermarkOpacity ?? 0.9)));
+
+  // Automatic Lower Third config
+  const ltMode = data.autoLowerThirdMode || "always";
+  const ltInWindow =
+    ltMode === "always" ||
+    elapsed <= 15 ||
+    (totalDur > 0 && totalDur - elapsed <= 20);
+  const ltEnabled = data.showAutoLowerThird !== false && showProgramGraphics && ltInWindow;
+  const ltPos = data.autoLowerThirdPosition === "bottom-right" ? "bottom-12 right-14" : "bottom-12 left-14";
+  const ltAccent = data.autoLowerThirdAccentColor || "#6366f1";
+  const ltNowLabel = (data.autoLowerThirdNowLabel || "NO AR").trim();
+  const ltNextLabel = (data.autoLowerThirdNextLabel || "A SEGUIR").trim();
+
+  // Automatic Rating Badge config
+  const ratingDuration = Math.max(3, Math.min(120, Number(data.autoRatingDurationSeconds ?? 15)));
+  const ratingKey = normalizeRatingTag(data.currentRatingTag || data.currentContent?.ratingTag || data.autoRatingDefault);
+  const ratingMeta = RATING_META[ratingKey] || RATING_META.L;
+  const ratingPos = getCornerClasses(data.autoRatingPosition || "bottom-right");
+  const ratingEnabled = data.showAutoRatingBadge !== false && showProgramGraphics && elapsed >= 0 && elapsed <= ratingDuration;
+
   return (
     <div
       className="fixed inset-0 w-full h-full overflow-hidden text-white font-sans bg-transparent select-none pointer-events-none"
@@ -395,6 +555,109 @@ export default function OverlaysHtml() {
         className="overflow-hidden bg-transparent"
         id="global-1080p-virtual-viewport"
       >
+        {/* AUTOMATIC WATERMARK */}
+        <AnimatePresence>
+          {wmEnabled && (
+            <motion.div
+              key="auto-watermark"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: wmOpacity }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.4 }}
+              className={`absolute ${wmPos} z-[60] pointer-events-none`}
+              id="auto-watermark-layer"
+            >
+              {wmImageUrl ? (
+                <img
+                  src={wmImageUrl}
+                  alt={wmText}
+                  className="max-h-20 max-w-[300px] object-contain drop-shadow-[0_4px_12px_rgba(0,0,0,0.65)]"
+                />
+              ) : (
+                <div className="flex items-center gap-3 px-5 py-2.5 rounded-full bg-slate-950/65 border border-white/15 shadow-[0_6px_20px_rgba(0,0,0,0.45)]">
+                  <span
+                    className="w-3 h-3 rounded-full animate-pulse shrink-0"
+                    style={{ backgroundColor: wmColor, boxShadow: `0 0 12px ${wmColor}` }}
+                  />
+                  <span className="text-lg font-black tracking-[0.18em] uppercase font-mono text-white/95 whitespace-nowrap">
+                    {wmText}
+                  </span>
+                </div>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* AUTOMATIC LOWER THIRD */}
+        <AnimatePresence>
+          {ltEnabled && data.currentContent && (
+            <motion.div
+              key="auto-lower-third"
+              initial={{ opacity: 0, x: data.autoLowerThirdPosition === "bottom-right" ? 36 : -36 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: data.autoLowerThirdPosition === "bottom-right" ? 36 : -36 }}
+              transition={{ duration: 0.45, ease: "easeOut" }}
+              className={`absolute ${ltPos} z-[65] max-w-[680px] min-w-[380px] bg-slate-950/90 border border-white/15 rounded-xl px-6 py-4 shadow-[0_12px_32px_rgba(0,0,0,0.55)] pointer-events-none`}
+              style={
+                data.autoLowerThirdPosition === "bottom-right"
+                  ? { borderRightWidth: "6px", borderRightColor: ltAccent, textAlign: "right" }
+                  : { borderLeftWidth: "6px", borderLeftColor: ltAccent }
+              }
+              id="auto-lower-third-layer"
+            >
+              <span
+                className="inline-block px-2.5 py-0.5 rounded text-xs font-black tracking-[0.14em] uppercase mb-1.5 text-white"
+                style={{ backgroundColor: ltAccent }}
+              >
+                {ltNowLabel}
+              </span>
+              <div className="text-2xl font-extrabold tracking-tight text-white truncate">
+                {data.currentContent.title}
+              </div>
+              {data.nextContent && (
+                <div className="mt-2 pt-2 border-t border-white/10">
+                  <div className="text-[11px] font-bold tracking-[0.14em] uppercase text-slate-400 font-mono">
+                    {ltNextLabel}
+                  </div>
+                  <div className="text-base font-semibold text-slate-200 truncate">
+                    {data.nextContent.title}
+                  </div>
+                </div>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* AUTOMATIC RATING BADGE (CLASSIND) */}
+        <AnimatePresence>
+          {ratingEnabled && (
+            <motion.div
+              key="auto-rating-badge"
+              initial={{ opacity: 0, scale: 0.9 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.9 }}
+              transition={{ duration: 0.4 }}
+              className={`absolute ${ratingPos} z-[68] flex items-center gap-4 bg-slate-950/92 border border-white/15 rounded-xl px-5 py-3.5 shadow-[0_12px_32px_rgba(0,0,0,0.55)] pointer-events-none`}
+              id="auto-rating-badge-layer"
+            >
+              <div
+                className="w-14 h-14 rounded-lg flex items-center justify-center text-3xl font-black text-white shrink-0 border border-white/20"
+                style={{ backgroundColor: ratingMeta.bg }}
+              >
+                {ratingMeta.label}
+              </div>
+              <div className="flex flex-col max-w-[300px]">
+                <span className="text-xs font-bold tracking-[0.14em] uppercase text-slate-400 font-mono">
+                  Classificação Indicativa
+                </span>
+                <span className="text-sm font-bold text-white leading-snug">
+                  {ratingMeta.desc}
+                </span>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* LIVE ALERT BANNER */}
         <AnimatePresence>
           {data.liveAlertText && !data.emergencyActive && (

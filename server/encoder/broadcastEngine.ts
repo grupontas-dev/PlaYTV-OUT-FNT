@@ -26,10 +26,15 @@ import {
   type EncoderSpeedPreset,
   type ResolutionPresetId,
 } from "./hardware.js";
+import { AudienceTracker, type AudienceContext } from "./audienceTracker.js";
+import type { AudienceSourceKind } from "../../src/types.js";
+
+export type ProgramMode = "auto" | "playout" | "obs_live";
+export type ActiveProgramSource = "playout" | "obs_live";
 
 export interface DvrMarker {
   id: string;
-  kind: "program" | "break";
+  kind: "program" | "break" | "obs_live";
   title: string;
   timestamp: number;
   isoDate: string;
@@ -81,6 +86,7 @@ export class BroadcastEngine {
   private recentLogs: string[] = [];
 
   private mpegTsClients = new Set<express.Response>();
+  private audienceTracker: AudienceTracker;
   private readonly MAX_HTTP_STREAM_VIEWERS = 25;
   private readonly HLS_DVR_SECONDS = 300; // rolling 5-minute DVR window
 
@@ -159,6 +165,26 @@ export class BroadcastEngine {
     process: null as ReturnType<typeof spawn> | null,
   };
 
+  private programMode: ProgramMode = "auto";
+  private activeSource: ActiveProgramSource = "playout";
+
+  private obsIngestState = {
+    enabled: true,
+    port: 1935,
+    streamKey: "",
+    autoTakeover: true,
+    listening: false,
+    connected: false,
+    connectedAt: null as number | null,
+    bitrateKbps: 0,
+    bytesSinceTick: 0,
+    lastDataAt: 0,
+    lastError: null as string | null,
+    proc: null as ReturnType<typeof spawn> | null,
+    restartTimer: null as ReturnType<typeof setTimeout> | null,
+    tsState: { tsRemainder: Buffer.alloc(0) },
+  };
+
   private intervals: NodeJS.Timeout[] = [];
 
   constructor(deps: BroadcastEngineDeps) {
@@ -166,6 +192,7 @@ export class BroadcastEngine {
     this.hlsDir = path.join(deps.dataDir, "hls");
     this.hlsPlaylistPath = path.join(this.hlsDir, "stream_gen_1.m3u8");
     this.hlsTextDir = path.join(deps.dataDir, "hls_text");
+    this.audienceTracker = new AudienceTracker(path.join(deps.dataDir, "audience_stats.json"));
     this.initFonts();
     this.loadConfigIntoState();
   }
@@ -203,6 +230,14 @@ export class BroadcastEngine {
     if (!cfg.webTvKeyintSeconds) cfgPatch.webTvKeyintSeconds = 2;
     if (!cfg.encoderHardware) cfgPatch.encoderHardware = "auto";
     if (!cfg.encoderPreset) cfgPatch.encoderPreset = "ultrafast";
+    if (cfg.rtmpIngestEnabled === undefined) cfgPatch.rtmpIngestEnabled = true;
+    if (!cfg.rtmpIngestPort || cfg.rtmpIngestPort < 1024 || cfg.rtmpIngestPort > 65535) {
+      cfgPatch.rtmpIngestPort = 1935;
+    }
+    if (!cfg.rtmpIngestKey || typeof cfg.rtmpIngestKey !== "string" || !cfg.rtmpIngestKey.trim()) {
+      cfgPatch.rtmpIngestKey = crypto.randomBytes(12).toString("hex");
+    }
+    if (cfg.rtmpAutoTakeover === undefined) cfgPatch.rtmpAutoTakeover = true;
 
     if (Object.keys(cfgPatch).length > 0) {
       this.deps.db.updateConfig(cfgPatch);
@@ -245,6 +280,11 @@ export class BroadcastEngine {
     this.broadcastState.hardware = updated.encoderHardware || "auto";
     this.broadcastState.speedPreset = updated.encoderPreset || "ultrafast";
     this.rtmpState.preset = (updated.rtmpPushPreset || "720p") as "480p" | "720p" | "1080p";
+
+    this.obsIngestState.enabled = updated.rtmpIngestEnabled !== false;
+    this.obsIngestState.port = Math.max(1024, Math.min(65535, Math.round(Number(updated.rtmpIngestPort) || 1935)));
+    this.obsIngestState.streamKey = (updated.rtmpIngestKey || crypto.randomBytes(12).toString("hex")).trim();
+    this.obsIngestState.autoTakeover = updated.rtmpAutoTakeover !== false;
   }
 
   public init() {
@@ -253,10 +293,15 @@ export class BroadcastEngine {
     this.startWatchdogs();
 
     const hw = detectEncoderHardware(false);
-    if (hw.ffmpegAvailable && this.broadcastState.active) {
-      this.broadcastState.startedAt = Date.now();
-      this.startHlsMuxer(false);
-      this.spawnPlayoutProducer();
+    if (hw.ffmpegAvailable) {
+      if (this.broadcastState.active) {
+        this.broadcastState.startedAt = Date.now();
+        this.startHlsMuxer(false);
+        this.spawnPlayoutProducer();
+      }
+      if (this.obsIngestState.enabled) {
+        this.startObsIngestListener();
+      }
     }
 
     process.on("exit", () => this.shutdown());
@@ -286,10 +331,16 @@ export class BroadcastEngine {
   }
 
   public isBroadcastActive(): boolean {
-    return this.broadcastState.active && Boolean(this.broadcastState.playoutProc);
+    return (
+      this.broadcastState.active &&
+      (Boolean(this.broadcastState.playoutProc) || (this.activeSource === "obs_live" && this.obsIngestState.connected))
+    );
   }
 
   public getBroadcastPid(): number | null {
+    if (this.activeSource === "obs_live" && this.obsIngestState.proc?.pid) {
+      return this.obsIngestState.proc.pid;
+    }
     return this.broadcastState.playoutProc?.pid || null;
   }
 
@@ -335,18 +386,29 @@ export class BroadcastEngine {
   public shutdown() {
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals = [];
+    this.audienceTracker.flush();
     void this.overlayCompositor.stop();
+    this.killObsIngestProcess();
     this.killStandbyProducer();
     this.killPlayoutProducer();
     this.killHlsMuxer();
     this.killRtmpProcess();
   }
 
+  public isUsingChromiumOverlay(): boolean {
+    if (!this.overlayCompositor.isActive()) return false;
+    const status = this.overlayCompositor.getStatus();
+    return status.width === this.broadcastState.width && status.height === this.broadcastState.height;
+  }
+
   public triggerManualOverlay(id: string, durationSeconds: number) {
     this.manualTriggeredOverlayIds.set(id, Date.now() + durationSeconds * 1000);
-    if (this.broadcastState.active) {
-      this.spawnPlayoutProducer();
+    if (!this.broadcastState.active) return;
+    if (this.isUsingChromiumOverlay()) {
+      this.pushEngineLog(`[Overlay] Lottie/chamada (${id}) disparado ao vivo sem reiniciar o vídeo.`);
+      return;
     }
+    this.spawnPlayoutProducer();
   }
 
   public deleteManualTrigger(id: string) {
@@ -362,13 +424,16 @@ export class BroadcastEngine {
   }
 
   public refreshProducerNow() {
-    if (this.broadcastState.active) {
-      this.spawnPlayoutProducer();
+    if (!this.broadcastState.active) return;
+    if (this.isUsingChromiumOverlay()) {
+      this.pushEngineLog("[Overlay] Compositor HTML/CDP 60fps ativo — atualização aplicada ao vivo sem reiniciar o vídeo.");
+      return;
     }
+    this.spawnPlayoutProducer();
   }
 
   public notifyPlayoutTransition() {
-    if (!this.broadcastState.active) return;
+    if (!this.broadcastState.active || this.activeSource === "obs_live") return;
     const source = this.getActiveMediaInputForFfmpeg();
     if (source.sourceKey !== this.broadcastState.currentSourceKey || !this.broadcastState.playoutProc) {
       this.spawnPlayoutProducer();
@@ -380,6 +445,9 @@ export class BroadcastEngine {
       rtmpActive: this.rtmpState.active,
       webTvActive: this.broadcastState.active,
       generation: this.generation,
+      programMode: this.programMode,
+      activeSource: this.activeSource,
+      obsIngestConnected: this.obsIngestState.connected,
     };
   }
 
@@ -439,7 +507,10 @@ export class BroadcastEngine {
     this.dvrMarkers.push({
       id: `mk_${now}_${crypto.randomBytes(3).toString("hex")}`,
       kind,
-      title: (title || (kind === "break" ? "Intervalo" : "Programação")).slice(0, 80),
+      title: (
+        title ||
+        (kind === "break" ? "Intervalo" : kind === "obs_live" ? "OBS Studio ao vivo" : "Programação")
+      ).slice(0, 80),
       timestamp: now,
       isoDate: new Date(now).toISOString(),
       durationSeconds,
@@ -597,6 +668,48 @@ export class BroadcastEngine {
     } catch {
       return rawUrl ? "rtmp://••••" : "";
     }
+  }
+
+  private sanitizeSecretText(text: string): string {
+    if (!text) return "";
+    let out = text;
+    if (this.obsIngestState.streamKey && this.obsIngestState.streamKey.length >= 4) {
+      out = out.split(this.obsIngestState.streamKey).join("••••");
+    }
+    return out;
+  }
+
+  private resolveDesiredProgramSource(): ActiveProgramSource {
+    if (this.programMode === "playout") return "playout";
+    if (this.programMode === "obs_live") {
+      return this.obsIngestState.connected ? "obs_live" : "playout";
+    }
+    if (this.obsIngestState.autoTakeover && this.obsIngestState.connected) {
+      return "obs_live";
+    }
+    return "playout";
+  }
+
+  private getAudienceContext(): AudienceContext {
+    if (!this.broadcastState.active) {
+      return { programTitle: "Transmissão parada", source: "offline" };
+    }
+    if (this.activeSource === "obs_live" && this.obsIngestState.connected) {
+      return { programTitle: "OBS Studio ao vivo", source: "obs_live" };
+    }
+    const np = this.deps.db.getNowPlaying();
+    if (np.emergencyActive) {
+      return { programTitle: "Fora do ar", source: "offline" };
+    }
+    if (np.isBreakActive) {
+      return {
+        programTitle: np.currentBreakAsset?.title || "Intervalo comercial",
+        source: "break",
+      };
+    }
+    const title = np.currentContent?.title || this.broadcastState.currentTitle || "Aguardando programação";
+    const source: AudienceSourceKind = np.currentContent ? "playout" : "offline";
+    return { programTitle: title, source };
   }
 
   private isValidRtmpDestination(urlStr: string): boolean {
@@ -951,6 +1064,7 @@ export class BroadcastEngine {
         const isLottie = o.overlayType === "lottie";
         const isMedia = o.overlayType === "media" || Boolean(o.mediaUrl) || Boolean(o.isVideo && o.videoUrl);
         if (!isLottie && !isMedia) return false;
+        if (isLottie && !o.bakedVideoPath) return false;
         const candidateUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl;
         if (!candidateUrl) return false;
         return this.isOverlayTriggeredNow(o, np, nowMs);
@@ -1356,6 +1470,178 @@ export class BroadcastEngine {
     }
   }
 
+  private killObsIngestProcess() {
+    if (this.obsIngestState.restartTimer) {
+      clearTimeout(this.obsIngestState.restartTimer);
+      this.obsIngestState.restartTimer = null;
+    }
+    if (this.obsIngestState.proc) {
+      const proc = this.obsIngestState.proc;
+      this.obsIngestState.proc = null;
+      this.obsIngestState.listening = false;
+      this.obsIngestState.connected = false;
+      this.obsIngestState.connectedAt = null;
+      this.obsIngestState.bitrateKbps = 0;
+      this.obsIngestState.bytesSinceTick = 0;
+      try {
+        proc.removeAllListeners("close");
+        proc.stdout?.removeAllListeners("data");
+      } catch {}
+      this.killProcessSafely(proc, 180);
+    } else {
+      this.obsIngestState.listening = false;
+      this.obsIngestState.connected = false;
+      this.obsIngestState.connectedAt = null;
+      this.obsIngestState.bitrateKbps = 0;
+      this.obsIngestState.bytesSinceTick = 0;
+    }
+  }
+
+  private startObsIngestListener() {
+    this.killObsIngestProcess();
+    const hw = detectEncoderHardware(false);
+    if (!this.obsIngestState.enabled || !hw.ffmpegAvailable) return;
+
+    const port = this.obsIngestState.port;
+    const key = this.obsIngestState.streamKey;
+    if (!key) return;
+
+    const listenUrl = `rtmp://0.0.0.0:${port}/live/${key}`;
+    const spec = buildVideoEncoderSpec({
+      hardware: this.broadcastState.hardware,
+      speedPreset: this.broadcastState.speedPreset,
+      bitrateKbps: this.broadcastState.bitrateKbps,
+      isSlate: false,
+      fps: this.broadcastState.targetFps,
+      keyintSeconds: this.broadcastState.keyintSeconds,
+      safeSoftwareFallback: this.useSafeSoftwareFallback,
+    });
+    const w = this.broadcastState.width;
+    const h = this.broadcastState.height;
+    const fps = this.broadcastState.targetFps;
+    const audioKbps = this.broadcastState.audioKbps;
+
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      ...spec.preInputArgs,
+      "-listen",
+      "1",
+      "-fflags",
+      "+genpts+discardcorrupt+nobuffer",
+      "-i",
+      listenUrl,
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
+      "-vf",
+      `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps}${spec.postFilterSuffix}`,
+      ...spec.encodeArgs,
+      "-c:a",
+      "aac",
+      "-b:a",
+      `${audioKbps}k`,
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      "-af",
+      "aresample=async=1:first_pts=0",
+      "-f",
+      "mpegts",
+      "-mpegts_flags",
+      "resend_headers+initial_discontinuity",
+      "pipe:1",
+    ];
+
+    this.obsIngestState.lastError = null;
+    this.obsIngestState.listening = true;
+    this.obsIngestState.connected = false;
+    this.obsIngestState.connectedAt = null;
+    this.obsIngestState.bitrateKbps = 0;
+    this.obsIngestState.bytesSinceTick = 0;
+    this.obsIngestState.tsState = { tsRemainder: Buffer.alloc(0) };
+
+    try {
+      const proc = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+      this.obsIngestState.proc = proc;
+      this.pushEngineLog(`[OBS RTMP] Escutando entrada ao vivo na porta ${port} (/live/••••)`);
+
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        if (this.obsIngestState.proc !== proc) return;
+        const now = Date.now();
+        this.obsIngestState.lastDataAt = now;
+        this.obsIngestState.bytesSinceTick += chunk.length;
+
+        if (!this.obsIngestState.connected) {
+          this.obsIngestState.connected = true;
+          this.obsIngestState.connectedAt = now;
+          this.obsIngestState.lastError = null;
+          this.pushEngineLog(`[OBS RTMP] Transmissão do OBS conectada na porta ${port}.`);
+          this.reconcileProgramSource(false, false);
+        }
+
+        if (this.broadcastState.active && this.activeSource === "obs_live") {
+          this.writeAlignedMpegTs(chunk, this.obsIngestState.tsState);
+        }
+      });
+
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        if (this.obsIngestState.proc !== proc) return;
+        const rawText = this.sanitizeSecretText(chunk.toString("utf8")).trim();
+        if (!rawText) return;
+        if (/address already in use|bind failed|error|failed|cannot|invalid/i.test(rawText)) {
+          const line = (rawText.split(/\r?\n/).pop() || rawText).slice(0, 220);
+          this.obsIngestState.lastError = line;
+          this.pushEngineLog(`[OBS RTMP] ${line}`);
+        }
+      });
+
+      proc.on("error", (err) => {
+        if (this.obsIngestState.proc !== proc) return;
+        this.obsIngestState.lastError = this.sanitizeSecretText(err.message);
+        this.obsIngestState.listening = false;
+        this.obsIngestState.connected = false;
+        this.obsIngestState.connectedAt = null;
+        this.obsIngestState.proc = null;
+        this.reconcileProgramSource(false, false);
+      });
+
+      proc.on("close", () => {
+        if (this.obsIngestState.proc !== proc) return;
+        const wasConnected = this.obsIngestState.connected;
+        this.obsIngestState.proc = null;
+        this.obsIngestState.listening = false;
+        this.obsIngestState.connected = false;
+        this.obsIngestState.connectedAt = null;
+        this.obsIngestState.bitrateKbps = 0;
+        this.obsIngestState.bytesSinceTick = 0;
+
+        if (wasConnected) {
+          this.pushEngineLog("[OBS RTMP] OBS desconectado. Retornando ao Playout automaticamente.");
+        }
+        this.reconcileProgramSource(false, false);
+
+        if (this.obsIngestState.enabled) {
+          const delayMs = this.obsIngestState.lastError && /already in use/i.test(this.obsIngestState.lastError)
+            ? 5000
+            : 900;
+          this.obsIngestState.restartTimer = setTimeout(() => {
+            if (this.obsIngestState.enabled && !this.obsIngestState.proc) {
+              this.startObsIngestListener();
+            }
+          }, delayMs);
+          this.obsIngestState.restartTimer.unref?.();
+        }
+      });
+    } catch (err: any) {
+      this.obsIngestState.listening = false;
+      this.obsIngestState.lastError = this.sanitizeSecretText(err?.message || "Falha ao iniciar servidor RTMP");
+    }
+  }
+
   private writeAlignedMpegTs(chunk: Buffer, state: { tsRemainder: Buffer }) {
     if (!chunk || chunk.length === 0) return;
     const combined = state.tsRemainder.length > 0 ? Buffer.concat([state.tsRemainder, chunk]) : chunk;
@@ -1403,6 +1689,7 @@ export class BroadcastEngine {
   }
 
   private publishProgramChunk(chunk: Buffer) {
+    let sentToTs = 0;
     for (const clientRes of this.mpegTsClients) {
       if (clientRes.writableEnded || clientRes.destroyed) {
         this.mpegTsClients.delete(clientRes);
@@ -1411,10 +1698,14 @@ export class BroadcastEngine {
       if (clientRes.writableLength < 2 * 1024 * 1024) {
         try {
           clientRes.write(chunk);
+          sentToTs += 1;
         } catch {
           this.mpegTsClients.delete(clientRes);
         }
       }
+    }
+    if (sentToTs > 0) {
+      this.audienceTracker.recordTsChunkBroadcast(chunk.length, sentToTs);
     }
 
     const muxer = this.broadcastState.hlsMuxerProc;
@@ -1967,18 +2258,49 @@ export class BroadcastEngine {
   }
 
   private reconcileProgramSource(forceRestart = false, clearHls = false) {
-    if (forceRestart) {
-      console.log("[Web TV] Encoder FFmpeg assumindo transmissão autônoma.");
-      this.syncOverlayTextFiles(true);
-      if (this.broadcastState.active) {
-        this.startHlsMuxer(clearHls);
-        this.spawnPlayoutProducer();
-        if (this.rtmpState.active) this.startExternalRtmpRelay();
-      } else {
+    const prevSource = this.activeSource;
+    const desired = this.resolveDesiredProgramSource();
+    this.activeSource = desired;
+
+    if (!this.broadcastState.active) {
+      if (forceRestart) {
         this.killStandbyProducer();
         this.killPlayoutProducer();
         this.killHlsMuxer();
         this.killRtmpProcess();
+      }
+      return;
+    }
+
+    if (desired === "obs_live") {
+      if (prevSource !== "obs_live" || forceRestart) {
+        console.log("[Web TV] Alternando transmissão ao vivo para OBS Studio (RTMP).");
+        this.pushEngineLog("[No ar] OBS Studio ao vivo assumiu a transmissão.");
+        this.killStandbyProducer();
+        this.killPlayoutProducer(true);
+        this.broadcastState.currentSourceKey = "obs_live";
+        this.broadcastState.currentTitle = "OBS Studio ao vivo";
+        this.broadcastState.lastError = null;
+        this.recordDvrMarker("obs_live", "OBS Studio ao vivo");
+        if (forceRestart || !this.broadcastState.hlsMuxerProc) {
+          this.startHlsMuxer(clearHls);
+        }
+        if (this.rtmpState.active && (forceRestart || !this.rtmpState.process)) {
+          this.startExternalRtmpRelay();
+        }
+      }
+      return;
+    }
+
+    if (prevSource !== "playout" || forceRestart || !this.broadcastState.playoutProc) {
+      console.log("[Web TV] Encoder FFmpeg assumindo transmissão autônoma.");
+      this.syncOverlayTextFiles(true);
+      if (forceRestart || !this.broadcastState.hlsMuxerProc) {
+        this.startHlsMuxer(clearHls);
+      }
+      this.spawnPlayoutProducer();
+      if (this.rtmpState.active && (forceRestart || !this.rtmpState.process)) {
+        this.startExternalRtmpRelay();
       }
     }
   }
@@ -2095,14 +2417,16 @@ export class BroadcastEngine {
     if (this.broadcastState.active) {
       this.reconcileProgramSource(true, false);
 
-      // Update Chromium overlay viewport asynchronously if resolution changed so FFmpeg comes up immediately
       const resolutionChanged = prevWidth !== dims.width || prevHeight !== dims.height;
       if (resolutionChanged && this.overlayCompositor.isAvailable()) {
         void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, 60).then((ok) => {
-          if (ok && this.broadcastState.active) {
+          if (ok && this.broadcastState.active && this.activeSource === "playout") {
             this.spawnPlayoutProducer();
           }
         });
+      }
+      if (resolutionChanged && this.obsIngestState.enabled && !this.obsIngestState.connected) {
+        this.startObsIngestListener();
       }
     }
 
@@ -2141,7 +2465,41 @@ export class BroadcastEngine {
 
     this.intervals.push(
       setInterval(() => {
+        const bytes = this.obsIngestState.bytesSinceTick;
+        this.obsIngestState.bytesSinceTick = 0;
+        if (this.obsIngestState.connected) {
+          this.obsIngestState.bitrateKbps = Math.round((bytes * 8) / 1000 / 2);
+          if (this.activeSource === "obs_live") {
+            this.broadcastState.bitrate = `${this.obsIngestState.bitrateKbps}kbits/s`;
+            this.broadcastState.fps = String(this.broadcastState.targetFps);
+            this.broadcastState.speed = "1.0x";
+          }
+        } else {
+          this.obsIngestState.bitrateKbps = 0;
+        }
+
+        this.audienceTracker.sample(this.getAudienceContext());
+      }, 2000)
+    );
+
+    this.intervals.push(
+      setInterval(() => {
         if (!this.broadcastState.active) return;
+
+        const desired = this.resolveDesiredProgramSource();
+        if (desired !== this.activeSource) {
+          this.reconcileProgramSource(false, false);
+          return;
+        }
+
+        if (!this.broadcastState.hlsMuxerProc) {
+          this.startHlsMuxer(false);
+        }
+
+        if (this.activeSource === "obs_live" && this.obsIngestState.connected) {
+          return;
+        }
+
         const source = this.getActiveMediaInputForFfmpeg();
         const dimsMatch =
           this.overlayCompositor.getStatus().width === this.broadcastState.width &&
@@ -2158,9 +2516,6 @@ export class BroadcastEngine {
         ) {
           this.spawnPlayoutProducer();
         }
-        if (!this.broadcastState.hlsMuxerProc) {
-          this.startHlsMuxer(false);
-        }
         this.prepareStandbyProducerIfNeeded();
       }, 400)
     );
@@ -2175,6 +2530,8 @@ export class BroadcastEngine {
         res.status(503).send("#EXTM3U\n#EXT-X-VERSION:3\n");
         return;
       }
+      const byteLen = Buffer.byteLength(playlist, "utf8");
+      this.audienceTracker.recordHlsHit(req, "manifest", byteLen, this.getAudienceContext());
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.setHeader("Pragma", "no-cache");
@@ -2196,6 +2553,20 @@ export class BroadcastEngine {
           res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         } else if (req.path.endsWith(".ts")) {
           res.setHeader("Content-Type", "video/mp2t");
+          res.on("finish", () => {
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+              const contentLenHeader = res.getHeader("content-length");
+              let bytes = contentLenHeader ? Number(contentLenHeader) : 0;
+              if (!Number.isFinite(bytes) || bytes <= 0) {
+                const safeRel = path.basename(req.path);
+                try {
+                  const full = path.join(this.hlsDir, safeRel);
+                  if (fs.existsSync(full)) bytes = fs.statSync(full).size;
+                } catch {}
+              }
+              this.audienceTracker.recordHlsHit(req, "segment", bytes, this.getAudienceContext());
+            }
+          });
         }
         next();
       },
@@ -2372,6 +2743,8 @@ export class BroadcastEngine {
         hardwareOptions: hw.hardwareOptions,
         broadcast: {
           active: this.broadcastState.active,
+          programMode: this.programMode,
+          activeSource: this.activeSource,
           preset: this.broadcastState.preset,
           width: this.broadcastState.width,
           height: this.broadcastState.height,
@@ -2381,13 +2754,33 @@ export class BroadcastEngine {
             this.broadcastState.active && this.broadcastState.startedAt
               ? Math.floor((Date.now() - this.broadcastState.startedAt) / 1000)
               : 0,
-          currentTitle: activeItem?.title || this.broadcastState.currentTitle || "Aguardando programação",
+          currentTitle:
+            this.activeSource === "obs_live" && this.obsIngestState.connected
+              ? "OBS Studio ao vivo"
+              : activeItem?.title || this.broadcastState.currentTitle || "Aguardando programação",
           fps: this.broadcastState.fps,
           bitrate: this.broadcastState.bitrate,
           speed: this.broadcastState.speed,
           activeCodec: this.broadcastState.activeCodec,
           lastError: this.broadcastState.lastError,
         },
+        ingest: {
+          enabled: this.obsIngestState.enabled,
+          listening: this.obsIngestState.listening,
+          port: this.obsIngestState.port,
+          serverUrl: `rtmp://${(hostHeader || "localhost").split(":")[0]}:${this.obsIngestState.port}/live`,
+          streamKey: this.obsIngestState.streamKey,
+          autoTakeover: this.obsIngestState.autoTakeover,
+          connected: this.obsIngestState.connected,
+          connectedAt: this.obsIngestState.connectedAt,
+          uptimeSeconds:
+            this.obsIngestState.connected && this.obsIngestState.connectedAt
+              ? Math.floor((Date.now() - this.obsIngestState.connectedAt) / 1000)
+              : 0,
+          bitrateKbps: this.obsIngestState.bitrateKbps,
+          lastError: this.obsIngestState.lastError,
+        },
+        audience: this.audienceTracker.getLightweightSummary(),
         rtmp: {
           active: this.rtmpState.active,
           destinationMasked: this.maskRtmpUrl(this.rtmpState.targetUrl || cfg.rtmpPushUrl || ""),
@@ -2456,6 +2849,98 @@ export class BroadcastEngine {
         dvrWindowSeconds: this.HLS_DVR_SECONDS,
         markers: [...this.dvrMarkers].reverse(),
       });
+    });
+
+    app.get("/api/live/audience", (req, res) => {
+      const minutes = Math.max(5, Math.min(180, Number(req.query.minutes) || 60));
+      const snapshot = this.audienceTracker.getSnapshot(minutes, this.getAudienceContext());
+      res.json(snapshot);
+    });
+
+    app.post("/api/live/audience/reset", (_req, res) => {
+      this.audienceTracker.reset();
+      res.json({ success: true });
+    });
+
+    app.post("/api/live/mode", (req, res) => {
+      const modeRaw = req.body?.mode;
+      if (modeRaw !== "auto" && modeRaw !== "playout" && modeRaw !== "obs_live") {
+        res.status(400).json({ error: "Modo inválido. Use auto, playout ou obs_live." });
+        return;
+      }
+      if (modeRaw === "obs_live" && !this.obsIngestState.connected) {
+        res.status(409).json({ error: "O OBS Studio ainda não está transmitindo para a entrada RTMP." });
+        return;
+      }
+      this.programMode = modeRaw;
+      this.reconcileProgramSource(false, false);
+      res.json({
+        success: true,
+        programMode: this.programMode,
+        activeSource: this.activeSource,
+      });
+    });
+
+    app.post("/api/live/ingest/config", (req, res) => {
+      const body = req.body || {};
+      const nextEnabled =
+        body.enabled !== undefined ? Boolean(body.enabled) : this.obsIngestState.enabled;
+      const nextAutoTakeover =
+        body.autoTakeover !== undefined ? Boolean(body.autoTakeover) : this.obsIngestState.autoTakeover;
+      let nextPort = this.obsIngestState.port;
+      if (body.port !== undefined) {
+        const parsedPort = Math.round(Number(body.port));
+        if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+          res.status(400).json({ error: "Porta RTMP inválida (use entre 1024 e 65535)." });
+          return;
+        }
+        nextPort = parsedPort;
+      }
+
+      const needsRestart =
+        nextEnabled !== this.obsIngestState.enabled || nextPort !== this.obsIngestState.port;
+
+      this.obsIngestState.enabled = nextEnabled;
+      this.obsIngestState.port = nextPort;
+      this.obsIngestState.autoTakeover = nextAutoTakeover;
+
+      this.deps.db.updateConfig({
+        rtmpIngestEnabled: nextEnabled,
+        rtmpIngestPort: nextPort,
+        rtmpAutoTakeover: nextAutoTakeover,
+      });
+
+      if (needsRestart) {
+        if (nextEnabled) {
+          this.startObsIngestListener();
+        } else {
+          this.killObsIngestProcess();
+          if (this.programMode === "obs_live") this.programMode = "auto";
+          this.reconcileProgramSource(false, false);
+        }
+      } else {
+        this.reconcileProgramSource(false, false);
+      }
+
+      res.json({
+        success: true,
+        enabled: this.obsIngestState.enabled,
+        port: this.obsIngestState.port,
+        autoTakeover: this.obsIngestState.autoTakeover,
+        listening: this.obsIngestState.listening,
+        connected: this.obsIngestState.connected,
+      });
+    });
+
+    app.post("/api/live/ingest/regenerate-key", (_req, res) => {
+      const nextKey = crypto.randomBytes(12).toString("hex");
+      this.obsIngestState.streamKey = nextKey;
+      this.deps.db.updateConfig({ rtmpIngestKey: nextKey });
+      if (this.obsIngestState.enabled) {
+        this.startObsIngestListener();
+      }
+      this.pushEngineLog("[OBS RTMP] Chave de transmissão regenerada.");
+      res.json({ success: true, streamKey: nextKey });
     });
 
     app.post("/api/live/broadcast/start", (req, res) => {
@@ -2581,8 +3066,11 @@ export class BroadcastEngine {
       });
 
       this.mpegTsClients.add(res);
+      const clientId = `ts_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+      this.audienceTracker.registerTsViewer(clientId, req, this.getAudienceContext());
       const cleanup = () => {
         this.mpegTsClients.delete(res);
+        this.audienceTracker.unregisterTsViewer(clientId);
       };
       req.on("close", cleanup);
       res.on("close", cleanup);
