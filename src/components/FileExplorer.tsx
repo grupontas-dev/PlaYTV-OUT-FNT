@@ -31,15 +31,18 @@ import {
   Clock,
   Tag,
   Film,
-  AlertTriangle
+  AlertTriangle,
+  FileText
 } from "lucide-react";
-import { Series } from "../types.js";
+import { PlayoutConfig, Series } from "../types.js";
 import TmdbImporterModal from "./TmdbImporterModal.js";
 import VideoBreaksEditor from "./VideoBreaksEditor.js";
 
 interface FileExplorerProps {
   onRefresh?: () => void;
   onLinkSeries?: (folderPath: string, folderName: string) => void;
+  config?: PlayoutConfig | null;
+  initialFolder?: string;
 }
 
 interface ExplorerItem {
@@ -66,6 +69,7 @@ interface ExplorerItem {
   outroEnd?: number;
   createdAt?: number;
   originalFilename?: string;
+  metadataJsonPath?: string;
 }
 
 interface SubfolderItem {
@@ -87,7 +91,7 @@ interface TreeNode {
   children: TreeNode[];
 }
 
-export default function FileExplorer({ onRefresh, onLinkSeries }: FileExplorerProps) {
+export default function FileExplorer({ onRefresh, onLinkSeries, config, initialFolder }: FileExplorerProps) {
   // Navigation & current folder state
   const [currentPath, setCurrentPath] = useState<string>("/");
   const [relativePath, setRelativePath] = useState<string>("/");
@@ -186,10 +190,16 @@ export default function FileExplorer({ onRefresh, onLinkSeries }: FileExplorerPr
 
   // Load tree and current path on mount
   useEffect(() => {
-    const saved = localStorage.getItem("splx_current_explorer_path") || "/";
+    const saved = initialFolder || localStorage.getItem("splx_current_explorer_path") || "/";
     browseFolder(saved);
     fetchFolderTree();
   }, []);
+
+  useEffect(() => {
+    if (initialFolder) {
+      browseFolder(initialFolder);
+    }
+  }, [initialFolder]);
 
   // Format seconds to human time
   const formatDuration = (secs?: number): string => {
@@ -610,21 +620,16 @@ export default function FileExplorer({ onRefresh, onLinkSeries }: FileExplorerPr
     }
   };
 
-  // Real-Debrid sync
+  // Real-Debrid sync (uses URL saved in Configurações)
   const handleSyncDebrid = async () => {
-    let urlInput = prompt(
-      "Cole o link Real-Debrid para varredura (ou deixe em branco para usar o padrão):\nEx: https://my.real-debrid.com/KPEUNFTOK6DWY/",
-      ""
-    );
-    if (urlInput === null) return;
-
     setSyncingDebrid(true);
     setActionLoading(true);
     try {
+      const configuredUrl = config?.debridSyncUrl?.trim();
       const res = await fetch("/api/real-debrid/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: urlInput.trim() || undefined })
+        body: JSON.stringify(configuredUrl ? { url: configuredUrl } : {})
       });
       const data = await res.json();
       if (res.ok) {
@@ -1648,6 +1653,19 @@ export default function FileExplorer({ onRefresh, onLinkSeries }: FileExplorerPr
                               {file.ratingTag}
                             </span>
                           )}
+                          {file.metadataJsonPath && (
+                            <a
+                              href={file.metadataJsonPath}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="Metadados .JSON TMDB vinculados (Clique para abrir/baixar)"
+                              onClick={(e) => e.stopPropagation()}
+                              className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white flex items-center gap-0.5 shadow"
+                            >
+                              <FileText className="w-2.5 h-2.5" />
+                              <span>.JSON</span>
+                            </a>
+                          )}
                         </div>
 
                         {/* Selection Checkbox */}
@@ -1788,6 +1806,19 @@ export default function FileExplorer({ onRefresh, onLinkSeries }: FileExplorerPr
                         <span className="font-bold truncate text-slate-200 hover:text-indigo-300 transition">
                           {file.name}
                         </span>
+                        {file.metadataJsonPath && (
+                          <a
+                            href={file.metadataJsonPath}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Arquivo de metadados .JSON TMDB"
+                            onClick={(e) => e.stopPropagation()}
+                            className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white flex items-center gap-0.5 shrink-0 ml-1.5"
+                          >
+                            <FileText className="w-2.5 h-2.5" />
+                            <span>.JSON</span>
+                          </a>
+                        )}
                         {file.durationNeedsAttention && (
                           <span title="Duração precisa de atenção" className="text-amber-400 text-[10px]">
                             ⚠️

@@ -203,11 +203,10 @@ export class HtmlOverlayCompositor {
     this.port = port;
     this.width = Math.max(320, Math.min(1920, Math.round(width)));
     this.height = Math.max(180, Math.min(1080, Math.round(height)));
-    const isLinuxSoftware = process.platform === "linux";
-    const nextFps = Math.max(2, Math.min(isLinuxSoftware ? 15 : 60, Math.round(targetFps)));
+    const nextFps = Math.max(2, Math.min(60, Math.round(targetFps)));
     const fpsChanged = nextFps !== this.targetFps;
     this.targetFps = nextFps;
-    this.pipeFps = isLinuxSoftware ? Math.min(15, nextFps) : nextFps;
+    this.pipeFps = nextFps;
 
     if (!this.browserInfo) {
       this.lastError = "Nenhum navegador Chrome, Edge ou Chromium encontrado no sistema.";

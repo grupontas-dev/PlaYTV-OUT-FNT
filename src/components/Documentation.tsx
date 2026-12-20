@@ -36,17 +36,18 @@ import {
   FolderOpen
 } from "lucide-react";
 import { PlayoutConfig } from "../types.js";
+import AutoInstallCommandsCard from "./AutoInstallCommandsCard.js";
 
 interface DocumentationProps {
   config: PlayoutConfig | null;
 }
 
-type DocCategory = "all" | "panel" | "api" | "vps" | "faq";
+type DocCategory = "all" | "install" | "panel" | "api" | "vps" | "faq";
 
 interface ApiEndpointDoc {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
-  category: "Playout & Status" | "Codificador & Sinal Ao Vivo" | "Grade & Programação" | "Mídias & Catálogo" | "Intervalos & Google Ads" | "Controles & Sistema";
+  category: "Playout & Status" | "Codificador & Sinal Ao Vivo" | "Ibope & Audiência" | "Grade & Programação" | "Mídias & Catálogo" | "Intervalos & Google Ads" | "Controles & Sistema";
   description: string;
   authRequired?: boolean;
   requestBody?: string;
@@ -204,6 +205,76 @@ export default function Documentation({ config }: DocumentationProps) {
       curlExample: `curl -X POST "${originUrl}/api/live/encoder/config" \\
   -H "Content-Type: application/json" \\
   -d '{"preset": "720p", "bitrateKbps": 8000, "fps": 60, "hardwareAccel": "auto"}'`
+    },
+    {
+      method: "GET",
+      path: "/api/live/audience",
+      category: "Ibope & Audiência",
+      description: "Retorna estatísticas em tempo real (estilo Ibope) medidas a partir dos acessos ao fluxo HLS (.m3u8), incluindo audiência atual, histórico minuto a minuto, pico, únicos na janela e ranking por programa.",
+      queryParams: ["minutes=60 (opcional, intervalo de 5 a 180 minutos)"],
+      responseExample: JSON.stringify(
+        {
+          generatedAt: 1766180000000,
+          windowMinutes: 60,
+          live: {
+            totalViewers: 42,
+            hlsViewers: 42,
+            tsViewers: 0,
+            currentMinutePeak: 48,
+            currentProgramTitle: "Planeta Selvagem - Ep 01",
+            currentSource: "playout"
+          },
+          summary: {
+            sessionPeakViewers: 112,
+            sessionPeakAt: 1766178400000,
+            windowPeakViewers: 86,
+            windowPeakAt: 1766179200000,
+            avgViewersWindow: 34.5,
+            uniqueInWindow: 198,
+            totalRequests: 15420,
+            bytesServedWindow: 245000000,
+            totalBytesServed: 890000000,
+            avgWatchSeconds: 420
+          },
+          series: [
+            {
+              minuteTs: 1766179940000,
+              label: "14:39",
+              activeViewers: 42,
+              avgViewers: 39.2,
+              peakViewers: 48,
+              uniqueViewers: 51,
+              hlsViewers: 42,
+              tsViewers: 0,
+              requests: 120,
+              bytesServed: 4120000,
+              programTitle: "Planeta Selvagem - Ep 01",
+              source: "playout"
+            }
+          ],
+          programRanking: [
+            {
+              title: "Planeta Selvagem - Ep 01",
+              source: "playout",
+              minutes: 28,
+              peakViewers: 86,
+              avgViewers: 41.3,
+              bytesServed: 185000000
+            }
+          ]
+        },
+        null,
+        2
+      ),
+      curlExample: `curl -X GET "${originUrl}/api/live/audience?minutes=60"`
+    },
+    {
+      method: "POST",
+      path: "/api/live/audience/reset",
+      category: "Ibope & Audiência",
+      description: "Zera o histórico e os picos acumulados do medidor de audiência em tempo real (Ibope).",
+      responseExample: JSON.stringify({ success: true }, null, 2),
+      curlExample: `curl -X POST "${originUrl}/api/live/audience/reset"`
     },
     {
       method: "GET",
@@ -765,6 +836,14 @@ http://localhost:3000/media/vinheta.mp4`,
               Visão Geral
             </button>
             <button
+              onClick={() => setActiveCategory("install")}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap ${
+                activeCategory === "install" ? "bg-emerald-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Instalação Linux &amp; Windows
+            </button>
+            <button
               onClick={() => setActiveCategory("panel")}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition ${
                 activeCategory === "panel" ? "bg-indigo-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
@@ -794,7 +873,7 @@ http://localhost:3000/media/vinheta.mp4`,
                 activeCategory === "faq" ? "bg-indigo-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              FAQ & Resolução
+              FAQ &amp; Resolução
             </button>
           </div>
         </div>
@@ -1156,28 +1235,33 @@ http://localhost:3000/media/vinheta.mp4`,
             <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-5 space-y-2 md:col-span-2">
               <h4 className="text-xs font-bold text-slate-200 flex items-center gap-2">
                 <Terminal className="w-4 h-4 text-emerald-400" />
-                Como rodar no Windows usando os scripts .bat automatizados?
+                Como instalar automaticamente no Linux e Windows com inicialização automática?
               </h4>
               <p className="text-xs text-slate-400 leading-relaxed">
-                O FPlayout inclui dois scripts prontos na raiz do projeto para Windows:
+                O FPlayout inclui instaladores automatizados na raiz do projeto com configuração de inicialização automática no boot (<code className="text-emerald-400 font-mono">systemd</code> no Linux e <code className="text-amber-400 font-mono">Agendador de Tarefas</code> no Windows):
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs">
                 <div className="bg-[#141414] p-3 rounded-lg border border-[#2A2A2A]">
-                  <span className="font-mono text-amber-400 font-bold block mb-1">1. instalar_dependencias.bat</span>
+                  <span className="font-mono text-indigo-400 font-bold block mb-1">Linux: instalar_linux.sh / iniciar_linux.sh</span>
                   <span className="text-slate-400 text-[11px] leading-relaxed block">
-                    Baixa e instala silenciosamente o <strong>Node.js LTS</strong>, <strong>Python 3.12</strong> (com <code>python-vlc</code> e <code>scenedetect</code>) e o <strong>VLC Media Player 64-bit</strong> oficial, além de executar <code>npm install</code> e <code>npm run build</code>.
+                    Execute <code className="text-slate-200">sudo bash instalar_linux.sh</code> para instalar Node.js 22, FFmpeg, Chromium, Python, VLC, compilar e criar o serviço <code className="text-emerald-400">fplayout.service</code> com boot automático.
                   </span>
                 </div>
                 <div className="bg-[#141414] p-3 rounded-lg border border-[#2A2A2A]">
-                  <span className="font-mono text-emerald-400 font-bold block mb-1">2. iniciar_playout.bat</span>
+                  <span className="font-mono text-amber-400 font-bold block mb-1">Windows: instalar_dependencias.bat / instalar_windows.ps1</span>
                   <span className="text-slate-400 text-[11px] leading-relaxed block">
-                    Verifica as dependências, inicia o servidor na porta 3000 e abre automaticamente o painel de controle no seu navegador em <code>http://localhost:3000</code>.
+                    Instala Node.js LTS, FFmpeg, Python 3.12 e VLC 64-bit, compila o projeto, abre a porta 3000 no firewall e registra <code className="text-emerald-400">FPlayoutMCR_AutoStart</code> para iniciar com o Windows.
                   </span>
                 </div>
               </div>
             </div>
           </div>
         </div>
+      )}
+
+      {/* SECTION: AUTO INSTALL LINUX & WINDOWS */}
+      {(activeCategory === "all" || activeCategory === "install" || activeCategory === "vps") && (
+        <AutoInstallCommandsCard />
       )}
     </div>
   );

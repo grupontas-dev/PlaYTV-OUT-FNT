@@ -16,7 +16,9 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
-  Info
+  Info,
+  BarChart3,
+  Film
 } from "lucide-react";
 import {
   Content,
@@ -40,8 +42,10 @@ const PlaylistsManager = lazy(() => import("./components/PlaylistsManager.js"));
 const GoogleAdsTransparency = lazy(() => import("./components/GoogleAdsTransparency.js"));
 const VisualScheduleGrid = lazy(() => import("./components/VisualScheduleGrid.js"));
 const Documentation = lazy(() => import("./components/Documentation.js"));
+const AudienceStatsPanel = lazy(() => import("./components/AudienceStatsPanel.js"));
+const TmdbCatalog = lazy(() => import("./components/TmdbCatalog.js"));
 
-type SectionId = "live" | "files" | "schedule" | "ads" | "settings";
+type SectionId = "live" | "ibope" | "tmdb" | "files" | "schedule" | "ads" | "settings";
 type ScheduleSubTab = "queue" | "grid" | "playlists" | "rules";
 type AdsSubTab = "breaks" | "overlays" | "google-ads";
 type SettingsSubTab = "general" | "docs";
@@ -54,6 +58,8 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: "live", label: "Ao vivo", icon: <Radio className="w-4 h-4" /> },
+  { id: "ibope", label: "Ibope", icon: <BarChart3 className="w-4 h-4" /> },
+  { id: "tmdb", label: "Catálogo TMDB", icon: <Film className="w-4 h-4" /> },
   { id: "files", label: "Arquivos", icon: <FolderOpen className="w-4 h-4" /> },
   { id: "schedule", label: "Programação", icon: <Calendar className="w-4 h-4" /> },
   { id: "ads", label: "Comerciais e overlays", icon: <Sparkles className="w-4 h-4" /> },
@@ -62,6 +68,8 @@ const NAV_ITEMS: NavItem[] = [
 
 const SECTION_TITLES: Record<SectionId, string> = {
   live: "Ao vivo",
+  ibope: "Ibope — Audiência em tempo real",
+  tmdb: "Catálogo TMDB & Downloader",
   files: "Arquivos",
   schedule: "Programação",
   ads: "Comerciais e overlays",
@@ -116,6 +124,7 @@ export default function App() {
   const [adsSubTab, setAdsSubTab] = useState<AdsSubTab>("breaks");
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>("general");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [explorerInitialFolder, setExplorerInitialFolder] = useState<string | undefined>(undefined);
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [toasts, setToasts] = useState<
@@ -397,8 +406,29 @@ export default function App() {
                 />
               )}
 
+              {activeSection === "ibope" && (
+                <div className="space-y-4">
+                  <AudienceStatsPanel />
+                </div>
+              )}
+
+              {activeSection === "tmdb" && (
+                <TmdbCatalog
+                  config={config}
+                  onRefresh={() => fetchData(true)}
+                  onNavigateToFiles={(folder) => {
+                    if (folder) setExplorerInitialFolder(folder);
+                    handleSelectSection("files");
+                  }}
+                />
+              )}
+
               {activeSection === "files" && (
-                <FileExplorer onRefresh={() => fetchData(true)} />
+                <FileExplorer
+                  onRefresh={() => fetchData(true)}
+                  config={config}
+                  initialFolder={explorerInitialFolder}
+                />
               )}
 
               {activeSection === "schedule" && (

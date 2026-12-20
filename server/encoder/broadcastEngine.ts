@@ -310,7 +310,7 @@ export class BroadcastEngine {
     const hw = detectEncoderHardware(false);
     if (!hw.ffmpegAvailable || !this.overlayCompositor.isAvailable()) return;
     setTimeout(() => {
-      const targetCompositorFps = process.platform === "linux" ? 15 : 60;
+      const targetCompositorFps = 60;
       void this.overlayCompositor
         .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, targetCompositorFps)
         .then((ok) => {
@@ -1088,6 +1088,17 @@ export class BroadcastEngine {
       return { overlays: [], signature: "" };
     }
 
+    const breakAssetOverlayIds: string[] = [];
+    if (np.isBreakActive && np.currentBreakAsset) {
+      const liveAsset = this.deps.db.getAssets().find((a) => a.id === np.currentBreakAsset?.id);
+      const ids = (liveAsset || np.currentBreakAsset).overlayIds;
+      if (Array.isArray(ids)) {
+        for (const id of ids) {
+          if (typeof id === "string" && id.trim()) breakAssetOverlayIds.push(id.trim());
+        }
+      }
+    }
+
     const candidates = this.deps.db
       .getCustomOverlays()
       .filter((o) => {
@@ -1100,6 +1111,7 @@ export class BroadcastEngine {
         if (isLottie && !o.bakedVideoPath) return false;
         const candidateUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl;
         if (!candidateUrl) return false;
+        if (np.isBreakActive && breakAssetOverlayIds.includes(o.id)) return true;
         return this.isOverlayTriggeredNow(o, np, nowMs);
       })
       .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
@@ -1299,7 +1311,7 @@ export class BroadcastEngine {
       }
 
       // Scale overlay stream to exact broadcast dimensions so resolution transitions never crash FFmpeg
-      filterParts.push(`[${ovInputIdx}:v]scale=${width}:${height}:flags=neighbor,format=rgba[ovscaled]`);
+      filterParts.push(`[${ovInputIdx}:v]scale=${width}:${height}:flags=lanczos+accurate_rnd,format=rgba[ovscaled]`);
       filterParts.push(
         `[base0][ovscaled]overlay=0:0:eof_action=repeat:shortest=0:format=${useYuvOverlay ? "yuv420" : "auto"}${encoderSpec.postFilterSuffix}[vout]`
       );

@@ -45,6 +45,7 @@ export interface Content {
   tmdbRating?: number; // TMDB rating score
   durationNeedsAttention?: boolean; // Flag to indicate if human attention is needed for duration
   originalFilename?: string; // Real-Debrid original filename to prevent duplicates
+  metadataJsonPath?: string; // Path to generated .json metadata file
 }
 
 export interface Asset {
@@ -60,6 +61,7 @@ export interface Asset {
   activeDateEnd?: string;   // e.g. "2026-12-25"
   lastPlayed: number;       // timestamp of last playback
   createdAt: number;
+  overlay?: string;
   overlayIds?: string[];
 }
 
@@ -87,6 +89,7 @@ export interface PlayoutConfig {
   emergencyText: string;
   tmdbApiKey?: string;
   realDebridApiKey?: string;
+  debridSyncUrl?: string;
   geminiApiKey?: string;
   webhookUrl?: string;
   stremioAddons?: string[];

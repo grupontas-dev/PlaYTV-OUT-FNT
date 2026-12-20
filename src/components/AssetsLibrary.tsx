@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { 
   Plus, Trash2, Edit2, Sparkles, Check, X, Scale, Clock, Activity, AlertCircle,
-  FolderOpen, Upload, Search, RefreshCw, FileVideo, Database, Globe
+  FolderOpen, Upload, Search, RefreshCw, FileVideo, Database, Globe, Layers
 } from "lucide-react";
-import { Asset, AssetType } from "../types.js";
+import { Asset, AssetType, CustomOverlay } from "../types.js";
 
 interface AssetsLibraryProps {
   assets: Asset[];
@@ -30,6 +30,28 @@ export default function AssetsLibrary({ assets, onRefresh, onOpenGoogleAds }: As
   const [activeHoursEnd, setActiveHoursEnd] = useState<number>(23);
   const [activeDateStart, setActiveDateStart] = useState<string>("");
   const [activeDateEnd, setActiveDateEnd] = useState<string>("");
+  const [overlayPreset, setOverlayPreset] = useState<string>("off");
+  const [overlayIds, setOverlayIds] = useState<string[]>([]);
+  const [availableOverlays, setAvailableOverlays] = useState<CustomOverlay[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/custom-overlays")
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (active && Array.isArray(data)) {
+          setAvailableOverlays(data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const toggleAssetOverlay = (id: string) => {
+    setOverlayIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
 
   // Estados para buscador local no PC do playout + uploads
   const [showPicker, setShowPicker] = useState<"none" | "browse" | "upload">("none");
@@ -128,6 +150,8 @@ export default function AssetsLibrary({ assets, onRefresh, onOpenGoogleAds }: As
     setActiveHoursEnd(23);
     setActiveDateStart("");
     setActiveDateEnd("");
+    setOverlayPreset("off");
+    setOverlayIds([]);
     setIsAdding(false);
     setEditingItem(null);
   };
@@ -149,7 +173,9 @@ export default function AssetsLibrary({ assets, onRefresh, onOpenGoogleAds }: As
           activeHoursStart,
           activeHoursEnd,
           activeDateStart: activeDateStart || undefined,
-          activeDateEnd: activeDateEnd || undefined
+          activeDateEnd: activeDateEnd || undefined,
+          overlay: overlayPreset !== "off" ? overlayPreset : undefined,
+          overlayIds
         })
       });
 
@@ -179,7 +205,9 @@ export default function AssetsLibrary({ assets, onRefresh, onOpenGoogleAds }: As
           activeHoursStart,
           activeHoursEnd,
           activeDateStart: activeDateStart || undefined,
-          activeDateEnd: activeDateEnd || undefined
+          activeDateEnd: activeDateEnd || undefined,
+          overlay: overlayPreset !== "off" ? overlayPreset : undefined,
+          overlayIds
         })
       });
 
@@ -215,6 +243,8 @@ export default function AssetsLibrary({ assets, onRefresh, onOpenGoogleAds }: As
     setActiveHoursEnd(item.activeHoursEnd);
     setActiveDateStart(item.activeDateStart || "");
     setActiveDateEnd(item.activeDateEnd || "");
+    setOverlayPreset(item.overlay || "off");
+    setOverlayIds(Array.isArray(item.overlayIds) ? item.overlayIds : []);
     setIsAdding(false);
   };
 
@@ -556,6 +586,69 @@ export default function AssetsLibrary({ assets, onRefresh, onOpenGoogleAds }: As
                 />
               </div>
             </div>
+
+            {/* Dedicated Overlays for breaks, chamadas, vinhetas */}
+            <div className="md:col-span-12 space-y-2.5 pt-2 border-t border-slate-800/80">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <label className="text-[11px] uppercase tracking-wider text-slate-300 font-mono font-bold flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-indigo-400" />
+                  Overlays Dedicados (exibidos automaticamente quando esta chamada/vinheta/comercial entrar no ar)
+                </label>
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-mono text-slate-500">Modelo rápido:</span>
+                  <select
+                    value={overlayPreset}
+                    onChange={e => setOverlayPreset(e.target.value)}
+                    className="bg-slate-950 border border-slate-800 rounded px-2.5 py-1 text-xs text-slate-200 outline-none focus:border-indigo-500 font-mono"
+                  >
+                    <option value="off">Nenhum (só overlays marcados)</option>
+                    <option value="filme">Filme</option>
+                    <option value="serie">Série</option>
+                    <option value="anime">Anime</option>
+                    <option value="news">Jornal / News</option>
+                    <option value="musica">Música / Clipe</option>
+                  </select>
+                </div>
+              </div>
+
+              {availableOverlays.length === 0 ? (
+                <p className="text-xs text-slate-500 font-mono">
+                  Nenhum overlay cadastrado ainda. Crie overlays em &ldquo;Comerciais e overlays &gt; Overlays&rdquo; para vinculá-los aqui.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {availableOverlays.map((ov) => {
+                    const selected = overlayIds.includes(ov.id);
+                    return (
+                      <button
+                        key={ov.id}
+                        type="button"
+                        onClick={() => toggleAssetOverlay(ov.id)}
+                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-left transition cursor-pointer ${
+                          selected
+                            ? "bg-indigo-950/60 border-indigo-500/70 text-indigo-200"
+                            : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold truncate">{ov.name}</div>
+                          <div className="text-[10px] font-mono text-slate-500 uppercase">
+                            {ov.overlayType || "html"}{!ov.active ? " · inativo" : ""}
+                          </div>
+                        </div>
+                        <span
+                          className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                            selected ? "bg-indigo-600 border-indigo-500 text-white" : "border-slate-700"
+                          }`}
+                        >
+                          {selected && <Check className="w-3 h-3" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex justify-end space-x-3 pt-3 border-t border-slate-800">
@@ -617,13 +710,23 @@ export default function AssetsLibrary({ assets, onRefresh, onOpenGoogleAds }: As
                       </td>
                       {/* Type Label */}
                       <td className="py-3.5 px-4 text-xs font-semibold whitespace-nowrap">
-                        <span className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
-                           item.type === AssetType.COMERCIAL 
-                            ? "bg-amber-950 text-amber-400 border-amber-900/60"
-                            : "bg-slate-950 text-slate-400 border-slate-800"
-                        }`}>
-                          {item.type}
-                        </span>
+                        <div className="flex flex-col gap-1 items-start">
+                          <span className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                             item.type === AssetType.COMERCIAL 
+                              ? "bg-amber-950 text-amber-400 border-amber-900/60"
+                              : "bg-slate-950 text-slate-400 border-slate-800"
+                          }`}>
+                            {item.type}
+                          </span>
+                          {((item.overlayIds && item.overlayIds.length > 0) || (item.overlay && item.overlay !== "off")) && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono bg-indigo-950/60 text-indigo-300 border border-indigo-800/60">
+                              <Layers className="w-3 h-3" />
+                              {item.overlayIds && item.overlayIds.length > 0
+                                ? `${item.overlayIds.length} overlay${item.overlayIds.length > 1 ? "s" : ""}`
+                                : item.overlay}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       {/* Duration */}
                       <td className="py-3.5 px-4 text-xs font-mono text-slate-400">

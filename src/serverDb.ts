@@ -64,10 +64,10 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   vpsMaxCacheMB: 3072,
   vpsHardwareProfile: "vps_basic",
   webTvAutoBroadcast: true,
-  webTvPreset: "720p",
-  webTvWidth: 1280,
-  webTvHeight: 720,
-  webTvBitrateKbps: 8000,
+  webTvPreset: "1080p",
+  webTvWidth: 1920,
+  webTvHeight: 1080,
+  webTvBitrateKbps: 10000,
   webTvFps: 60,
   webTvAudioKbps: 192,
   webTvKeyintSeconds: 2,
@@ -79,7 +79,8 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   rtmpIngestEnabled: true,
   rtmpIngestPort: 1935,
   rtmpIngestKey: "",
-  rtmpAutoTakeover: true
+  rtmpAutoTakeover: true,
+  debridSyncUrl: ""
 };
 
 const DEFAULT_NOW_PLAYING: NowPlayingState = {

@@ -71,6 +71,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
   const [tmdbApiKey, setTmdbApiKey] = useState("");
   const [showTmdbKey, setShowTmdbKey] = useState(false);
   const [realDebridApiKey, setRealDebridApiKey] = useState("");
+  const [debridSyncUrl, setDebridSyncUrl] = useState("");
   const [showRealDebridKey, setShowRealDebridKey] = useState(false);
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [showGeminiKey, setShowGeminiKey] = useState(false);
@@ -157,6 +158,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setAutoRatingDefault(config.autoRatingDefault || "L");
       setTmdbApiKey(config.tmdbApiKey || "");
       setRealDebridApiKey(config.realDebridApiKey || "");
+      setDebridSyncUrl(config.debridSyncUrl || "");
       setGeminiApiKey(config.geminiApiKey || "");
       setStremioAddonsRaw((config.stremioAddons || []).join("\n"));
       setVpsEcoMode(config.vpsEcoMode !== false);
@@ -249,6 +251,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           autoRatingDefault,
           tmdbApiKey: tmdbApiKey.trim(),
           realDebridApiKey: realDebridApiKey.trim(),
+          debridSyncUrl: debridSyncUrl.trim(),
           geminiApiKey: geminiApiKey.trim(),
           stremioAddons: addonsList,
           vpsEcoMode: vpsEcoMode,
@@ -702,6 +705,21 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                 <p className="text-[10px] text-slate-500 leading-normal">
                   Permite streaming direto e downloads locais ultrarrápidos em alta velocidade sem buffering.
                 </p>
+                <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
+                  <label className="text-[10px] font-bold text-slate-300 font-mono uppercase tracking-wider block">
+                    Site / URL de Sincronização Debrid
+                  </label>
+                  <input
+                    type="url"
+                    value={debridSyncUrl}
+                    onChange={e => setDebridSyncUrl(e.target.value)}
+                    placeholder="https://my.real-debrid.com/SEU_LINK/"
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 outline-none focus:border-indigo-500 font-mono"
+                  />
+                  <p className="text-[10px] text-slate-500 leading-normal">
+                    Usada automaticamente pelo botão &ldquo;Sync Debrid&rdquo; na aba Arquivos, sem pedir em pop-up toda vez.
+                  </p>
+                </div>
               </div>
 
               {/* Gemini AI */}

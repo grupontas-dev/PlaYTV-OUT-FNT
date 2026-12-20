@@ -36,7 +36,6 @@ import {
 } from "../types.js";
 import LiveHlsPlayer, { LiveHlsPlayerHandle } from "./LiveHlsPlayer.js";
 import EncoderSettingsPanel from "./EncoderSettingsPanel.js";
-import AudienceStatsPanel from "./AudienceStatsPanel.js";
 
 interface DvrMarker {
   id: string;
@@ -156,7 +155,7 @@ interface DashboardProps {
     content: Content | null;
     series?: Series | null;
   })[];
-  onNavigate?: (tab: "files" | "schedule" | "ads" | "settings") => void;
+  onNavigate?: (tab: "ibope" | "files" | "schedule" | "ads" | "settings") => void;
 }
 
 function formatTime(totalSeconds: number): string {
@@ -989,8 +988,24 @@ export default function Dashboard({
         </div>
       </div>
 
-      {/* Real-time Broadcast Audience (Ibope) */}
-      <AudienceStatsPanel />
+      {/* Real-time Audience (Ibope) shortcut */}
+      <section className="bg-[#13161B] border border-[#252A33] rounded-xl px-4 py-3 flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-slate-100">Audiência ao vivo (Ibope)</div>
+          <p className="text-xs text-slate-400 mt-0.5">
+            {liveStatus?.audience?.liveViewers ?? 0} espectadores agora · histórico minuto a minuto e pico na aba dedicada.
+          </p>
+        </div>
+        {onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate("ibope")}
+            className="px-3 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] border border-[#2E3440] text-xs font-medium text-slate-200 whitespace-nowrap cursor-pointer transition-colors"
+          >
+            Abrir aba Ibope
+          </button>
+        )}
+      </section>
 
       {/* Upcoming Queue */}
       <section className="bg-[#13161B] border border-[#252A33] rounded-xl overflow-hidden">

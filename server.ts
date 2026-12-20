@@ -1674,6 +1674,41 @@ async function startServer() {
 
   // --- API ROUTES ---
 
+  const INSTALLER_SCRIPTS_ALLOWLIST: Record<string, { contentType: string; eol: "lf" | "crlf" }> = {
+    "instalar_linux.sh": { contentType: "text/x-shellscript; charset=utf-8", eol: "lf" },
+    "iniciar_linux.sh": { contentType: "text/x-shellscript; charset=utf-8", eol: "lf" },
+    "instalar_dependencias.bat": { contentType: "text/plain; charset=utf-8", eol: "crlf" },
+    "iniciar_playout.bat": { contentType: "text/plain; charset=utf-8", eol: "crlf" },
+    "instalar_windows.ps1": { contentType: "text/plain; charset=utf-8", eol: "crlf" },
+  };
+
+  app.get("/api/system/installer/:filename", (req, res) => {
+    const filename = String(req.params.filename || "").trim();
+    const spec = INSTALLER_SCRIPTS_ALLOWLIST[filename];
+    if (!spec) {
+      res.status(404).json({ error: "Script de instalação não encontrado." });
+      return;
+    }
+    const filePath = path.join(process.cwd(), filename);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: `Arquivo ${filename} não encontrado no servidor.` });
+      return;
+    }
+    try {
+      let content = fs.readFileSync(filePath, "utf8");
+      content = spec.eol === "lf"
+        ? content.replace(/\r\n/g, "\n")
+        : content.replace(/\r?\n/g, "\r\n");
+      res.setHeader("Content-Type", spec.contentType);
+      if (req.query.download === "1") {
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      }
+      res.send(content);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Erro ao ler script de instalação." });
+    }
+  });
+
   app.get("/api/now", (req, res) => {
     res.json(injectCachedUrls(db.getNowPlaying()));
   });
@@ -1871,10 +1906,20 @@ async function startServer() {
 
     let currentOverlayIds = [...(injected.currentOverlayIds || [])];
 
-    // If break is active, we render the break asset's custom overlays
+    // If break is active, render the break asset's dedicated overlays (reading latest saved asset config)
+    let activeBreakAssetOverlayIds: string[] = [];
     if (injected.isBreakActive && injected.currentBreakAsset) {
-      if (Array.isArray((injected.currentBreakAsset as any).overlayIds)) {
-        currentOverlayIds = [...(injected.currentBreakAsset as any).overlayIds];
+      const liveAsset = db.getAssets().find(a => a.id === injected.currentBreakAsset?.id);
+      const effectiveBreakAsset = liveAsset || injected.currentBreakAsset;
+      const assetOverlayIds = Array.isArray((effectiveBreakAsset as any).overlayIds)
+        ? (effectiveBreakAsset as any).overlayIds.filter((id: any) => typeof id === "string" && id.trim())
+        : [];
+      activeBreakAssetOverlayIds = assetOverlayIds;
+      currentOverlayIds = [...assetOverlayIds];
+      const assetPreset = (effectiveBreakAsset as any).overlay;
+      if (assetPreset && assetPreset !== "off") {
+        overlayType = String(assetPreset);
+        logoVisible = true;
       }
     }
     
@@ -1907,8 +1952,13 @@ async function startServer() {
       const hasCategories = Array.isArray(o.targetCategories) && o.targetCategories.length > 0;
       const isDynamic = o.overlayType === "lottie" || o.overlayType === "media" || Boolean(o.lottieTrigger);
       const isUntargetedHtmlFile = o.overlayType === "file" && !hasCategories && o.lottieTrigger !== "manual" && !injected.emergencyActive;
+      const isDedicatedOnBreak = injected.isBreakActive && activeBreakAssetOverlayIds.includes(o.id);
 
-      if (isDynamic && broadcastEngine.isOverlayTriggered(o, injected, nowMs)) {
+      if (isDedicatedOnBreak) {
+        if (!currentOverlayIds.includes(o.id)) {
+          currentOverlayIds.push(o.id);
+        }
+      } else if (isDynamic && broadcastEngine.isOverlayTriggered(o, injected, nowMs)) {
         if (!currentOverlayIds.includes(o.id)) {
           currentOverlayIds.push(o.id);
         }
@@ -2989,7 +3039,8 @@ async function startServer() {
             outroStart: item.outroStart,
             outroEnd: item.outroEnd,
             createdAt: item.createdAt,
-            originalFilename: item.originalFilename
+            originalFilename: item.originalFilename,
+            metadataJsonPath: item.metadataJsonPath
           });
         }
       }
@@ -4993,9 +5044,14 @@ Retorne sua resposta estritamente no seguinte formato JSON.
 
   // --- REAL-DEBRID BULK AUTO-IMPORTER API ---
   app.post("/api/real-debrid/sync", async (req, res) => {
-    let { url } = req.body;
+    const rawBodyUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    const configuredUrl = String(db.getConfig().debridSyncUrl || "").trim();
+    const url = rawBodyUrl || configuredUrl;
     if (!url) {
-      url = "https://my.real-debrid.com/KPEUNFTOK6DWY/";
+      res.status(400).json({
+        error: "Configure o site de sincronização do Debrid em Configurações > Integrações & API antes de sincronizar."
+      });
+      return;
     }
 
     console.log(`[Real-Debrid Sync] Delegando varredura automatizada no link para o Worker em background: "${url}"...`);
@@ -5094,6 +5150,779 @@ Retorne sua resposta estritamente no seguinte formato JSON.
     db.updateConfig(updates);
     console.log("[TMDB/Real-Debrid Config] Credenciais de API atualizadas via UI.");
     res.json({ success: true, message: "Configurações de API salvas localmente!" });
+  });
+
+  // Helper to save TMDB metadata .json file
+  function saveTmdbMetadataFile(item: {
+    id: string;
+    tmdbId?: string;
+    title: string;
+    type?: string;
+    duration?: number;
+    description?: string;
+    posterUrl?: string;
+    backdropUrl?: string;
+    ratingTag?: string;
+    tmdbRating?: number;
+    url?: string;
+    downloadUrl?: string;
+    folderPath?: string;
+    filename?: string;
+    originalFilename?: string;
+    season?: number;
+    episode?: number;
+  }): string {
+    try {
+      const metaDir = path.join(UPLOADS_DIR, "tmdb_metadata");
+      if (!fs.existsSync(metaDir)) {
+        fs.mkdirSync(metaDir, { recursive: true });
+      }
+      const safeTitle = (item.title || "midia")
+        .replace(/[\/\\?%*:|"<>]/g, "-")
+        .replace(/\s+/g, "_")
+        .slice(0, 100);
+      const jsonFileName = `${safeTitle}.json`;
+      const filePath = path.join(metaDir, jsonFileName);
+      
+      const payload = {
+        id: item.id,
+        tmdbId: item.tmdbId,
+        title: item.title,
+        type: item.type,
+        durationSeconds: item.duration,
+        durationFormatted: item.duration ? `${Math.floor(item.duration / 60)}m ${item.duration % 60}s` : "N/D",
+        synopsis: item.description || "Sem sinopse disponível",
+        rating: item.tmdbRating,
+        certification: item.ratingTag,
+        posterUrl: item.posterUrl,
+        backdropUrl: item.backdropUrl,
+        streamUrl: item.url,
+        downloadUrl: item.downloadUrl,
+        folderPath: item.folderPath || "/Filmes",
+        filename: item.filename || item.originalFilename,
+        season: item.season,
+        episode: item.episode,
+        generatedAt: new Date().toISOString(),
+        system: "FPlayOut Playout Automation TMDB + Real-Debrid"
+      };
+
+      fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), "utf-8");
+      console.log(`[TMDB Metadata JSON] Arquivo gerado em: ${filePath}`);
+      return `/uploads/tmdb_metadata/${jsonFileName}`;
+    } catch (err: any) {
+      console.warn(`[TMDB Metadata JSON] Falha ao salvar arquivo .json:`, err.message);
+      return "";
+    }
+  }
+
+  // Curated catalog fallback for offline / initial state
+  function getCuratedTmdbCatalog(category: string, query?: string, filterType: string = "all") {
+    const items = [
+      {
+        id: 693134,
+        title: "Duna: Parte 2",
+        originalTitle: "Dune: Part Two",
+        type: "Filme",
+        isTv: false,
+        year: "2024",
+        releaseDate: "2024-02-27",
+        overview: "Paul Atreides se une a Chani e aos Fremen enquanto busca vingança contra os conspiradores que destruíram sua família.",
+        poster: "https://image.tmdb.org/t/p/w500/8b8R8l88Qje9dn9OE8PY05Nxl1X.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/xOMo8BRK7PfcJv9JCnx7s520b22.jpg",
+        rating: 8.2,
+        voteCount: 5200,
+        popularity: 380
+      },
+      {
+        id: 872585,
+        title: "Oppenheimer",
+        originalTitle: "Oppenheimer",
+        type: "Filme",
+        isTv: false,
+        year: "2023",
+        releaseDate: "2023-07-19",
+        overview: "A história do físico americano J. Robert Oppenheimer, seu papel no Projeto Manhattan e o desenvolvimento da bomba atômica.",
+        poster: "https://image.tmdb.org/t/p/w500/8Gxv8gSFCU0XGDykEGv7zR1n2ua.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/rLb2cwF3Pazuxaj0sRXQ037tGI1.jpg",
+        rating: 8.1,
+        voteCount: 9400,
+        popularity: 310
+      },
+      {
+        id: 157336,
+        title: "Interestelar",
+        originalTitle: "Interstellar",
+        type: "Filme",
+        isTv: false,
+        year: "2014",
+        releaseDate: "2014-11-05",
+        overview: "Um grupo de exploradores faz uso de um buraco de minhoca recém-descoberto para superar as limitações das viagens espaciais humanas.",
+        poster: "https://image.tmdb.org/t/p/w500/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/rAiYTnrLEGh4n5G8smg0j0m8qCg.jpg",
+        rating: 8.4,
+        voteCount: 35000,
+        popularity: 290
+      },
+      {
+        id: 603,
+        title: "Matrix",
+        originalTitle: "The Matrix",
+        type: "Filme",
+        isTv: false,
+        year: "1999",
+        releaseDate: "1999-03-30",
+        overview: "Um programador de computador descobre que a realidade em que vive é uma simulação criada por inteligência artificial.",
+        poster: "https://image.tmdb.org/t/p/w500/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/7u3fhRw16B4D6n5b8s81Ue4yCg5.jpg",
+        rating: 8.2,
+        voteCount: 26000,
+        popularity: 180
+      },
+      {
+        id: 558449,
+        title: "Gladiador II",
+        originalTitle: "Gladiator II",
+        type: "Filme",
+        isTv: false,
+        year: "2024",
+        releaseDate: "2024-11-13",
+        overview: "Anos após testemunhar a morte do herói Máximo às mãos do seu tio, Lucius deve entrar no Coliseu após a sua casa ser conquistada.",
+        poster: "https://image.tmdb.org/t/p/w500/2cxhvwyEwRlysAmRH4iodkvo0z5.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/euYIwmwkmz95mnEx7vXMImzy2dH.jpg",
+        rating: 6.8,
+        voteCount: 2200,
+        popularity: 450
+      },
+      {
+        id: 1399,
+        title: "Game of Thrones",
+        originalTitle: "Game of Thrones",
+        type: "Série",
+        isTv: true,
+        year: "2011",
+        releaseDate: "2011-04-17",
+        overview: "Nove famílias nobres lutam pelo controle das terras místicas de Westeros, enquanto um antigo inimigo retorna após estar adormecido.",
+        poster: "https://image.tmdb.org/t/p/w500/1XS1oqL89opfnbLl8WnZY1O1uJx.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/2OMB0ynKlyIenMJWI2Dy9IWT4c.jpg",
+        rating: 8.4,
+        voteCount: 23000,
+        popularity: 340
+      },
+      {
+        id: 1396,
+        title: "Breaking Bad",
+        originalTitle: "Breaking Bad",
+        type: "Série",
+        isTv: true,
+        year: "2008",
+        releaseDate: "2008-01-20",
+        overview: "Um professor de química do ensino médio diagnosticado com câncer de pulmão inoperável se volta para a fabricação de metanfetamina.",
+        poster: "https://image.tmdb.org/t/p/w500/ztkUQFLlC19CCMYHW9o1zWhJRNq.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/tsRy63Mu5cu8etL1X7ZLyf7UP1M.jpg",
+        rating: 8.9,
+        voteCount: 14000,
+        popularity: 320
+      },
+      {
+        id: 66732,
+        title: "Stranger Things",
+        originalTitle: "Stranger Things",
+        type: "Série",
+        isTv: true,
+        year: "2016",
+        releaseDate: "2016-07-15",
+        overview: "Quando um menino desaparece, uma pequena cidade descobre um mistério envolvendo experimentos secretos e forças sobrenaturais.",
+        poster: "https://image.tmdb.org/t/p/w500/49WJfeN0moxb9IPfGn8AIqMGskD.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/56v2KjBlU4XaOv9rVYEQypROD7P.jpg",
+        rating: 8.6,
+        voteCount: 17000,
+        popularity: 290
+      },
+      {
+        id: 94605,
+        title: "Arcane",
+        originalTitle: "Arcane",
+        type: "Série",
+        isTv: true,
+        year: "2021",
+        releaseDate: "2021-11-06",
+        overview: "Em meio ao conflito entre as cidades-gêmeas de Piltover e Zaun, duas irmãs lutam em lados opostos de uma guerra entre tecnologias mágicas.",
+        poster: "https://image.tmdb.org/t/p/w500/fqldf2t8ztc9aiwn3k6mlX3tvRT.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/uDgy6hyPd82kOHh6I95FLtLnj6p.jpg",
+        rating: 8.7,
+        voteCount: 4100,
+        popularity: 380
+      },
+      {
+        id: 100088,
+        title: "The Last of Us",
+        originalTitle: "The Last of Us",
+        type: "Série",
+        isTv: true,
+        year: "2023",
+        releaseDate: "2023-01-15",
+        overview: "Vinte anos após a civilização moderna ter sido destruída, Joel é contratado para contrabandear Ellie para fora de uma zona de quarentena opressiva.",
+        poster: "https://image.tmdb.org/t/p/w500/uKvVjHNqB5VmOrdxqAt2V7JMrRI.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/uDgy6hyPd82kOHh6I95FLtLnj6p.jpg",
+        rating: 8.6,
+        voteCount: 5200,
+        popularity: 260
+      },
+      {
+        id: 93405,
+        title: "Xógum: A Gloriosa Saga do Japão",
+        originalTitle: "Shōgun",
+        type: "Série",
+        isTv: true,
+        year: "2024",
+        releaseDate: "2024-02-27",
+        overview: "No Japão do ano 1600, Lorde Yoshii Toranaga luta pela sua vida enquanto os seus inimigos no Conselho de Regentes se unem contra ele.",
+        poster: "https://image.tmdb.org/t/p/w500/7O4iVfOMQmdCSxhOg1WnzG1AgYT.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/5zmiBoMzeWKVyr6UnHXvsTY4u6V.jpg",
+        rating: 8.5,
+        voteCount: 1200,
+        popularity: 240
+      },
+      {
+        id: 106379,
+        title: "Fallout",
+        originalTitle: "Fallout",
+        type: "Série",
+        isTv: true,
+        year: "2024",
+        releaseDate: "2024-04-10",
+        overview: "Em um futuro pós-apocalíptico de Los Angeles devastada por guerra nuclear, cidadãos devem viver em abrigos subterrâneos para sobreviver.",
+        poster: "https://image.tmdb.org/t/p/w500/AnsZu4WclC6Z8U8Z6Y6o0B40GjW.jpg",
+        backdrop: "https://image.tmdb.org/t/p/w1280/fZ5q4i1W18JqLgR44J0H4F48eGz.jpg",
+        rating: 8.3,
+        voteCount: 2300,
+        popularity: 280
+      }
+    ];
+
+    let filtered = items;
+    if (filterType === "movie") filtered = filtered.filter(i => !i.isTv);
+    if (filterType === "tv") filtered = filtered.filter(i => i.isTv);
+
+    if (category === "popular_movies") filtered = filtered.filter(i => !i.isTv);
+    else if (category === "popular_series") filtered = filtered.filter(i => i.isTv);
+
+    if (query && query.trim()) {
+      const q = query.toLowerCase();
+      filtered = filtered.filter(i =>
+        i.title.toLowerCase().includes(q) ||
+        i.originalTitle.toLowerCase().includes(q) ||
+        i.overview.toLowerCase().includes(q)
+      );
+    }
+
+    return filtered;
+  }
+
+  // 3.1. Dedicated TMDB Catalog Endpoint (Trending, Popular, Top Rated, Search)
+  app.get("/api/tmdb/catalog", async (req, res) => {
+    const category = String(req.query.category || "trending");
+    const page = parseInt(String(req.query.page || "1")) || 1;
+    const query = req.query.query ? String(req.query.query).trim() : "";
+    const filterType = req.query.type ? String(req.query.type).trim() : "all"; // all, movie, tv
+
+    const config = db.getConfig();
+    const apiKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+    const hasRd = !!(process.env.REAL_DEBRID_API_KEY || config.realDebridApiKey);
+
+    if (!apiKey) {
+      const curatedResults = getCuratedTmdbCatalog(category, query, filterType);
+      res.json({
+        success: true,
+        hasApiKey: false,
+        hasRd,
+        page: 1,
+        totalPages: 1,
+        totalResults: curatedResults.length,
+        category,
+        results: curatedResults,
+        message: "Chave do TMDB não configurada. Exibindo catálogo em destaque."
+      });
+      return;
+    }
+
+    try {
+      let tmdbUrl = "";
+      if (query) {
+        tmdbUrl = `https://api.themoviedb.org/3/search/multi?api_key=${apiKey}&query=${encodeURIComponent(query)}&language=pt-BR&page=${page}&include_adult=false`;
+      } else if (category === "popular_movies") {
+        tmdbUrl = `https://api.themoviedb.org/3/movie/popular?api_key=${apiKey}&language=pt-BR&page=${page}`;
+      } else if (category === "popular_series") {
+        tmdbUrl = `https://api.themoviedb.org/3/tv/popular?api_key=${apiKey}&language=pt-BR&page=${page}`;
+      } else if (category === "top_rated_movies") {
+        tmdbUrl = `https://api.themoviedb.org/3/movie/top_rated?api_key=${apiKey}&language=pt-BR&page=${page}`;
+      } else if (category === "top_rated_series") {
+        tmdbUrl = `https://api.themoviedb.org/3/tv/top_rated?api_key=${apiKey}&language=pt-BR&page=${page}`;
+      } else {
+        tmdbUrl = `https://api.themoviedb.org/3/trending/all/day?api_key=${apiKey}&language=pt-BR&page=${page}`;
+      }
+
+      console.log(`[TMDB Catalog] Buscando categoria "${category}", query="${query}", page=${page}...`);
+      const data = await fetchAndSafeParseJson(tmdbUrl, "TMDB Catalog Route");
+      
+      let rawList = Array.isArray(data.results) ? data.results : [];
+      if (filterType === "movie") {
+        rawList = rawList.filter((i: any) => i.media_type === "movie" || (!i.media_type && !!i.title));
+      } else if (filterType === "tv") {
+        rawList = rawList.filter((i: any) => i.media_type === "tv" || (!i.media_type && !!i.name));
+      }
+
+      const results = rawList.map((item: any) => {
+        const isMovie = item.media_type === "movie" || (!item.media_type && !!item.title);
+        const title = item.title || item.name || item.original_title || item.original_name || "Sem Título";
+        const releaseDate = item.release_date || item.first_air_date || "";
+        const year = releaseDate ? releaseDate.split("-")[0] : "";
+        const rating = item.vote_average ? Number(item.vote_average.toFixed(1)) : 0;
+        const finalPoster = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : "";
+        const finalBackdrop = item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : "";
+
+        return {
+          id: item.id,
+          title,
+          originalTitle: item.original_title || item.original_name || title,
+          type: isMovie ? "Filme" : "Série",
+          isTv: !isMovie,
+          year,
+          releaseDate,
+          overview: item.overview || "Sem sinopse disponível em português.",
+          poster: finalPoster,
+          poster_path: finalPoster,
+          backdrop: finalBackdrop,
+          backdrop_path: finalBackdrop,
+          rating,
+          voteCount: item.vote_count || 0,
+          popularity: item.popularity || 0
+        };
+      });
+
+      res.json({
+        success: true,
+        hasApiKey: true,
+        hasRd,
+        page: data.page || page,
+        totalPages: Math.min(data.total_pages || 1, 500),
+        totalResults: data.total_results || results.length,
+        category,
+        results
+      });
+    } catch (err: any) {
+      console.error("[TMDB Catalog Error]:", err.message);
+      const curatedResults = getCuratedTmdbCatalog(category, query, filterType);
+      res.json({
+        success: true,
+        hasApiKey: true,
+        hasRd,
+        page: 1,
+        totalPages: 1,
+        totalResults: curatedResults.length,
+        category,
+        results: curatedResults,
+        warning: `Erro ao contatar servidor TMDB (${err.message}). Exibindo catálogo em cache.`
+      });
+    }
+  });
+
+  // 3.2. Automated download via Real-Debrid & JSON metadata export directly to File Explorer
+  app.post("/api/tmdb/auto-download", async (req, res) => {
+    const { id, type, title, season, episode, targetFolder, magnet: customMagnet } = req.body;
+    if (!id && !customMagnet) {
+      res.status(400).json({ error: "O ID do TMDB ou o link magnet é obrigatório." });
+      return;
+    }
+
+    const config = db.getConfig();
+    const apiKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+    const rdApiKey = process.env.REAL_DEBRID_API_KEY || config.realDebridApiKey;
+
+    if (!rdApiKey) {
+      res.status(400).json({
+        error: "A API Key do Real-Debrid não está configurada. Configure nas Configurações do painel para baixar conteúdos."
+      });
+      return;
+    }
+
+    try {
+      const mediaType = (type === "Série" || type === "tv" || type === "TV" || type === "Serie") ? "tv" : "movie";
+      const isTv = mediaType === "tv";
+      
+      let finalTitle = title || (isTv ? "Série TMDB" : "Filme TMDB");
+      let imdbId = "";
+      let finalOverview = "";
+      let finalBackdrop = "";
+      let finalPoster = "";
+      let finalRating = 0;
+      let finalRatingTag = "";
+      let finalDuration = isTv ? 2700 : 7200;
+
+      // 1. Fetch details & IMDB ID if TMDB key is available and id is provided
+      if (apiKey && id) {
+        try {
+          const extData = await fetchAndSafeParseJson(`https://api.themoviedb.org/3/${mediaType}/${id}/external_ids?api_key=${apiKey}`, "TMDB External IDs");
+          imdbId = extData.imdb_id || "";
+        } catch (_) {}
+
+        try {
+          const detailData = await fetchAndSafeParseJson(`https://api.themoviedb.org/3/${mediaType}/${id}?api_key=${apiKey}&language=pt-BR`, "TMDB Detail Auto Download");
+          if (detailData) {
+            finalTitle = detailData.title || detailData.name || finalTitle;
+            finalOverview = detailData.overview || "";
+            if (detailData.backdrop_path) finalBackdrop = `https://image.tmdb.org/t/p/w1280${detailData.backdrop_path}`;
+            if (detailData.poster_path) finalPoster = `https://image.tmdb.org/t/p/w500${detailData.poster_path}`;
+            if (detailData.vote_average) finalRating = Number(detailData.vote_average.toFixed(1));
+            if (mediaType === "movie" && detailData.runtime) {
+              finalDuration = detailData.runtime * 60;
+            } else if (mediaType === "tv" && detailData.episode_run_time && detailData.episode_run_time.length > 0) {
+              finalDuration = detailData.episode_run_time[0] * 60;
+            }
+          }
+        } catch (_) {}
+
+        try {
+          finalRatingTag = await fetchCertification(mediaType, String(id), apiKey);
+        } catch (_) {}
+      }
+
+      const sNum = season ? parseInt(String(season)) : 1;
+      const eNum = episode ? parseInt(String(episode)) : 1;
+      if (isTv) {
+        finalTitle = `${finalTitle} - S${String(sNum).padStart(2, "0")}E${String(eNum).padStart(2, "0")}`;
+      }
+
+      let selectedMagnet = customMagnet || "";
+
+      // 2. If no custom magnet was provided, search best torrent via Stremio/Torrentio
+      if (!selectedMagnet) {
+        if (!imdbId) {
+          res.status(400).json({
+            error: "Não foi possível obter o ID do IMDB para este título. Escolha a opção de busca manual de torrents."
+          });
+          return;
+        }
+
+        let addonUrls = config.stremioAddons || [];
+        if (addonUrls.length === 0) {
+          addonUrls = [
+            "https://torrentio.strem.fun/brazuca/manifest.json",
+            "https://torrentio.strem.fun/manifest.json"
+          ];
+        }
+
+        const streamType = isTv ? "series" : "movie";
+        const streamId = isTv ? `${imdbId}:${sNum}:${eNum}` : imdbId;
+        const streamsList: any[] = [];
+
+        for (let u of addonUrls) {
+          let trimmed = u.trim();
+          if (trimmed.startsWith("stremio://")) trimmed = "https://" + trimmed.substring(10);
+          let targetUrl = "";
+          if (trimmed.includes("/manifest.json")) {
+            targetUrl = trimmed.replace("/manifest.json", `/stream/${streamType}/${streamId}.json`);
+          } else {
+            targetUrl = `${trimmed.replace(/\/$/, "")}/stream/${streamType}/${streamId}.json`;
+          }
+
+          try {
+            const resp = await fetch(targetUrl, {
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "application/json"
+              }
+            });
+            if (resp.ok) {
+              const streamData = await resp.json();
+              if (streamData && Array.isArray(streamData.streams)) {
+                for (const st of streamData.streams) {
+                  if (st.infoHash || st.url) {
+                    streamsList.push(st);
+                  }
+                }
+              }
+            }
+          } catch (e: any) {
+            console.warn(`[Auto-Download Torrentio error]: ${e.message}`);
+          }
+        }
+
+        if (streamsList.length === 0) {
+          res.status(404).json({
+            error: "Nenhum torrent ou stream ativo encontrado nos addons para este título."
+          });
+          return;
+        }
+
+        const isPtBr = (str: string) => /dublado|dual|nacional|pt-br|português|portugues|brazuca/i.test(str);
+        const getSeeds = (st: any) => {
+          const text = (st.title || st.description || "");
+          const m = text.match(/👤\s*(\d+)/) || text.match(/Seeders:\s*(\d+)/i);
+          return m ? parseInt(m[1]) : (st.url ? 50 : 0);
+        };
+
+        streamsList.sort((a, b) => {
+          const aText = (a.title || "") + " " + (a.name || "");
+          const bText = (b.title || "") + " " + (b.name || "");
+          const aPt = isPtBr(aText) ? 1 : 0;
+          const bPt = isPtBr(bText) ? 1 : 0;
+          if (aPt !== bPt) return bPt - aPt;
+          return getSeeds(b) - getSeeds(a);
+        });
+
+        const bestStream = streamsList[0];
+        if (bestStream.infoHash) {
+          selectedMagnet = `magnet:?xt=urn:btih:${bestStream.infoHash}&dn=${encodeURIComponent(finalTitle)}&tr=udp://tracker.opentrackr.org:1337/announce`;
+        } else if (bestStream.url) {
+          selectedMagnet = bestStream.url;
+        }
+      }
+
+      // Default folder path in File Explorer:
+      let folderDest = targetFolder;
+      if (!folderDest) {
+        if (isTv) {
+          const cleanSeriesName = (title || finalTitle).split(" - S")[0].trim();
+          folderDest = `/Séries/${cleanSeriesName}/Temporada ${String(sNum).padStart(2, "0")}`;
+        } else {
+          folderDest = "/Filmes";
+        }
+      }
+
+      // 3. Check direct stream URL
+      if (selectedMagnet.startsWith("http://") || selectedMagnet.startsWith("https://")) {
+        const newContent: Content = {
+          id: "c-" + Math.random().toString(36).substring(2, 9),
+          title: finalTitle,
+          type: isTv ? ContentCategory.SERIE : ContentCategory.FILME,
+          url: selectedMagnet,
+          duration: finalDuration,
+          overlay: isTv ? "serie" : "filme",
+          breaks: [],
+          createdAt: Date.now(),
+          overlayIds: [],
+          tmdbId: id ? String(id) : undefined,
+          backdropUrl: finalBackdrop,
+          posterUrl: finalPoster,
+          folderPath: folderDest,
+          description: finalOverview,
+          ratingTag: finalRatingTag,
+          tmdbRating: finalRating
+        };
+
+        const jsonFilePath = saveTmdbMetadataFile({
+          id: newContent.id,
+          tmdbId: String(id || ""),
+          title: finalTitle,
+          type: isTv ? "Série" : "Filme",
+          duration: finalDuration,
+          description: finalOverview,
+          posterUrl: finalPoster,
+          backdropUrl: finalBackdrop,
+          ratingTag: finalRatingTag,
+          tmdbRating: finalRating,
+          url: selectedMagnet,
+          downloadUrl: selectedMagnet,
+          folderPath: folderDest,
+          season: isTv ? sNum : undefined,
+          episode: isTv ? eNum : undefined
+        });
+
+        newContent.metadataJsonPath = jsonFilePath;
+        db.addContent(newContent);
+
+        res.json({
+          success: true,
+          status: "completed",
+          instant: true,
+          content: newContent,
+          jsonFile: jsonFilePath,
+          folderPath: folderDest,
+          message: `Conteúdo "${finalTitle}" baixado e importado com sucesso para o Explorador de Arquivos na pasta ${folderDest}!`
+        });
+        return;
+      }
+
+      // 4. Magnet submitted to Real-Debrid
+      const cleanMagnet = selectedMagnet.trim();
+      const params = new URLSearchParams();
+      params.append("magnet", cleanMagnet);
+
+      const addRes = await fetch("https://api.real-debrid.com/rest/1.0/torrents/addMagnet", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${rdApiKey}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: params.toString()
+      });
+
+      if (!addRes.ok) {
+        const errTxt = await addRes.text();
+        throw new Error(`Real-Debrid recusou o torrent: ${errTxt.slice(0, 150)}`);
+      }
+
+      const torrentData = await addRes.json();
+      const torrentId = torrentData.id;
+
+      try {
+        await fetch(`https://api.real-debrid.com/rest/1.0/torrents/selectFiles/${torrentId}`, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${rdApiKey}`,
+            "Content-Type": "application/x-www-form-urlencoded"
+          },
+          body: "files=all"
+        });
+      } catch (_) {}
+
+      let instantSuccess = false;
+      let instantContent: Content | null = null;
+      let instantJson = "";
+
+      try {
+        const checkRes = await fetch(`https://api.real-debrid.com/rest/1.0/torrents/info/${torrentId}`, {
+          headers: { "Authorization": `Bearer ${rdApiKey}` }
+        });
+        if (checkRes.ok) {
+          const info = await checkRes.json();
+          if (info.status === "downloaded" && Array.isArray(info.links) && info.links.length > 0) {
+            const unRes = await fetch("https://api.real-debrid.com/rest/1.0/unrestrict/link", {
+              method: "POST",
+              headers: {
+                "Authorization": `Bearer ${rdApiKey}`,
+                "Content-Type": "application/x-www-form-urlencoded"
+              },
+              body: `link=${encodeURIComponent(info.links[0])}`
+            });
+            if (unRes.ok) {
+              const unData = await unRes.json();
+              if (unData && unData.download) {
+                const newContItem: Content = {
+                  id: "c-rd-" + Math.random().toString(36).substring(2, 9),
+                  title: finalTitle,
+                  type: isTv ? ContentCategory.SERIE : ContentCategory.FILME,
+                  url: unData.download,
+                  duration: finalDuration,
+                  overlay: isTv ? "serie" : "filme",
+                  breaks: [],
+                  createdAt: Date.now(),
+                  tmdbId: id ? String(id) : undefined,
+                  backdropUrl: finalBackdrop,
+                  posterUrl: finalPoster,
+                  folderPath: folderDest,
+                  description: finalOverview,
+                  ratingTag: finalRatingTag,
+                  tmdbRating: finalRating,
+                  originalFilename: unData.filename || info.filename
+                };
+
+                instantJson = saveTmdbMetadataFile({
+                  id: newContItem.id,
+                  tmdbId: String(id || ""),
+                  title: finalTitle,
+                  type: isTv ? "Série" : "Filme",
+                  duration: finalDuration,
+                  description: finalOverview,
+                  posterUrl: finalPoster,
+                  backdropUrl: finalBackdrop,
+                  ratingTag: finalRatingTag,
+                  tmdbRating: finalRating,
+                  url: unData.download,
+                  downloadUrl: unData.download,
+                  folderPath: folderDest,
+                  filename: unData.filename || info.filename,
+                  season: isTv ? sNum : undefined,
+                  episode: isTv ? eNum : undefined
+                });
+
+                newContItem.metadataJsonPath = instantJson;
+                db.addContent(newContItem);
+                instantSuccess = true;
+                instantContent = newContItem;
+              }
+            }
+          }
+        }
+      } catch (err: any) {
+        console.warn("[Auto-Download Instant Check]", err.message);
+      }
+
+      if (instantSuccess && instantContent) {
+        res.json({
+          success: true,
+          status: "completed",
+          instant: true,
+          torrentId,
+          content: instantContent,
+          jsonFile: instantJson,
+          folderPath: folderDest,
+          message: `Download instantâneo via Real-Debrid concluído! O arquivo e os metadados .json foram adicionados ao Explorador de Arquivos na pasta ${folderDest}.`
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        status: "downloading",
+        instant: false,
+        torrentId,
+        title: finalTitle,
+        type: isTv ? "Série" : "Filme",
+        duration: finalDuration,
+        tmdbId: id ? String(id) : undefined,
+        folderPath: folderDest,
+        backdropUrl: finalBackdrop,
+        posterUrl: finalPoster,
+        description: finalOverview,
+        ratingTag: finalRatingTag,
+        tmdbRating: finalRating,
+        message: `Download iniciado com sucesso no Real-Debrid! Acompanhe o progresso em tempo real.`
+      });
+
+    } catch (err: any) {
+      console.error("[TMDB Auto-Download Error]:", err.message);
+      res.status(500).json({ error: `Falha no download via Real-Debrid: ${err.message}` });
+    }
+  });
+
+  // 3.3. Get JSON metadata file for any content
+  app.get("/api/tmdb/metadata/:id", (req, res) => {
+    const { id } = req.params;
+    const contents = db.getContents();
+    const item = contents.find(c => c.id === id || c.tmdbId === id);
+    if (!item) {
+      res.status(404).json({ error: "Item não encontrado." });
+      return;
+    }
+
+    if (item.metadataJsonPath) {
+      const fullPath = path.join(DATA_DIR, item.metadataJsonPath.replace(/^\//, ""));
+      if (fs.existsSync(fullPath)) {
+        try {
+          const raw = fs.readFileSync(fullPath, "utf-8");
+          res.setHeader("Content-Type", "application/json");
+          res.send(raw);
+          return;
+        } catch (_) {}
+      }
+    }
+
+    res.json({
+      id: item.id,
+      tmdbId: item.tmdbId,
+      title: item.title,
+      type: item.type,
+      duration: item.duration,
+      synopsis: item.description,
+      posterUrl: item.posterUrl,
+      backdropUrl: item.backdropUrl,
+      ratingTag: item.ratingTag,
+      tmdbRating: item.tmdbRating,
+      folderPath: item.folderPath || "/Filmes",
+      streamUrl: item.url
+    });
   });
 
   // 3. Search TV Shows & Movies in TMDB
@@ -6048,11 +6877,29 @@ Retorne sua resposta estritamente no seguinte formato JSON.
           tmdbId: finalTmdbId,
           backdropUrl: finalBackdropUrl,
           posterUrl: finalPosterUrl,
-          folderPath,
+          folderPath: folderPath || (category === ContentCategory.SERIE ? "/Séries" : "/Filmes"),
           description: finalDescription,
           ratingTag: finalRatingTag,
           originalFilename: filename
         };
+
+        const jsonFile = saveTmdbMetadataFile({
+          id: newContItem.id,
+          tmdbId: finalTmdbId,
+          title: finalTitle,
+          type: category,
+          duration: finalDuration,
+          description: finalDescription,
+          posterUrl: finalPosterUrl,
+          backdropUrl: finalBackdropUrl,
+          ratingTag: finalRatingTag,
+          url: finalMediaUrl,
+          downloadUrl: item.download,
+          folderPath: newContItem.folderPath,
+          filename,
+          originalFilename: filename
+        });
+        newContItem.metadataJsonPath = jsonFile;
 
         db.addContent(newContItem);
         imported.push(newContItem);
@@ -6077,11 +6924,19 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   // --- END OF TMDB & REAL-DEBRID API (Google Ads routes mounted via registerGoogleAdsRoutes) ---
 
   app.post("/api/assets", (req, res) => {
-    const { title, type, url, duration, weight, activeHoursStart, activeHoursEnd, activeDateStart, activeDateEnd } = req.body;
+    const {
+      title, type, url, duration, weight,
+      activeHoursStart, activeHoursEnd, activeDateStart, activeDateEnd,
+      overlay, overlayIds
+    } = req.body;
     if (!title || !type || !url) {
       res.status(400).json({ error: "Título, tipo e URL são obrigatórios." });
       return;
     }
+
+    const cleanOverlayIds = Array.isArray(overlayIds)
+      ? overlayIds.filter((id: any) => typeof id === "string" && id.trim()).map((id: string) => id.trim())
+      : [];
 
     const newAsset: Asset = {
       id: "a-" + Math.random().toString(36).substring(2, 9),
@@ -6094,6 +6949,8 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       activeHoursEnd: activeHoursEnd !== undefined ? Number(activeHoursEnd) : 23,
       activeDateStart: activeDateStart || undefined,
       activeDateEnd: activeDateEnd || undefined,
+      overlay: typeof overlay === "string" && overlay.trim() ? overlay.trim() : undefined,
+      overlayIds: cleanOverlayIds,
       lastPlayed: 0,
       createdAt: Date.now()
     };
@@ -6103,7 +6960,11 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   });
 
   app.put("/api/assets/:id", (req, res) => {
-    const { title, type, url, duration, weight, activeHoursStart, activeHoursEnd, activeDateStart, activeDateEnd } = req.body;
+    const {
+      title, type, url, duration, weight,
+      activeHoursStart, activeHoursEnd, activeDateStart, activeDateEnd,
+      overlay, overlayIds
+    } = req.body;
     const assets = db.getAssets();
     const existing = assets.find(a => a.id === req.params.id);
 
@@ -6111,6 +6972,12 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       res.status(404).json({ error: "Asset não encontrado" });
       return;
     }
+
+    const nextOverlayIds = overlayIds !== undefined
+      ? (Array.isArray(overlayIds)
+          ? overlayIds.filter((id: any) => typeof id === "string" && id.trim()).map((id: string) => id.trim())
+          : [])
+      : (existing.overlayIds || []);
 
     const updated: Asset = {
       ...existing,
@@ -6122,7 +6989,9 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       activeHoursStart: activeHoursStart !== undefined ? Number(activeHoursStart) : existing.activeHoursStart,
       activeHoursEnd: activeHoursEnd !== undefined ? Number(activeHoursEnd) : existing.activeHoursEnd,
       activeDateStart: activeDateStart !== undefined ? activeDateStart : existing.activeDateStart,
-      activeDateEnd: activeDateEnd !== undefined ? activeDateEnd : existing.activeDateEnd
+      activeDateEnd: activeDateEnd !== undefined ? activeDateEnd : existing.activeDateEnd,
+      overlay: overlay !== undefined ? (typeof overlay === "string" && overlay.trim() ? overlay.trim() : undefined) : existing.overlay,
+      overlayIds: nextOverlayIds
     };
 
     db.updateAsset(updated);
@@ -6142,24 +7011,38 @@ Retorne sua resposta estritamente no seguinte formato JSON.
     let nextOrder = currentSchedules.length > 0 ? Math.max(...currentSchedules.map(s => s.order)) + 1 : 1;
 
     if (Array.isArray(items)) {
-      const newItems: PlaylistScheduleItem[] = items.map(it => {
+      const parsedItems = items.map(it => {
         const itemContent = it.contentId ? db.getContents().find(c => c.id === it.contentId) : null;
         let finalOverlayIds = it.overlayIds !== undefined ? it.overlayIds : (itemContent?.overlayIds || []);
         if (itemContent && finalOverlayIds.length === 0) {
           finalOverlayIds = getAutoOverlayIdsForContent(itemContent);
         }
-        return {
-          id: "s-" + Math.random().toString(36).substring(2, 9),
-          contentId: it.contentId || "",
-          seriesId: it.seriesId,
-          segmentStart: it.segmentStart !== undefined ? Number(it.segmentStart) : undefined,
-          segmentEnd: it.segmentEnd !== undefined ? Number(it.segmentEnd) : undefined,
-          chapterName: it.chapterName,
-          overlayOverride: it.overlayOverride,
-          overlayIds: finalOverlayIds,
-          order: nextOrder++
-        };
+        const title = itemContent?.title || it.chapterName || "";
+        const blockMatch = title.match(/(?:-|–|\(|\[|\s)(?:bloco|parte|part|pt|ep|epis[oó]dio|cap[ií]tulo|cap)\s*[-_]?\s*(\d+)/i) ||
+                           title.match(/\b(\d+)\s*(?:de|\/)\s*\d+/i) ||
+                           title.match(/\b-\s*(\d{1,3})\s*$/);
+        const blockNum = blockMatch && blockMatch[1] ? parseInt(blockMatch[1], 10) : 0;
+        return { it, itemContent, finalOverlayIds, blockNum };
       });
+
+      if (parsedItems.some(p => p.blockNum > 0)) {
+        parsedItems.sort((a, b) => {
+          if (a.blockNum > 0 && b.blockNum > 0) return a.blockNum - b.blockNum;
+          return 0;
+        });
+      }
+
+      const newItems: PlaylistScheduleItem[] = parsedItems.map(({ it, itemContent, finalOverlayIds }) => ({
+        id: "s-" + Math.random().toString(36).substring(2, 9),
+        contentId: it.contentId || "",
+        seriesId: it.seriesId,
+        segmentStart: it.segmentStart !== undefined ? Number(it.segmentStart) : undefined,
+        segmentEnd: it.segmentEnd !== undefined ? Number(it.segmentEnd) : undefined,
+        chapterName: it.chapterName,
+        overlayOverride: it.overlayOverride,
+        overlayIds: finalOverlayIds,
+        order: nextOrder++
+      }));
       db.setSchedules([...currentSchedules, ...newItems]);
       res.status(201).json(newItems);
       return;
@@ -6420,6 +7303,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       autoRatingDefault,
       tmdbApiKey,
       realDebridApiKey,
+      debridSyncUrl,
       geminiApiKey,
       webhookUrl,
       stremioAddons,
@@ -6483,6 +7367,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
           : undefined,
       tmdbApiKey: tmdbApiKey !== undefined ? String(tmdbApiKey).trim() : undefined,
       realDebridApiKey: realDebridApiKey !== undefined ? String(realDebridApiKey).trim() : undefined,
+      debridSyncUrl: debridSyncUrl !== undefined ? String(debridSyncUrl).trim().slice(0, 500) : undefined,
       geminiApiKey: geminiApiKey !== undefined ? String(geminiApiKey).trim() : undefined,
       webhookUrl: webhookUrl !== undefined ? String(webhookUrl).trim() : undefined,
       stremioAddons: stremioAddons !== undefined ? (Array.isArray(stremioAddons) ? stremioAddons : []) : undefined,

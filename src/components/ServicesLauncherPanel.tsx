@@ -15,6 +15,7 @@ import {
   AlertTriangle,
   CheckCircle2,
 } from "lucide-react";
+import AutoInstallCommandsCard from "./AutoInstallCommandsCard.js";
 
 interface ServiceStatus {
   id: string;
@@ -390,6 +391,9 @@ export default function ServicesLauncherPanel() {
           );
         })}
       </div>
+
+      {/* Auto Install & Boot Startup Commands */}
+      <AutoInstallCommandsCard compact />
     </div>
   );
 }

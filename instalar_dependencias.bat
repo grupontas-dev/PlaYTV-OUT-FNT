@@ -24,7 +24,7 @@ if not exist "%TEMP_DIR%" mkdir "%TEMP_DIR%"
 :: Atualiza PATH temporário caso algo já tenha sido instalado recentemente
 set "PATH=%PATH%;C:\Program Files\nodejs;C:\Program Files\VideoLAN\VLC;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;C:\Program Files\Python311;C:\Program Files\Python311\Scripts;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts"
 
-echo [1/4] Verificando e Instalando Node.js (LTS)...
+echo [1/6] Verificando e Instalando Node.js (LTS)...
 where node >nul 2>&1
 if %errorLevel% equ 0 (
     for /f "tokens=*" %%v in ('node -v') do set "NODE_VER=%%v"
@@ -54,7 +54,30 @@ if %errorLevel% equ 0 (
 )
 echo.
 
-echo [2/4] Verificando e Instalando Python (3.12)...
+echo [2/6] Verificando e Instalando FFmpeg (Codificador & Live Stream)...
+where ffmpeg >nul 2>&1
+if %errorLevel% equ 0 (
+    echo   [OK] FFmpeg ja esta instalado no sistema.
+) else (
+    echo   [-] FFmpeg nao encontrado. Instalando automaticamente...
+    where winget >nul 2>&1
+    if %errorLevel% equ 0 (
+        winget install Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements
+    )
+    where ffmpeg >nul 2>&1
+    if %errorLevel% neq 0 (
+        if not exist "C:\ffmpeg\bin\ffmpeg.exe" (
+            echo   [-] Baixando FFmpeg Essentials (gyan.dev)...
+            powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile '%TEMP_DIR%\ffmpeg.zip'; Expand-Archive -Path '%TEMP_DIR%\ffmpeg.zip' -DestinationPath '%TEMP_DIR%\ffmpeg_ext' -Force; $sub = Get-ChildItem '%TEMP_DIR%\ffmpeg_ext' | Select-Object -First 1; New-Item -ItemType Directory -Force -Path 'C:\ffmpeg' | Out-Null; Copy-Item -Path ($sub.FullName + '\*') -Destination 'C:\ffmpeg' -Recurse -Force"
+            setx /M PATH "%PATH%;C:\ffmpeg\bin" >nul 2>&1
+        )
+    )
+    set "PATH=%PATH%;C:\ffmpeg\bin"
+    echo   [OK] FFmpeg instalado com sucesso!
+)
+echo.
+
+echo [3/6] Verificando e Instalando Python (3.12)...
 where python >nul 2>&1
 if %errorLevel% equ 0 (
     for /f "tokens=*" %%v in ('python --version 2^>^&1') do set "PY_VER=%%v"
@@ -81,13 +104,13 @@ if %errorLevel% equ 0 (
     echo   [OK] Python instalado com sucesso!
 )
 
-echo   [-] Atualizando pip e instalando bibliotecas Python (python-vlc, scenedetect, requests)...
+echo   [-] Atualizando pip e instalando bibliotecas Python (python-vlc, scenedetect, yt-dlp, requests)...
 python -m pip install --upgrade pip --quiet --no-warn-script-location >nul 2>&1
-python -m pip install python-vlc requests "scenedetect[opencv]" --quiet --no-warn-script-location >nul 2>&1
+python -m pip install python-vlc requests yt-dlp "scenedetect[opencv]" --quiet --no-warn-script-location >nul 2>&1
 echo   [OK] Bibliotecas Python configuradas!
 echo.
 
-echo [3/4] Verificando e Instalando VLC Media Player (64-bit)...
+echo [4/6] Verificando e Instalando VLC Media Player (64-bit)...
 set "VLC_FOUND=0"
 if exist "C:\Program Files\VideoLAN\VLC\vlc.exe" set "VLC_FOUND=1"
 if exist "C:\Program Files (x86)\VideoLAN\VLC\vlc.exe" set "VLC_FOUND=1"
@@ -114,7 +137,7 @@ if "%VLC_FOUND%"=="1" (
 set "PATH=%PATH%;C:\Program Files\VideoLAN\VLC"
 echo.
 
-echo [4/4] Instalando Dependências do Projeto FPlayout (npm install e build)...
+echo [5/6] Instalando Dependencias do Projeto FPlayout (npm install e build)...
 if exist "package.json" (
     echo   [-] Executando npm install...
     call npm install --quiet
@@ -124,15 +147,28 @@ if exist "package.json" (
 ) else (
     echo   [!] Aviso: package.json nao encontrado nesta pasta.
 )
+echo.
 
-:: Limpeza de instaladores temporários
+echo [6/6] Configurando Firewall e Inicializacao Automatica com o Windows...
+netsh advfirewall firewall add rule name="FPlayout" dir=in action=allow protocol=TCP localport=3000 >nul 2>&1
+set "STARTUP_BAT=%~dp0iniciar_playout.bat"
+schtasks /Create /TN "FPlayoutMCR_AutoStart" /TR "\"%STARTUP_BAT%\" --autostart" /SC ONSTART /RU SYSTEM /RL HIGHEST /F >nul 2>&1
+if %errorLevel% equ 0 (
+    echo   [OK] Inicializacao automatica registrada no Agendador de Tarefas (ONSTART)!
+) else (
+    schtasks /Create /TN "FPlayoutMCR_AutoStart" /TR "\"%STARTUP_BAT%\" --autostart" /SC ONLOGON /RL HIGHEST /F >nul 2>&1
+    echo   [OK] Inicializacao automatica registrada no logon do usuario!
+)
+
+:: Limpeza de instaladores temporarios
 if exist "%TEMP_DIR%" rmdir /s /q "%TEMP_DIR%" >nul 2>&1
 
 echo.
 echo ==============================================================================
-echo  [SUCESSO] Todas as dependências foram instaladas e configuradas com êxito!
-echo  Para iniciar o sistema, basta dar dois cliques no arquivo:
-echo     iniciar_playout.bat
+echo  [SUCESSO] Todas as dependencias e a inicializacao automatica foram configuradas!
+echo  Para iniciar manualmente agora, execute: iniciar_playout.bat
+echo  Para remover a inicializacao automatica:
+echo     schtasks /Delete /TN "FPlayoutMCR_AutoStart" /F
 echo ==============================================================================
 echo.
 pause
