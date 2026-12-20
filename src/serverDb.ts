@@ -81,7 +81,28 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   rtmpIngestPort: 1935,
   rtmpIngestKey: "",
   rtmpAutoTakeover: true,
-  debridSyncUrl: ""
+  debridSyncUrl: "",
+  subtitlesBurnForced: true,
+  subtitlesBurnAllDialogue: false,
+  subtitlesCcInM3u8: true,
+  subtitlesPreferredLang: "por,pt,pob,pt-br",
+  subtitlesFontSize: 22,
+  audioNormMode: "dynaudnorm",
+  hlsAbrEnabled: false,
+  hlsAbrProfile: "720_480",
+  vpsAutoCleanEnabled: true,
+  vpsMaxCacheAgeHours: 48,
+  vpsMaxSubsCacheMB: 256,
+  vpsMaxPretranscodeMB: 4096,
+  vpsMinFreeRamMB: 384,
+  pretranscodeThreads: 1,
+  pretranscodeTargetPreset: "720p",
+  pretranscodeAutoOnUpload: false,
+  epgDaysAhead: 3,
+  iptvChannelNumber: 1,
+  iptvGroupTitle: "TV ao Vivo",
+  gapFillMode: "hour",
+  gapFillToleranceSeconds: 15
 };
 
 const DEFAULT_NOW_PLAYING: NowPlayingState = {

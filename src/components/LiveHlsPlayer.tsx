@@ -11,7 +11,7 @@ import React, {
   useState,
 } from "react";
 import Hls from "hls.js";
-import { Radio, Volume2, VolumeX, RefreshCw } from "lucide-react";
+import { Radio, Volume2, VolumeX, RefreshCw, Subtitles } from "lucide-react";
 
 export interface LiveHlsPlayerHandle {
   jumpToLiveEdge: () => void;
@@ -57,6 +57,9 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const [localMuted, setLocalMuted] = useState(muted);
+    const [ccAvailable, setCcAvailable] = useState(false);
+    const [ccEnabled, setCcEnabled] = useState(false);
+    const ccEnabledRef = useRef(false);
     const [behindLiveSeconds, setBehindLiveSeconds] = useState(0);
     const [playerState, setPlayerState] = useState<
       "idle" | "connecting" | "playing" | "restarting"
@@ -64,11 +67,36 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
     const [reloadNonce, setReloadNonce] = useState(0);
 
     useEffect(() => {
+      ccEnabledRef.current = ccEnabled;
+    }, [ccEnabled]);
+
+    useEffect(() => {
       setLocalMuted(muted);
       if (videoRef.current) {
         videoRef.current.muted = muted;
       }
     }, [muted]);
+
+    const applyCcState = (enabled: boolean) => {
+      setCcEnabled(enabled);
+      ccEnabledRef.current = enabled;
+      const hls = hlsRef.current;
+      const video = videoRef.current;
+      if (hls) {
+        if (enabled && hls.subtitleTracks.length > 0) {
+          hls.subtitleTrack = 0;
+          hls.subtitleDisplay = true;
+        } else {
+          hls.subtitleTrack = -1;
+          hls.subtitleDisplay = false;
+        }
+      }
+      if (video?.textTracks) {
+        for (let i = 0; i < video.textTracks.length; i++) {
+          video.textTracks[i].mode = enabled ? "showing" : "disabled";
+        }
+      }
+    };
 
     const updateMuted = (nextMuted: boolean) => {
       setLocalMuted(nextMuted);
@@ -137,6 +165,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           hlsRef.current.destroy();
           hlsRef.current = null;
         }
+        setCcAvailable(false);
         setPlayerState("idle");
         setBehindLiveSeconds(0);
         onBehindLiveChange?.(0);
@@ -148,6 +177,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           hlsRef.current.destroy();
           hlsRef.current = null;
         }
+        setCcAvailable(false);
         setPlayerState("restarting");
         setBehindLiveSeconds(0);
         onBehindLiveChange?.(0);
@@ -171,25 +201,48 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       if (Hls.isSupported()) {
         const hls = new Hls({
           enableWorker: true,
+          enableWebVTT: true,
           lowLatencyMode: false,
           startPosition: -1,
-          liveSyncDurationCount: 2,
-          liveMaxLatencyDurationCount: 5,
-          maxBufferLength: 30,
-          maxBufferHole: 0.8,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 8,
+          maxBufferLength: 36,
+          maxBufferHole: 1.5,
+          nudgeOffset: 0.2,
+          nudgeMaxRetry: 8,
           highBufferWatchdogPeriod: 2,
           backBufferLength: 30,
           manifestLoadingMaxRetry: 8,
           manifestLoadingRetryDelay: 800,
           levelLoadingMaxRetry: 8,
           levelLoadingRetryDelay: 800,
+          fragLoadingMaxRetry: 6,
+          fragLoadingRetryDelay: 600,
         });
         hlsRef.current = hls;
         hls.loadSource(hlsUrl);
         hls.attachMedia(video);
 
+        const syncCcTracks = () => {
+          const hasSubs = Array.isArray(hls.subtitleTracks) && hls.subtitleTracks.length > 0;
+          setCcAvailable(hasSubs);
+          if (ccEnabledRef.current && hasSubs) {
+            hls.subtitleTrack = 0;
+            hls.subtitleDisplay = true;
+          } else {
+            hls.subtitleTrack = -1;
+            hls.subtitleDisplay = false;
+          }
+          if (video.textTracks) {
+            for (let i = 0; i < video.textTracks.length; i++) {
+              video.textTracks[i].mode = ccEnabledRef.current ? "showing" : "disabled";
+            }
+          }
+        };
+
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           video.muted = localMuted;
+          syncCcTracks();
           if (
             typeof hls.liveSyncPosition === "number" &&
             hls.liveSyncPosition > 0
@@ -202,6 +255,10 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
             updateMuted(true);
             video.play().catch(() => {});
           });
+        });
+
+        hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
+          syncCcTracks();
         });
 
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -245,12 +302,25 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       if (video.canPlayType("application/vnd.apple.mpegurl")) {
         video.src = hlsUrl;
         video.muted = localMuted;
+        const onLoadedMetadata = () => {
+          const count = video.textTracks?.length || 0;
+          setCcAvailable(count > 0);
+          if (video.textTracks) {
+            for (let i = 0; i < video.textTracks.length; i++) {
+              video.textTracks[i].mode = ccEnabledRef.current ? "showing" : "disabled";
+            }
+          }
+        };
+        video.addEventListener("loadedmetadata", onLoadedMetadata);
         setPlayerState("playing");
         video.play().catch(() => {
           video.muted = true;
           updateMuted(true);
           video.play().catch(() => {});
         });
+        return () => {
+          video.removeEventListener("loadedmetadata", onLoadedMetadata);
+        };
       }
     }, [broadcastActive, hlsReady, generation, reloadNonce]);
 
@@ -285,6 +355,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           muted={localMuted}
           autoPlay
           playsInline
+          crossOrigin="anonymous"
           className="w-full h-full object-contain bg-black"
         />
 
@@ -335,6 +406,25 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
                   className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer whitespace-nowrap tabular-nums"
                 >
                   Voltar ao vivo (-{behindLiveSeconds}s)
+                </button>
+              )}
+
+              {ccAvailable && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    applyCcState(!ccEnabled);
+                  }}
+                  title={ccEnabled ? "Desativar Closed Captions (CC)" : "Ativar Closed Captions (CC) do .m3u8"}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap border transition ${
+                    ccEnabled
+                      ? "bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-400"
+                      : "bg-black/75 hover:bg-black text-slate-200 border-white/10"
+                  }`}
+                >
+                  <Subtitles className={`w-3.5 h-3.5 ${ccEnabled ? "text-white" : "text-slate-400"}`} />
+                  <span>{ccEnabled ? "CC Ativo" : "CC"}</span>
                 </button>
               )}
 

@@ -142,6 +142,8 @@ interface LiveStatusResponse {
   urls: {
     hlsUrl: string;
     livePage: string;
+    m3uUrl?: string;
+    epgUrl?: string;
   };
 }
 
@@ -340,7 +342,9 @@ export default function Dashboard({
   const fallbackOrigin = typeof window !== "undefined" ? window.location.origin : "";
   const urls = liveStatus?.urls || {
     hlsUrl: `${fallbackOrigin}/live/hls/stream.m3u8`,
-    livePage: `${fallbackOrigin}/live`
+    livePage: `${fallbackOrigin}/live`,
+    m3uUrl: `${fallbackOrigin}/api/playlist.m3u`,
+    epgUrl: `${fallbackOrigin}/api/epg.xml`
   };
 
   const upcomingRows = useMemo(() => {
@@ -734,7 +738,9 @@ export default function Dashboard({
 
             <div className="space-y-2 pt-2 border-t border-[#252A33]">
               {[
-                { key: "hls", label: "Sinal único HLS (.m3u8 com overlays)", url: urls.hlsUrl, open: false },
+                { key: "hls", label: "Sinal mestre HLS (.m3u8 com overlays e CC)", url: urls.hlsUrl, open: false },
+                { key: "m3u", label: "Lista IPTV pronta (.m3u)", url: urls.m3uUrl || `${fallbackOrigin}/api/playlist.m3u`, open: true },
+                { key: "epg", label: "Guia EPG XMLTV (.xml)", url: urls.epgUrl || `${fallbackOrigin}/api/epg.xml`, open: true },
                 { key: "live", label: "Player ao vivo (/live)", url: urls.livePage, open: true }
               ].map((link) => (
                 <div

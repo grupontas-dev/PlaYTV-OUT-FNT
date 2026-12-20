@@ -145,11 +145,11 @@ export class HtmlOverlayCompositor {
   private width = 1280;
   private height = 720;
   private targetFps = 60;
-  private pipeFps = 15;
+  private pipeFps = 60;
   private idleMode = false;
   private actualFps = 0;
   private frameCounter = 0;
-  private lastFpsTick = Date.now();
+  private lastFpsTick = performance.now();
   private latestPng: Buffer = TRANSPARENT_1X1_PNG;
   private lastError: string | null = null;
   private readonly PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -448,6 +448,10 @@ export class HtmlOverlayCompositor {
       "--disable-extensions",
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-frame-rate-limit",
+      "--disable-gpu-vsync",
+      "--run-all-compositor-stages-before-draw",
       "--disable-features=TranslateUI",
       "--mute-audio",
       "--autoplay-policy=no-user-gesture-required",
@@ -576,23 +580,31 @@ export class HtmlOverlayCompositor {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
+    let nextTickAt = performance.now();
     const tick = async () => {
       if (!this.running) return;
-      const t0 = Date.now();
+      const effectiveFps = this.idleMode ? 2 : this.targetFps;
+      const intervalMs = 1000 / Math.max(1, effectiveFps);
+      nextTickAt += intervalMs;
+
       await this.captureOneFrame();
       if (!this.running) return;
-      const effectiveFps = this.idleMode ? 2 : this.targetFps;
-      const intervalMs = Math.max(15, Math.floor(1000 / Math.max(1, effectiveFps)));
-      const elapsed = Date.now() - t0;
-      const minBreatherMs = process.platform === "linux" ? (this.idleMode ? 350 : 30) : 6;
-      const delay = Math.max(minBreatherMs, intervalMs - elapsed);
+
+      const now = performance.now();
+      // Keep pacing drift-free without piling up stale ticks if a single frame took longer
+      if (nextTickAt < now - intervalMs) {
+        nextTickAt = now;
+      }
+      const delay = this.idleMode
+        ? Math.max(250, Math.round(nextTickAt - now))
+        : Math.max(1, Math.round(nextTickAt - now));
       this.loopTimer = setTimeout(() => {
         void tick();
       }, delay);
     };
     this.loopTimer = setTimeout(() => {
       void tick();
-    }, 50);
+    }, 16);
   }
 
   private async captureOneFrame() {
@@ -601,7 +613,12 @@ export class HtmlOverlayCompositor {
     try {
       const shot = await this.sendCdp(
         "Page.captureScreenshot",
-        { format: "png", fromSurface: true, optimizeForSpeed: true },
+        {
+          format: "png",
+          fromSurface: true,
+          captureBeyondViewport: false,
+          optimizeForSpeed: true
+        },
         4000
       );
       if (shot?.data) {
@@ -610,8 +627,8 @@ export class HtmlOverlayCompositor {
           this.latestPng = buf;
           this.lastError = null;
           this.frameCounter++;
-          const now = Date.now();
-          if (now - this.lastFpsTick >= 2000) {
+          const now = performance.now();
+          if (now - this.lastFpsTick >= 1000) {
             this.actualFps = Number(((this.frameCounter * 1000) / (now - this.lastFpsTick)).toFixed(1));
             this.frameCounter = 0;
             this.lastFpsTick = now;

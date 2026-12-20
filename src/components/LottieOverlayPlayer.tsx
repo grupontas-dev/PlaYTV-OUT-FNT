@@ -277,7 +277,7 @@ export async function bakeLottieToWebm(
   const ratio = origW > maxW ? maxW / origW : 1;
   const width = Math.max(64, Math.round(origW * ratio));
   const height = Math.max(64, Math.round(origH * ratio));
-  const fps = options?.fps || Math.min(30, Math.max(15, Number(parsed.fr) || 25));
+  const fps = options?.fps || Math.min(60, Math.max(15, Number(parsed.fr) || 60));
   const naturalDuration =
     parsed.op !== undefined && parsed.ip !== undefined && parsed.fr
       ? Math.max(1, (parsed.op - parsed.ip) / parsed.fr)

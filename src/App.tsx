@@ -522,8 +522,8 @@ export default function App() {
         {/* Footer Version Stamp */}
         <footer className="h-8 px-4 lg:px-6 bg-[#0B0D10] border-t border-[#252A33] flex items-center justify-between text-[11px] font-mono text-slate-500 shrink-0">
           <span>{stationName} • Sistema de Transmissão Linear MCR</span>
-          <span className="text-slate-400">
-            Versão: {typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "dev"}
+          <span className="text-slate-400 tabular-nums">
+            Versão {typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "1.0.0 • dev"}
           </span>
         </footer>
       </div>

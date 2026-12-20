@@ -1,18 +1,37 @@
+import fs from 'fs';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(__dirname, 'package.json');
+    const raw = fs.readFileSync(pkgPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '1.0.0';
+}
+
 function formatBuildVersionStamp(date = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(date.getHours())}-${pad(date.getMinutes())}h ${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${date.getFullYear()}`;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export default defineConfig(() => {
+  const appVersion = readPackageVersion();
+  const buildStamp = formatBuildVersionStamp();
+
   return {
     plugins: [react(), tailwindcss()],
     define: {
-      __APP_BUILD_VERSION__: JSON.stringify(formatBuildVersionStamp()),
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __APP_BUILD_VERSION__: JSON.stringify(`${appVersion} • ${buildStamp}`),
     },
     resolve: {
       alias: {

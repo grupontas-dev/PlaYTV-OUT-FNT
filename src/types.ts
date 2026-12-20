@@ -46,6 +46,9 @@ export interface Content {
   durationNeedsAttention?: boolean; // Flag to indicate if human attention is needed for duration
   originalFilename?: string; // Real-Debrid original filename to prevent duplicates
   metadataJsonPath?: string; // Path to generated .json metadata file
+  subtitleUrl?: string; // Optional external subtitle (.ass/.srt) to burn onto video
+  subtitleCcUrl?: string; // Optional external Closed Captions (.srt/.vtt) for .m3u8 track
+  subtitleMode?: "auto" | "burn_forced" | "burn_all" | "cc_only" | "off";
 }
 
 export interface Asset {
@@ -140,6 +143,35 @@ export interface PlayoutConfig {
   autoBroadcastOnBoot?: boolean;
   autoLaunchServices?: Record<string, boolean>;
   offlineSlateUpdatedAt?: number;
+
+  // Sistema de Legendas (Forçadas/Músicas na Tela + CC no .m3u8)
+  subtitlesBurnForced?: boolean;
+  subtitlesBurnAllDialogue?: boolean;
+  subtitlesCcInM3u8?: boolean;
+  subtitlesPreferredLang?: string;
+  subtitlesFontSize?: number;
+
+  // Normalização de Áudio Broadcast (LUFS) & HLS Adaptativo (ABR)
+  audioNormMode?: "off" | "dynaudnorm" | "loudnorm_tv" | "loudnorm_loud";
+  hlsAbrEnabled?: boolean;
+  hlsAbrProfile?: "720_480" | "1080_720_480";
+
+  // Guardião Automático de Disco/RAM & Pré-Transcodificação VPS
+  vpsAutoCleanEnabled?: boolean;
+  vpsMaxCacheAgeHours?: number;
+  vpsMaxSubsCacheMB?: number;
+  vpsMaxPretranscodeMB?: number;
+  vpsMinFreeRamMB?: number;
+  pretranscodeThreads?: number;
+  pretranscodeTargetPreset?: "480p" | "720p" | "1080p";
+  pretranscodeAutoOnUpload?: boolean;
+
+  // EPG XMLTV, IPTV M3U & Preenchimento até Hora Cheia
+  epgDaysAhead?: number;
+  iptvChannelNumber?: number;
+  iptvGroupTitle?: string;
+  gapFillMode?: "off" | "hour" | "half_hour";
+  gapFillToleranceSeconds?: number;
 }
 
 export interface NowPlayingState {
@@ -318,6 +350,60 @@ export interface EncoderConfigSnapshot {
   hardware: EncoderHardwareId;
   activeCodec: string;
   speedPreset: "ultrafast" | "veryfast" | "fast" | "medium";
+  audioNormMode?: "off" | "dynaudnorm" | "loudnorm_tv" | "loudnorm_loud";
+  hlsAbrEnabled?: boolean;
+  hlsAbrProfile?: "720_480" | "1080_720_480";
+  abrFallbackActive?: boolean;
+}
+
+export interface PretranscodeJob {
+  id: string;
+  contentId: string;
+  title: string;
+  sourcePath: string;
+  outputPath?: string;
+  preset: "480p" | "720p" | "1080p";
+  audioNormMode: "off" | "dynaudnorm" | "loudnorm_tv" | "loudnorm_loud";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  progress: number; // 0..100
+  speed?: string;
+  fps?: string;
+  etaSeconds?: number | null;
+  originalBytes?: number;
+  outputBytes?: number;
+  error?: string;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface CacheAreaStats {
+  label: string;
+  fileCount: number;
+  sizeBytes: number;
+  sizeMB: number;
+}
+
+export interface CacheGuardianStatus {
+  autoCleanEnabled: boolean;
+  lastCleanAt: number | null;
+  lastReason: string | null;
+  lastDeletedCount: number;
+  lastFreedMB: number;
+  totalCacheMB: number;
+  areas: {
+    videoCache: CacheAreaStats;
+    subsCache: CacheAreaStats;
+    pretranscoded: CacheAreaStats;
+    hlsLive: CacheAreaStats;
+  };
+  limits: {
+    vpsMaxCacheMB: number;
+    vpsMaxSubsCacheMB: number;
+    vpsMaxPretranscodeMB: number;
+    vpsMaxCacheAgeHours: number;
+    vpsMinFreeRamMB: number;
+  };
 }
 
 export type AudienceSourceKind = "playout" | "obs_live" | "break" | "offline";

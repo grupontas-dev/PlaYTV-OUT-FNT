@@ -31,13 +31,15 @@ import {
   Film,
   Zap,
   Sliders,
-  Cloud
+  Cloud,
+  Subtitles
 } from "lucide-react";
 import { PlayoutConfig } from "../types.js";
 import EncoderSettingsPanel from "./EncoderSettingsPanel.js";
 import ServicesLauncherPanel from "./ServicesLauncherPanel.js";
 import CloudSyncPanel from "./CloudSyncPanel.js";
 import OfflineSlateCard from "./OfflineSlateCard.js";
+import PretranscodePanel from "./PretranscodePanel.js";
 
 interface SystemSettingsProps {
   config: PlayoutConfig | null;
@@ -81,6 +83,13 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
   const [hideBreaksFromApi, setHideBreaksFromApi] = useState(false);
   const [emergencyText, setEmergencyText] = useState("SINAL TEMPORARIAMENTE FORA DO AR - FPLAYOUT");
 
+  // Form states - Subtitles & Closed Captions (CC)
+  const [subtitlesBurnForced, setSubtitlesBurnForced] = useState(true);
+  const [subtitlesBurnAllDialogue, setSubtitlesBurnAllDialogue] = useState(false);
+  const [subtitlesCcInM3u8, setSubtitlesCcInM3u8] = useState(true);
+  const [subtitlesPreferredLang, setSubtitlesPreferredLang] = useState("por,pt,pob,pt-br");
+  const [subtitlesFontSize, setSubtitlesFontSize] = useState(22);
+
   // Form states - Auto Graphics
   const [showAutoWatermark, setShowAutoWatermark] = useState(true);
   const [showAutoLowerThird, setShowAutoLowerThird] = useState(true);
@@ -105,6 +114,12 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
   const [vpsPollIntervalMs, setVpsPollIntervalMs] = useState(2000);
   const [vpsMaxCacheMB, setVpsMaxCacheMB] = useState(3072);
   const [vpsHardwareProfile, setVpsHardwareProfile] = useState<"vps_basic" | "vps_standard" | "dedicated">("vps_basic");
+  const [vpsAutoCleanEnabled, setVpsAutoCleanEnabled] = useState(true);
+  const [vpsMaxCacheAgeHours, setVpsMaxCacheAgeHours] = useState(48);
+  const [vpsMaxSubsCacheMB, setVpsMaxSubsCacheMB] = useState(256);
+  const [vpsMaxPretranscodeMB, setVpsMaxPretranscodeMB] = useState(4096);
+  const [vpsMinFreeRamMB, setVpsMinFreeRamMB] = useState(384);
+  const [pretranscodeThreads, setPretranscodeThreads] = useState(1);
   const [vpsCleaningCache, setVpsCleaningCache] = useState(false);
   const [vpsCleanMessage, setVpsCleanMessage] = useState<string | null>(null);
 
@@ -162,6 +177,17 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setVpsPollIntervalMs(config.vpsPollIntervalMs || 2000);
       setVpsMaxCacheMB(config.vpsMaxCacheMB || 3072);
       setVpsHardwareProfile(config.vpsHardwareProfile || "vps_basic");
+      setVpsAutoCleanEnabled(config.vpsAutoCleanEnabled !== false);
+      setVpsMaxCacheAgeHours(config.vpsMaxCacheAgeHours || 48);
+      setVpsMaxSubsCacheMB(config.vpsMaxSubsCacheMB || 256);
+      setVpsMaxPretranscodeMB(config.vpsMaxPretranscodeMB || 4096);
+      setVpsMinFreeRamMB(config.vpsMinFreeRamMB || 384);
+      setPretranscodeThreads(config.pretranscodeThreads || 1);
+      setSubtitlesBurnForced(config.subtitlesBurnForced !== false);
+      setSubtitlesBurnAllDialogue(Boolean(config.subtitlesBurnAllDialogue));
+      setSubtitlesCcInM3u8(config.subtitlesCcInM3u8 !== false);
+      setSubtitlesPreferredLang(config.subtitlesPreferredLang || "por,pt,pob,pt-br");
+      setSubtitlesFontSize(config.subtitlesFontSize || 22);
       setIsInitialized(true);
     }
   }, [config, isInitialized]);
@@ -255,7 +281,18 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           vpsEcoMode: vpsEcoMode,
           vpsPollIntervalMs: vpsPollIntervalMs,
           vpsMaxCacheMB: vpsMaxCacheMB,
-          vpsHardwareProfile: vpsHardwareProfile
+          vpsHardwareProfile: vpsHardwareProfile,
+          vpsAutoCleanEnabled,
+          vpsMaxCacheAgeHours,
+          vpsMaxSubsCacheMB,
+          vpsMaxPretranscodeMB,
+          vpsMinFreeRamMB,
+          pretranscodeThreads,
+          subtitlesBurnForced,
+          subtitlesBurnAllDialogue,
+          subtitlesCcInM3u8,
+          subtitlesPreferredLang: subtitlesPreferredLang.trim() || "por,pt,pob,pt-br",
+          subtitlesFontSize: Math.max(12, Math.min(48, Number(subtitlesFontSize) || 22))
         })
       });
 
@@ -859,6 +896,120 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
               </p>
             </div>
 
+          </div>
+
+          {/* SUBTITLES & CLOSED CAPTIONS */}
+          <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-6 shadow-xl space-y-5">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+              <div className="flex items-center space-x-2.5">
+                <Subtitles className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-xs uppercase tracking-wider font-bold text-slate-200 font-mono">
+                  Sistema de Legendas (Músicas/Forçadas na Tela + CC no .m3u8)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleSaveConfig()}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? "Salvando..." : "Salvar regras"}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-start space-x-3">
+                <input
+                  type="checkbox"
+                  id="chkBurnForcedSubs"
+                  checked={subtitlesBurnForced}
+                  onChange={e => setSubtitlesBurnForced(e.target.checked)}
+                  className="mt-1 w-4 h-4 accent-emerald-500 rounded cursor-pointer shrink-0"
+                />
+                <div className="space-y-1">
+                  <label htmlFor="chkBurnForcedSubs" className="text-xs font-bold text-slate-200 font-mono cursor-pointer block">
+                    Gravar Músicas &amp; Forçadas na Tela
+                  </label>
+                  <p className="text-[11px] text-slate-400 leading-normal">
+                    Aplica automaticamente sobre o vídeo legendas integradas de músicas, placas, aberturas e trechos forçados (.ass / .srt / PGS).
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-start space-x-3">
+                <input
+                  type="checkbox"
+                  id="chkCcInM3u8"
+                  checked={subtitlesCcInM3u8}
+                  onChange={e => setSubtitlesCcInM3u8(e.target.checked)}
+                  className="mt-1 w-4 h-4 accent-indigo-500 rounded cursor-pointer shrink-0"
+                />
+                <div className="space-y-1">
+                  <label htmlFor="chkCcInM3u8" className="text-xs font-bold text-slate-200 font-mono cursor-pointer block">
+                    Desativar CC da Tela &amp; Embutir no .m3u8
+                  </label>
+                  <p className="text-[11px] text-slate-400 leading-normal">
+                    Nunca grava Closed Captions (CC/SDH) nos pixels do vídeo. Mantém a faixa no .m3u8 desativada por padrão para o espectador ligar quando quiser.
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-start space-x-3">
+                <input
+                  type="checkbox"
+                  id="chkBurnAllDialogueSubs"
+                  checked={subtitlesBurnAllDialogue}
+                  onChange={e => setSubtitlesBurnAllDialogue(e.target.checked)}
+                  className="mt-1 w-4 h-4 accent-amber-500 rounded cursor-pointer shrink-0"
+                />
+                <div className="space-y-1">
+                  <label htmlFor="chkBurnAllDialogueSubs" className="text-xs font-bold text-slate-200 font-mono cursor-pointer block">
+                    Gravar Diálogos Comuns (Não-CC)
+                  </label>
+                  <p className="text-[11px] text-slate-400 leading-normal">
+                    Opcional: grava também faixas de diálogo regulares quando não houver faixa forçada. Faixas CC continuam protegidas fora da tela.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800/60">
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono block">
+                  Ordem de Idiomas Preferidos
+                </label>
+                <input
+                  type="text"
+                  value={subtitlesPreferredLang}
+                  onChange={e => setSubtitlesPreferredLang(e.target.value)}
+                  placeholder="por,pt,pob,pt-br"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3.5 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500 font-mono"
+                />
+                <p className="text-[10px] text-slate-500">
+                  Lista separada por vírgula para priorizar faixas embutidas ou arquivos .ass/.srt na mesma pasta.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 font-mono block">
+                  Tamanho da Fonte .srt na Tela (px)
+                </label>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="number"
+                    min={12}
+                    max={48}
+                    value={subtitlesFontSize}
+                    onChange={e => setSubtitlesFontSize(Math.max(12, Math.min(48, Number(e.target.value) || 22)))}
+                    className="bg-slate-950 border border-slate-800 rounded-lg px-3.5 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500 font-mono w-28"
+                  />
+                  <span className="text-xs text-slate-400">
+                    Legendas .ass mantêm fonte, posição e animações originais do filme/anime.
+                  </span>
+                </div>
+              </div>
+            </div>
           </div>
 
         </div>
@@ -1732,8 +1883,76 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                   Evita que a VPS fique sem espaço em disco caso você utilize discos SSD pequenos (ex: 20GB ou 40GB).
                 </p>
               </div>
+
+              <div className="flex items-start justify-between space-x-4 bg-slate-950/50 p-4 rounded-xl border border-slate-800/80">
+                <div className="space-y-1">
+                  <label htmlFor="vps-autoclean-toggle" className="text-xs font-bold text-slate-200 cursor-pointer">
+                    Guardião Automático de Disco e RAM
+                  </label>
+                  <p className="text-[11px] text-slate-400">
+                    Remove cache expirado e segmentos antigos preservando o programa no ar e o próximo da fila.
+                  </p>
+                </div>
+                <input
+                  id="vps-autoclean-toggle"
+                  type="checkbox"
+                  checked={vpsAutoCleanEnabled}
+                  onChange={(e) => setVpsAutoCleanEnabled(e.target.checked)}
+                  className="w-5 h-5 accent-emerald-500 rounded cursor-pointer shrink-0 mt-1"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 bg-slate-950/50 p-4 rounded-xl border border-slate-800/80">
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Idade máx. cache (h)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={720}
+                    value={vpsMaxCacheAgeHours}
+                    onChange={(e) => setVpsMaxCacheAgeHours(Number(e.target.value) || 48)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">RAM livre mínima (MB)</label>
+                  <input
+                    type="number"
+                    min={128}
+                    max={4096}
+                    step={64}
+                    value={vpsMinFreeRamMB}
+                    onChange={(e) => setVpsMinFreeRamMB(Number(e.target.value) || 384)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Teto legendas (MB)</label>
+                  <input
+                    type="number"
+                    min={16}
+                    max={4096}
+                    value={vpsMaxSubsCacheMB}
+                    onChange={(e) => setVpsMaxSubsCacheMB(Number(e.target.value) || 256)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Threads pré-transcode</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4}
+                    value={pretranscodeThreads}
+                    onChange={(e) => setPretranscodeThreads(Number(e.target.value) || 1)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
+                  />
+                </div>
+              </div>
             </div>
           </div>
+
+          <PretranscodePanel />
 
         </div>
       )}

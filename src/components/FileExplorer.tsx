@@ -1,19 +1,15 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   Folder,
   FolderPlus,
   Video,
-  File,
-  ArrowLeft,
   Trash2,
   Edit,
   Check,
+  Minus,
   X,
-  Tv,
   Loader2,
   Sparkles,
-  CheckSquare,
-  Square,
   Move,
   RefreshCw,
   Scissors,
@@ -29,12 +25,17 @@ import {
   ArrowUp,
   Plus,
   Clock,
-  Tag,
   Film,
   AlertTriangle,
-  FileText
+  FileText,
+  CheckCircle2,
+  AlertCircle,
+  Info,
+  ListPlus,
+  Tag,
+  Subtitles
 } from "lucide-react";
-import { PlayoutConfig, Series } from "../types.js";
+import { PlayoutConfig } from "../types.js";
 import TmdbImporterModal from "./TmdbImporterModal.js";
 import VideoBreaksEditor from "./VideoBreaksEditor.js";
 
@@ -91,13 +92,68 @@ interface TreeNode {
   children: TreeNode[];
 }
 
-export default function FileExplorer({ onRefresh, onLinkSeries, config, initialFolder }: FileExplorerProps) {
+interface ToastMessage {
+  id: string;
+  type: "success" | "error" | "info";
+  message: string;
+}
+
+interface ConfirmDialogState {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  onConfirm: () => Promise<void> | void;
+}
+
+interface CheckboxControlProps {
+  checked: boolean;
+  indeterminate?: boolean;
+  label: string;
+  onToggle: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  className?: string;
+}
+
+function CheckboxControl({
+  checked,
+  indeterminate = false,
+  label,
+  onToggle,
+  className = "",
+}: CheckboxControlProps) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={indeterminate ? "mixed" : checked}
+      aria-label={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle(e);
+      }}
+      onMouseDown={(e) => e.stopPropagation()}
+      className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0 focus:outline-none focus:ring-2 focus:ring-indigo-400/60 ${
+        checked
+          ? "bg-indigo-600 border-indigo-400 text-white shadow-sm"
+          : indeterminate
+            ? "bg-indigo-600/25 border-indigo-400 text-indigo-200"
+            : "bg-[#0D0F13]/90 border-slate-500/80 text-transparent hover:border-indigo-400 hover:bg-[#191D24]"
+      } ${className}`}
+    >
+      {checked ? (
+        <Check className="w-3.5 h-3.5 stroke-[2.75]" />
+      ) : indeterminate ? (
+        <Minus className="w-3.5 h-3.5 stroke-[2.75]" />
+      ) : null}
+    </button>
+  );
+}
+
+export default function FileExplorer({ onRefresh, config, initialFolder }: FileExplorerProps) {
   // Navigation & current folder state
   const [currentPath, setCurrentPath] = useState<string>("/");
-  const [relativePath, setRelativePath] = useState<string>("/");
   const [parentPath, setParentPath] = useState<string | null>(null);
   const [breadcrumbs, setBreadcrumbs] = useState<{ name: string; path: string }[]>([
-    { name: "Raiz (/)", path: "/" }
+    { name: "Raiz (/)", path: "/" },
   ]);
   const [subfolders, setSubfolders] = useState<SubfolderItem[]>([]);
   const [files, setFiles] = useState<ExplorerItem[]>([]);
@@ -111,18 +167,26 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set(["/"]));
 
   // View Mode: grid or list
-  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
+    const saved = localStorage.getItem("splx_explorer_view_mode");
+    return saved === "list" ? "list" : "grid";
+  });
 
   // Filter & Search states
   const [searchTerm, setSearchTerm] = useState<string>("");
-  const [searchRecursive, setSearchRecursive] = useState<boolean>(false);
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [showPendingDurationOnly, setShowPendingDurationOnly] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<string>("name-asc");
 
   // Selection states
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const lastSelectedFileIdRef = useRef<string | null>(null);
   const [dragOverPath, setDragOverPath] = useState<string | null>(null);
+  const [bulkCategoryValue, setBulkCategoryValue] = useState<string>("");
+
+  // Notifications & Confirm dialog
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
 
   // Modals & Action states
   const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
@@ -147,15 +211,10 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
   const [addingManualLink, setAddingManualLink] = useState<boolean>(false);
 
   const [showTmdbModal, setShowTmdbModal] = useState<boolean>(false);
-  const [showSeriesModal, setShowSeriesModal] = useState<boolean>(false);
-  const [seriesTitle, setSeriesTitle] = useState<string>("");
-  const [seriesMode, setSeriesMode] = useState<"shuffled" | "sequential">("sequential");
-  const [seriesFolderPath, setSeriesFolderPath] = useState<string>("");
 
   const [actionLoading, setActionLoading] = useState<boolean>(false);
   const [uploadingFile, setUploadingFile] = useState<boolean>(false);
   const [syncingDebrid, setSyncingDebrid] = useState<boolean>(false);
-  const [customPathInput, setCustomPathInput] = useState<string>("/");
 
   // Inline editing state for media metadata and breaks
   const [editingMedia, setEditingMedia] = useState<any | null>(null);
@@ -174,6 +233,9 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     outroStart: string;
     outroEnd: string;
     ratingTag: string;
+    subtitleMode: "auto" | "burn_forced" | "burn_all" | "cc_only" | "off";
+    subtitleUrl: string;
+    subtitleCcUrl: string;
   }>({
     title: "",
     type: "Filme",
@@ -185,10 +247,28 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     introEnd: "",
     outroStart: "",
     outroEnd: "",
-    ratingTag: ""
+    ratingTag: "",
+    subtitleMode: "auto",
+    subtitleUrl: "",
+    subtitleCcUrl: "",
   });
+  const [inspectingSubs, setInspectingSubs] = useState<boolean>(false);
+  const [detectedSubTracks, setDetectedSubTracks] = useState<any[] | null>(null);
+  const [recommendedBurnId, setRecommendedBurnId] = useState<string | null>(null);
+  const [recommendedCcId, setRecommendedCcId] = useState<string | null>(null);
 
-  // Load tree and current path on mount
+  const notify = (type: ToastMessage["type"], message: string) => {
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  };
+
+  useEffect(() => {
+    localStorage.setItem("splx_explorer_view_mode", viewMode);
+  }, [viewMode]);
+
   useEffect(() => {
     const saved = initialFolder || localStorage.getItem("splx_current_explorer_path") || "/";
     browseFolder(saved);
@@ -201,14 +281,13 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     }
   }, [initialFolder]);
 
-  // Format seconds to human time
   const formatDuration = (secs?: number): string => {
     if (!secs || secs <= 0) return "00:00";
     const h = Math.floor(secs / 3600);
     const m = Math.floor((secs % 3600) / 60);
     const s = Math.floor(secs % 60);
     if (h > 0) {
-      return `${h}h ${m.toString().padStart(2, "0")}m ${s.toString().padStart(2, "0")}s`;
+      return `${h}h ${m.toString().padStart(2, "0")}m`;
     }
     return `${m}m ${s.toString().padStart(2, "0")}s`;
   };
@@ -224,7 +303,6 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     return `${m}:${s.toString().padStart(2, "0")}`;
   };
 
-  // Fetch full folder tree
   const fetchFolderTree = async () => {
     try {
       const res = await fetch("/api/explorer/tree");
@@ -239,38 +317,35 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     }
   };
 
-  // Browse specific folder
   const browseFolder = async (folderPath: string) => {
     setLoading(true);
     setError(null);
     setSelectedPaths([]);
+    lastSelectedFileIdRef.current = null;
 
     try {
       const res = await fetch("/api/explorer/browse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ folderPath })
+        body: JSON.stringify({ folderPath }),
       });
 
       if (res.ok) {
         const data = await res.json();
         setCurrentPath(data.currentPath || "/");
-        setRelativePath(data.relativePath || "/");
         setParentPath(data.parentPath || null);
         setBreadcrumbs(data.breadcrumbs || [{ name: "Raiz (/)", path: "/" }]);
         setSubfolders(data.subfolders || []);
         setFiles(data.files || []);
         setTotalMediaInFolder(data.totalMediaInFolder || 0);
         setTotalDurationInFolder(data.totalDurationInFolder || 0);
-        setCustomPathInput(data.currentPath || "/");
 
         localStorage.setItem("splx_current_explorer_path", data.currentPath || "/");
 
-        // Ensure ancestors of currentPath are expanded in the tree
         if (data.currentPath && data.currentPath !== "/") {
           const segs = data.currentPath.split("/").filter(Boolean);
           let acc = "";
-          setExpandedNodes(prev => {
+          setExpandedNodes((prev) => {
             const next = new Set(prev);
             next.add("/");
             segs.forEach((s: string) => {
@@ -284,7 +359,7 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         const err = await res.json().catch(() => ({ error: "Erro ao acessar pasta" }));
         setError(err.error || "Não foi possível carregar o conteúdo da pasta.");
       }
-    } catch (err: any) {
+    } catch {
       setError("Falha de conexão com o servidor ao carregar a pasta.");
     } finally {
       setLoading(false);
@@ -292,21 +367,16 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     }
   };
 
-  // Toggle tree node expansion
   const toggleNodeExpanded = (nodePath: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    setExpandedNodes(prev => {
+    setExpandedNodes((prev) => {
       const next = new Set(prev);
-      if (next.has(nodePath)) {
-        next.delete(nodePath);
-      } else {
-        next.add(nodePath);
-      }
+      if (next.has(nodePath)) next.delete(nodePath);
+      else next.add(nodePath);
       return next;
     });
   };
 
-  // Create folder / subfolder
   const handleOpenCreateModal = (parent = currentPath) => {
     setCreateParentPath(parent);
     setNewFolderName("");
@@ -324,28 +394,28 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           parentPath: createParentPath,
-          folderName: newFolderName.trim()
-        })
+          folderName: newFolderName.trim(),
+        }),
       });
 
       if (res.ok) {
         const data = await res.json();
         setShowCreateModal(false);
         setNewFolderName("");
+        notify("success", `Pasta "${newFolderName.trim()}" criada com sucesso.`);
         browseFolder(data.path || createParentPath);
         if (onRefresh) onRefresh();
       } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao criar pasta.");
+        const err = await res.json().catch(() => ({ error: "Erro ao criar pasta." }));
+        notify("error", err.error || "Erro ao criar pasta.");
       }
     } catch (err: any) {
-      alert("Erro ao conectar com o servidor: " + err.message);
+      notify("error", "Erro ao conectar com o servidor: " + err.message);
     } finally {
       setActionLoading(false);
     }
   };
 
-  // Rename folder or file
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!renamingItem || !renameNewName.trim()) return;
@@ -357,81 +427,107 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           originalPath: renamingItem.path,
-          newName: renameNewName.trim()
-        })
+          newName: renameNewName.trim(),
+        }),
       });
 
       if (res.ok) {
         setRenamingItem(null);
         setRenameNewName("");
+        notify("success", "Item renomeado com sucesso.");
         browseFolder(currentPath);
         if (onRefresh) onRefresh();
       } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao renomear item.");
+        const err = await res.json().catch(() => ({ error: "Erro ao renomear item." }));
+        notify("error", err.error || "Erro ao renomear item.");
       }
     } catch (err: any) {
-      alert("Erro ao renomear: " + err.message);
+      notify("error", "Erro ao renomear: " + err.message);
     } finally {
       setActionLoading(false);
     }
   };
 
-  // Delete item
-  const handleDeleteItem = async (item: { name: string; path: string; isFolder?: boolean }) => {
-    const msg = item.isFolder
-      ? `Tem certeza que deseja apagar a pasta "${item.name}" e TODAS as suas subpastas e mídias internas?`
-      : `Tem certeza que deseja apagar a mídia "${item.name}" da biblioteca?`;
-
-    if (!confirm(msg)) return;
-
-    setActionLoading(true);
-    try {
-      const res = await fetch("/api/explorer/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetPath: item.path })
-      });
-
-      if (res.ok) {
-        browseFolder(currentPath);
-        if (onRefresh) onRefresh();
-      } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao apagar item.");
-      }
-    } catch (err: any) {
-      alert("Erro ao apagar: " + err.message);
-    } finally {
-      setActionLoading(false);
-    }
+  const requestDeleteItem = (item: { name: string; path: string; isFolder?: boolean }) => {
+    setConfirmDialog({
+      title: item.isFolder ? "Excluir Pasta e Conteúdo" : "Excluir Mídia",
+      description: item.isFolder
+        ? `Tem certeza que deseja apagar a pasta "${item.name}" e todas as subpastas e mídias internas? Esta ação não pode ser desfeita.`
+        : `Tem certeza que deseja remover a mídia "${item.name}" da biblioteca?`,
+      confirmLabel: "Excluir",
+      onConfirm: async () => {
+        setActionLoading(true);
+        try {
+          const res = await fetch("/api/explorer/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ targetPath: item.path }),
+          });
+          if (res.ok) {
+            setSelectedPaths((prev) => prev.filter((p) => p !== item.path));
+            notify("success", `"${item.name}" removido da biblioteca.`);
+            browseFolder(currentPath);
+            if (onRefresh) onRefresh();
+          } else {
+            const err = await res.json().catch(() => ({ error: "Erro ao apagar item." }));
+            notify("error", err.error || "Erro ao apagar item.");
+          }
+        } catch (err: any) {
+          notify("error", "Erro ao apagar: " + err.message);
+        } finally {
+          setActionLoading(false);
+          setConfirmDialog(null);
+        }
+      },
+    });
   };
 
-  // Add folder or all items to active playlist
   const handleAddFolderToPlaylist = async (targetFolderPath = currentPath, recursive = false) => {
     setActionLoading(true);
     try {
       const res = await fetch("/api/explorer/add-folder-to-playlist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ folderPath: targetFolderPath, recursive })
+        body: JSON.stringify({ folderPath: targetFolderPath, recursive }),
       });
 
       const data = await res.json();
       if (res.ok && data.success) {
-        alert(data.message || `${data.addedCount} mídias adicionadas com sucesso à grade de exibição!`);
+        notify("success", data.message || `${data.addedCount} mídias adicionadas à grade.`);
         if (onRefresh) onRefresh();
       } else {
-        alert(data.error || "Nenhuma mídia encontrada para adicionar à grade.");
+        notify("error", data.error || "Nenhuma mídia encontrada para adicionar à grade.");
       }
     } catch (e: any) {
-      alert("Erro ao adicionar pasta à grade: " + e.message);
+      notify("error", "Erro ao adicionar pasta à grade: " + e.message);
     } finally {
       setActionLoading(false);
     }
   };
 
-  // Move items modal & execute
+  const handleBulkAddToPlaylist = async (pathsToAdd = selectedPaths) => {
+    if (pathsToAdd.length === 0) return;
+    setActionLoading(true);
+    try {
+      const res = await fetch("/api/explorer/bulk-add-to-playlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetPaths: pathsToAdd }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        notify("success", data.message || `${data.addedCount} mídia(s) adicionada(s) à grade!`);
+        if (onRefresh) onRefresh();
+      } else {
+        notify("error", data.error || "Não foi possível adicionar a seleção à grade.");
+      }
+    } catch (e: any) {
+      notify("error", "Erro ao adicionar à grade: " + e.message);
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleOpenMoveModal = (items: { path: string; name: string }[]) => {
     if (items.length === 0) return;
     setMovingTargets(items);
@@ -448,9 +544,9 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          sourcePaths: movingTargets.map(t => t.path),
-          targetDir: selectedDestinationPath
-        })
+          sourcePaths: movingTargets.map((t) => t.path),
+          targetDir: selectedDestinationPath,
+        }),
       });
 
       const data = await res.json();
@@ -460,21 +556,20 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         browseFolder(currentPath);
         if (onRefresh) onRefresh();
         if (data.errors && data.errors.length > 0) {
-          alert(`Mover concluído com observações:\n` + data.errors.join("\n"));
+          notify("info", data.errors.join(" • "));
         } else {
-          alert(`${movingTargets.length} item(ns) movido(s) para "${selectedDestinationPath}" com sucesso!`);
+          notify("success", `${movingTargets.length} item(ns) movido(s) para "${selectedDestinationPath}".`);
         }
       } else {
-        alert(data.error || "Erro ao mover itens.");
+        notify("error", data.error || "Erro ao mover itens.");
       }
     } catch (err: any) {
-      alert("Erro ao mover: " + err.message);
+      notify("error", "Erro ao mover: " + err.message);
     } finally {
       setActionLoading(false);
     }
   };
 
-  // Drag and drop into folder card or tree node
   const handleDropOnFolder = async (e: React.DragEvent, targetDir: string) => {
     e.preventDefault();
     e.stopPropagation();
@@ -484,25 +579,25 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       const dataStr = e.dataTransfer.getData("application/json");
       if (!dataStr) return;
       const dragItem = JSON.parse(dataStr);
-      if (!dragItem || !dragItem.path) return;
-      if (dragItem.path === targetDir) return;
+      if (!dragItem || !dragItem.path || dragItem.path === targetDir) return;
+
+      const sourcePaths = selectedPaths.includes(dragItem.path) ? selectedPaths : [dragItem.path];
 
       setActionLoading(true);
       const res = await fetch("/api/explorer/bulk-move", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sourcePaths: [dragItem.path],
-          targetDir
-        })
+        body: JSON.stringify({ sourcePaths, targetDir }),
       });
 
       if (res.ok) {
+        setSelectedPaths([]);
+        notify("success", `${sourcePaths.length} item(ns) movido(s) para "${targetDir}".`);
         browseFolder(currentPath);
         if (onRefresh) onRefresh();
       } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao mover item arrastado.");
+        const err = await res.json().catch(() => ({ error: "Erro ao mover item." }));
+        notify("error", err.error || "Erro ao mover item arrastado.");
       }
     } catch (err: any) {
       console.error(err);
@@ -511,55 +606,167 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     }
   };
 
-  // Selection handlers
-  const handleToggleSelect = (pathStr: string) => {
-    setSelectedPaths(prev =>
-      prev.includes(pathStr) ? prev.filter(p => p !== pathStr) : [...prev, pathStr]
-    );
-  };
+  const filteredSubfolders = useMemo(() => {
+    return subfolders
+      .filter((f) => f.name.toLowerCase().includes(searchTerm.toLowerCase()))
+      .sort((a, b) => {
+        if (sortBy === "name-desc") return b.name.localeCompare(a.name, undefined, { numeric: true });
+        if (sortBy === "count-desc") return b.totalItemsCount - a.totalItemsCount;
+        if (sortBy === "duration-desc") return b.totalDuration - a.totalDuration;
+        return a.name.localeCompare(b.name, undefined, { numeric: true });
+      });
+  }, [subfolders, searchTerm, sortBy]);
 
-  const handleSelectAllInView = () => {
-    const allPaths = [...filteredSubfolders.map(f => f.path), ...filteredFiles.map(f => f.id)];
-    const isAllSelected = allPaths.length > 0 && allPaths.every(p => selectedPaths.includes(p));
-    if (isAllSelected) {
-      setSelectedPaths(prev => prev.filter(p => !allPaths.includes(p)));
-    } else {
-      setSelectedPaths(prev => Array.from(new Set([...prev, ...allPaths])));
+  const filteredFiles = useMemo(() => {
+    let list = files;
+
+    if (showPendingDurationOnly) {
+      list = list.filter((f) => f.durationNeedsAttention);
+    }
+
+    if (selectedCategory !== "ALL") {
+      list = list.filter((f) => f.type === selectedCategory);
+    }
+
+    if (searchTerm.trim()) {
+      const q = searchTerm.toLowerCase();
+      list = list.filter(
+        (f) =>
+          f.name.toLowerCase().includes(q) ||
+          (f.originalFilename && f.originalFilename.toLowerCase().includes(q))
+      );
+    }
+
+    return [...list].sort((a, b) => {
+      if (sortBy === "name-desc") return b.name.localeCompare(a.name, undefined, { numeric: true });
+      if (sortBy === "duration-desc") return (b.duration || 0) - (a.duration || 0);
+      if (sortBy === "duration-asc") return (a.duration || 0) - (b.duration || 0);
+      if (sortBy === "date-desc") return (b.createdAt || 0) - (a.createdAt || 0);
+      return a.name.localeCompare(b.name, undefined, { numeric: true });
+    });
+  }, [files, showPendingDurationOnly, selectedCategory, searchTerm, sortBy]);
+
+  // Selection handlers with Shift+Click range support
+  const handleToggleSelect = (
+    targetId: string,
+    event?: React.MouseEvent,
+    isMediaFile = false
+  ) => {
+    if (isMediaFile && event?.shiftKey && lastSelectedFileIdRef.current) {
+      const visibleIds = filteredFiles.map((f) => f.id);
+      const anchorIdx = visibleIds.indexOf(lastSelectedFileIdRef.current);
+      const currentIdx = visibleIds.indexOf(targetId);
+      if (anchorIdx !== -1 && currentIdx !== -1) {
+        const [start, end] = anchorIdx < currentIdx ? [anchorIdx, currentIdx] : [currentIdx, anchorIdx];
+        const rangeIds = visibleIds.slice(start, end + 1);
+        setSelectedPaths((prev) => Array.from(new Set([...prev, ...rangeIds])));
+        lastSelectedFileIdRef.current = targetId;
+        return;
+      }
+    }
+
+    setSelectedPaths((prev) => {
+      const exists = prev.includes(targetId);
+      return exists ? prev.filter((p) => p !== targetId) : [...prev, targetId];
+    });
+    if (isMediaFile) {
+      lastSelectedFileIdRef.current = targetId;
     }
   };
+
+  const handleToggleSelectAllFiles = () => {
+    const fileIds = filteredFiles.map((f) => f.id);
+    if (fileIds.length === 0) return;
+    const allFilesSelected = fileIds.every((id) => selectedPaths.includes(id));
+    if (allFilesSelected) {
+      setSelectedPaths((prev) => prev.filter((p) => !fileIds.includes(p)));
+    } else {
+      setSelectedPaths((prev) => Array.from(new Set([...prev, ...fileIds])));
+    }
+  };
+
+  const handleToggleSelectAllSubfolders = () => {
+    const folderIds = filteredSubfolders.map((f) => f.path);
+    if (folderIds.length === 0) return;
+    const allFoldersSelected = folderIds.every((p) => selectedPaths.includes(p));
+    if (allFoldersSelected) {
+      setSelectedPaths((prev) => prev.filter((p) => !folderIds.includes(p)));
+    } else {
+      setSelectedPaths((prev) => Array.from(new Set([...prev, ...folderIds])));
+    }
+  };
+
+  const selectedFolderCount = useMemo(
+    () => selectedPaths.filter((p) => p.startsWith("/")).length,
+    [selectedPaths]
+  );
+  const selectedFileCount = useMemo(
+    () => selectedPaths.filter((p) => !p.startsWith("/")).length,
+    [selectedPaths]
+  );
+
+  const visibleFileIds = useMemo(() => filteredFiles.map((f) => f.id), [filteredFiles]);
+  const selectedVisibleFilesCount = useMemo(
+    () => visibleFileIds.filter((id) => selectedPaths.includes(id)).length,
+    [visibleFileIds, selectedPaths]
+  );
+  const allFilesSelected =
+    visibleFileIds.length > 0 && selectedVisibleFilesCount === visibleFileIds.length;
+  const someFilesSelected =
+    selectedVisibleFilesCount > 0 && selectedVisibleFilesCount < visibleFileIds.length;
+
+  const visibleFolderPaths = useMemo(
+    () => filteredSubfolders.map((f) => f.path),
+    [filteredSubfolders]
+  );
+  const selectedVisibleFoldersCount = useMemo(
+    () => visibleFolderPaths.filter((p) => selectedPaths.includes(p)).length,
+    [visibleFolderPaths, selectedPaths]
+  );
+  const allFoldersSelected =
+    visibleFolderPaths.length > 0 && selectedVisibleFoldersCount === visibleFolderPaths.length;
 
   // Bulk operations
-  const handleBulkDelete = async () => {
+  const requestBulkDelete = () => {
     if (selectedPaths.length === 0) return;
-    if (!confirm(`Tem certeza que deseja apagar permanentemente os ${selectedPaths.length} itens selecionados?`)) return;
-
-    setActionLoading(true);
-    try {
-      const res = await fetch("/api/explorer/bulk-delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetPaths: selectedPaths })
-      });
-
-      if (res.ok) {
-        setSelectedPaths([]);
-        browseFolder(currentPath);
-        if (onRefresh) onRefresh();
-      } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao excluir itens em lote.");
-      }
-    } catch (e: any) {
-      alert("Erro ao excluir em lote: " + e.message);
-    } finally {
-      setActionLoading(false);
-    }
+    const count = selectedPaths.length;
+    setConfirmDialog({
+      title: `Excluir ${count} item(ns) selecionado(s)`,
+      description: `Esta ação apagará permanentemente ${count} item(ns) selecionado(s) da biblioteca (incluindo mídias internas de pastas selecionadas).`,
+      confirmLabel: `Excluir (${count})`,
+      onConfirm: async () => {
+        setActionLoading(true);
+        try {
+          const res = await fetch("/api/explorer/bulk-delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ targetPaths: selectedPaths }),
+          });
+          if (res.ok) {
+            setSelectedPaths([]);
+            notify("success", `${count} item(ns) excluído(s).`);
+            browseFolder(currentPath);
+            if (onRefresh) onRefresh();
+          } else {
+            const err = await res.json().catch(() => ({ error: "Erro ao excluir itens." }));
+            notify("error", err.error || "Erro ao excluir itens em lote.");
+          }
+        } catch (e: any) {
+          notify("error", "Erro ao excluir em lote: " + e.message);
+        } finally {
+          setActionLoading(false);
+          setConfirmDialog(null);
+        }
+      },
+    });
   };
 
   const handleBulkChangeCategory = async (newType: string) => {
-    const fileIds = selectedPaths.filter(p => !p.startsWith("/"));
+    if (!newType) return;
+    const fileIds = selectedPaths.filter((p) => !p.startsWith("/"));
     if (fileIds.length === 0) {
-      alert("Nenhum arquivo de mídia selecionado.");
+      notify("info", "Selecione pelo menos um arquivo de mídia para alterar a categoria.");
+      setBulkCategoryValue("");
       return;
     }
 
@@ -568,31 +775,31 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       const res = await fetch("/api/contents/bulk-update", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: fileIds, updates: { type: newType } })
+        body: JSON.stringify({ ids: fileIds, updates: { type: newType } }),
       });
 
       if (res.ok) {
-        alert(`Categoria atualizada para ${fileIds.length} mídias!`);
-        setSelectedPaths([]);
+        notify("success", `Categoria alterada para "${newType}" em ${fileIds.length} mídia(s).`);
+        setBulkCategoryValue("");
         browseFolder(currentPath);
         if (onRefresh) onRefresh();
       } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao alterar categoria.");
+        const err = await res.json().catch(() => ({ error: "Erro ao alterar categoria." }));
+        notify("error", err.error || "Erro ao alterar categoria.");
       }
     } catch (e: any) {
-      alert("Erro de conexão: " + e.message);
+      notify("error", "Erro de conexão: " + e.message);
     } finally {
       setActionLoading(false);
     }
   };
 
   const handleBulkDetectDuration = async () => {
-    const fileIds = selectedPaths.filter(p => !p.startsWith("/"));
-    const targets = fileIds.length > 0 ? fileIds : files.map(f => f.id);
+    const fileIds = selectedPaths.filter((p) => !p.startsWith("/"));
+    const targets = fileIds.length > 0 ? fileIds : files.map((f) => f.id);
 
     if (targets.length === 0) {
-      alert("Nenhum arquivo de vídeo disponível para sondar.");
+      notify("info", "Nenhum arquivo de vídeo disponível para sondar.");
       return;
     }
 
@@ -603,24 +810,23 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         const res = await fetch("/api/contents/bulk-detect-duration", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ids: [id] })
+          body: JSON.stringify({ ids: [id] }),
         });
         if (res.ok) {
           const result = await res.json();
           updatedCount += result.updatedCount || 0;
         }
       }
-      alert(`Varredura concluída! Duração verificada para ${updatedCount} de ${targets.length} mídias.`);
+      notify("success", `Duração verificada para ${updatedCount} de ${targets.length} mídia(s).`);
       browseFolder(currentPath);
       if (onRefresh) onRefresh();
     } catch (e: any) {
-      alert("Erro ao sondar duração: " + e.message);
+      notify("error", "Erro ao sondar duração: " + e.message);
     } finally {
       setActionLoading(false);
     }
   };
 
-  // Real-Debrid sync (uses URL saved in Configurações)
   const handleSyncDebrid = async () => {
     setSyncingDebrid(true);
     setActionLoading(true);
@@ -629,25 +835,24 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       const res = await fetch("/api/real-debrid/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(configuredUrl ? { url: configuredUrl } : {})
+        body: JSON.stringify(configuredUrl ? { url: configuredUrl } : {}),
       });
       const data = await res.json();
       if (res.ok) {
-        alert("Sincronização com o Real-Debrid concluída com sucesso!");
+        notify("success", "Sincronização com o Real-Debrid concluída.");
         browseFolder(currentPath);
         if (onRefresh) onRefresh();
       } else {
-        alert(data.error || "Erro na sincronização Real-Debrid.");
+        notify("error", data.error || "Erro na sincronização Real-Debrid.");
       }
     } catch (err: any) {
-      alert("Erro ao conectar: " + err.message);
+      notify("error", "Erro ao conectar: " + err.message);
     } finally {
       setSyncingDebrid(false);
       setActionLoading(false);
     }
   };
 
-  // Manual link submission
   const handleAddManualLink = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualTitle.trim()) {
@@ -655,7 +860,7 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       return;
     }
     if (!manualUrl.trim()) {
-      setManualError("A URL ou Link do vídeo é obrigatória.");
+      setManualError("A URL ou caminho do vídeo é obrigatória.");
       return;
     }
 
@@ -679,7 +884,7 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     }
 
     if (seconds <= 0) {
-      setManualError("Insira uma duração válida em formato MM:SS ou em segundos (ex: 10:00 ou 600).");
+      setManualError("Insira uma duração válida em MM:SS ou segundos (ex: 10:00 ou 600).");
       return;
     }
 
@@ -695,8 +900,8 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
           type: manualType,
           url: manualUrl.trim(),
           duration: seconds,
-          folderPath: currentPath || "/"
-        })
+          folderPath: currentPath || "/",
+        }),
       });
 
       if (res.ok) {
@@ -705,11 +910,12 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         setManualUrl("");
         setManualType("Filme");
         setManualDurationInput("10:00");
+        notify("success", "Mídia vinculada à pasta atual.");
         browseFolder(currentPath);
         if (onRefresh) onRefresh();
       } else {
         const err = await res.json().catch(() => ({ error: "Erro ao registrar link" }));
-        setManualError(err.error || "Não foi possível registrar o link virtual.");
+        setManualError(err.error || "Não foi possível registrar o link.");
       }
     } catch (err: any) {
       setManualError("Erro ao conectar com o servidor: " + err.message);
@@ -718,7 +924,6 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     }
   };
 
-  // Upload file
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -730,12 +935,12 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
     try {
       const res = await fetch("/api/media/upload", {
         method: "POST",
-        body: formData
+        body: formData,
       });
 
       if (res.ok) {
         const data = await res.json();
-        const displayTitle = file.name.split(".").slice(0, -1).join(".");
+        const displayTitle = file.name.split(".").slice(0, -1).join(".") || file.name;
 
         const cRes = await fetch("/api/contents", {
           method: "POST",
@@ -745,71 +950,40 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
             type: "Filme",
             url: data.url,
             duration: 1800,
-            folderPath: currentPath || "/"
-          })
+            folderPath: currentPath || "/",
+          }),
         });
 
         if (cRes.ok) {
+          notify("success", `"${displayTitle}" enviado para ${currentPath}.`);
           browseFolder(currentPath);
           if (onRefresh) onRefresh();
         } else {
-          alert("Falha ao registrar mídia na biblioteca virtual.");
+          notify("error", "Falha ao registrar mídia na biblioteca.");
         }
       } else {
-        alert("Erro no upload do arquivo.");
+        notify("error", "Erro no upload do arquivo.");
       }
     } catch (err: any) {
-      alert("Erro de conexão no upload: " + err.message);
+      notify("error", "Erro de conexão no upload: " + err.message);
     } finally {
       setUploadingFile(false);
       e.target.value = "";
     }
   };
 
-  // Series creation
-  const handleCreateSeriesDirectly = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!seriesTitle.trim()) return;
-
-    setActionLoading(true);
-    try {
-      const res = await fetch("/api/series", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: seriesTitle.trim(),
-          mode: seriesMode,
-          folderPath: seriesFolderPath
-        })
-      });
-
-      if (res.ok) {
-        const createdSeries = await res.json();
-        alert(`Série "${createdSeries.title}" criada e vinculada a esta pasta com sucesso!`);
-        setShowSeriesModal(false);
-        await fetch(`/api/series/${createdSeries.id}/scan`, { method: "POST" });
-        if (onRefresh) onRefresh();
-      } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao identificar série.");
-      }
-    } catch (err) {
-      alert("Erro ao comunicar com o gerenciador de séries.");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  // Start editing media metadata
   const handleStartEditMedia = async (item: ExplorerItem) => {
     setActionLoading(true);
     try {
-      const res = await fetch(`/api/contents`);
+      const res = await fetch("/api/contents");
       const contents = await res.json();
       const content = contents.find((c: any) => c.id === item.id || c.id === item.path);
 
       if (content) {
         setEditingMedia(content);
+        setDetectedSubTracks(null);
+        setRecommendedBurnId(null);
+        setRecommendedCcId(null);
         setEditingMediaForm({
           title: content.title || "",
           type: content.type || "Filme",
@@ -821,20 +995,49 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
           introEnd: content.introEnd !== undefined && content.introEnd !== null ? String(content.introEnd) : "",
           outroStart: content.outroStart !== undefined && content.outroStart !== null ? String(content.outroStart) : "",
           outroEnd: content.outroEnd !== undefined && content.outroEnd !== null ? String(content.outroEnd) : "",
-          ratingTag: content.ratingTag || ""
+          ratingTag: content.ratingTag || "",
+          subtitleMode: content.subtitleMode || "auto",
+          subtitleUrl: content.subtitleUrl || "",
+          subtitleCcUrl: content.subtitleCcUrl || "",
         });
         setIsEditingBreaks(false);
         setTimeout(() => {
-          const el = document.getElementById("editing-media-section");
-          if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-        }, 150);
+          document.getElementById("editing-media-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 120);
       } else {
-        alert("Não foi possível encontrar este arquivo na base de mídias.");
+        notify("error", "Não foi possível encontrar este arquivo na base de mídias.");
       }
     } catch (err: any) {
-      alert("Erro ao buscar detalhes da mídia: " + err.message);
+      notify("error", "Erro ao buscar detalhes da mídia: " + err.message);
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const handleInspectMediaSubtitles = async () => {
+    if (!editingMediaForm.url.trim()) return;
+    setInspectingSubs(true);
+    try {
+      const res = await fetch("/api/live/subtitles/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contentId: editingMedia?.id,
+          url: editingMediaForm.url.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setDetectedSubTracks(Array.isArray(data.tracks) ? data.tracks : []);
+        setRecommendedBurnId(data.recommendedBurnId || null);
+        setRecommendedCcId(data.recommendedCcId || null);
+      } else {
+        notify("error", data.error || "Falha ao detectar legendas do vídeo.");
+      }
+    } catch (err: any) {
+      notify("error", "Erro ao sondar legendas: " + err.message);
+    } finally {
+      setInspectingSubs(false);
     }
   };
 
@@ -855,35 +1058,38 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         introEnd: editingMediaForm.introEnd !== "" ? Number(editingMediaForm.introEnd) : null,
         outroStart: editingMediaForm.outroStart !== "" ? Number(editingMediaForm.outroStart) : null,
         outroEnd: editingMediaForm.outroEnd !== "" ? Number(editingMediaForm.outroEnd) : null,
-        ratingTag: editingMediaForm.ratingTag
+        ratingTag: editingMediaForm.ratingTag,
+        subtitleMode: editingMediaForm.subtitleMode,
+        subtitleUrl: editingMediaForm.subtitleUrl.trim(),
+        subtitleCcUrl: editingMediaForm.subtitleCcUrl.trim(),
       };
 
       const res = await fetch(`/api/contents/${editingMedia.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
       });
 
       if (res.ok) {
         setEditingMedia(null);
+        notify("success", "Propriedades da mídia salvas.");
         browseFolder(currentPath);
         if (onRefresh) onRefresh();
-        alert("Propriedades da mídia salvas com sucesso!");
       } else {
-        const err = await res.json();
-        alert(err.error || "Erro ao salvar alterações na mídia.");
+        const err = await res.json().catch(() => ({ error: "Erro ao salvar alterações." }));
+        notify("error", err.error || "Erro ao salvar alterações na mídia.");
       }
     } catch (err: any) {
-      alert("Erro ao salvar alterações: " + err.message);
+      notify("error", "Erro ao salvar alterações: " + err.message);
     } finally {
       setActionLoading(false);
     }
   };
 
   const handleSearchTmdbForMedia = async () => {
-    let query = editingMediaForm.title.trim();
+    const query = editingMediaForm.title.trim();
     if (!query) {
-      alert("Por favor, digite um título para pesquisar.");
+      notify("info", "Digite um título para pesquisar no TMDB.");
       return;
     }
 
@@ -895,67 +1101,29 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       if (res.ok && data.success) {
         setTmdbSearchResults(data.results || []);
         if ((data.results || []).length === 0) {
-          alert("Nenhum resultado encontrado no TMDB para: " + query);
+          notify("info", `Nenhum resultado no TMDB para "${query}".`);
         }
       } else {
-        alert(data.error || "Erro ao buscar no TMDB.");
+        notify("error", data.error || "Erro ao buscar no TMDB.");
       }
     } catch (err: any) {
-      alert("Erro de conexão com o TMDB: " + err.message);
+      notify("error", "Erro de conexão com o TMDB: " + err.message);
     } finally {
       setSearchingTmdb(false);
     }
   };
 
   const handleSelectTmdbResult = (item: any) => {
-    setEditingMediaForm(prev => ({
+    setEditingMediaForm((prev) => ({
       ...prev,
       title: item.title,
       type: item.isTv ? "Série" : "Filme",
       backdropUrl: item.backdrop || item.poster || prev.backdropUrl,
-      description: item.overview || prev.description
+      description: item.overview || prev.description,
     }));
     setTmdbSearchResults([]);
   };
 
-  // Filtering & Sorting of Subfolders and Files in Memory
-  const filteredSubfolders = useMemo(() => {
-    return subfolders
-      .filter(f => f.name.toLowerCase().includes(searchTerm.toLowerCase()))
-      .sort((a, b) => {
-        if (sortBy === "name-desc") return b.name.localeCompare(a.name, undefined, { numeric: true });
-        if (sortBy === "count-desc") return b.totalItemsCount - a.totalItemsCount;
-        if (sortBy === "duration-desc") return b.totalDuration - a.totalDuration;
-        return a.name.localeCompare(b.name, undefined, { numeric: true });
-      });
-  }, [subfolders, searchTerm, sortBy]);
-
-  const filteredFiles = useMemo(() => {
-    let list = files;
-
-    if (showPendingDurationOnly) {
-      list = list.filter(f => f.durationNeedsAttention);
-    }
-
-    if (selectedCategory !== "ALL") {
-      list = list.filter(f => f.type === selectedCategory);
-    }
-
-    if (searchTerm.trim()) {
-      const q = searchTerm.toLowerCase();
-      list = list.filter(f => f.name.toLowerCase().includes(q) || (f.originalFilename && f.originalFilename.toLowerCase().includes(q)));
-    }
-
-    return list.sort((a, b) => {
-      if (sortBy === "name-desc") return b.name.localeCompare(a.name, undefined, { numeric: true });
-      if (sortBy === "duration-desc") return (b.duration || 0) - (a.duration || 0);
-      if (sortBy === "duration-asc") return (a.duration || 0) - (b.duration || 0);
-      if (sortBy === "date-desc") return (b.createdAt || 0) - (a.createdAt || 0);
-      return a.name.localeCompare(b.name, undefined, { numeric: true });
-    });
-  }, [files, showPendingDurationOnly, selectedCategory, searchTerm, sortBy]);
-
-  // Recursive Tree Node Renderer for the Left Sidebar
   const renderTreeItem = (node: TreeNode, depth = 0) => {
     const isExpanded = expandedNodes.has(node.path);
     const hasChildren = node.children && node.children.length > 0;
@@ -973,30 +1141,27 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
           onDragEnter={() => setDragOverPath(node.path)}
           onDragLeave={() => setDragOverPath(null)}
           onDrop={(e) => handleDropOnFolder(e, node.path)}
-          style={{ paddingLeft: `${depth * 14 + 6}px` }}
-          className={`group flex items-center justify-between py-1.5 pr-2 rounded-lg text-xs font-mono font-medium transition cursor-pointer border ${
+          style={{ paddingLeft: `${depth * 14 + 8}px` }}
+          className={`group flex items-center justify-between py-1.5 pr-2 rounded-lg text-xs transition cursor-pointer border ${
             isActive
-              ? "bg-indigo-600/20 text-indigo-300 border-indigo-500/40 font-bold"
+              ? "bg-indigo-500/15 text-indigo-200 border-indigo-500/40 font-semibold"
               : isOver
-              ? "bg-indigo-950 border-dashed border-indigo-500 text-white"
-              : "hover:bg-slate-900 text-slate-400 hover:text-slate-200 border-transparent"
+                ? "bg-indigo-950/70 border-dashed border-indigo-400 text-white"
+                : "hover:bg-[#191D24] text-slate-400 hover:text-slate-100 border-transparent"
           }`}
         >
-          <div className="flex items-center space-x-1.5 truncate min-w-0 flex-1 mr-1">
+          <div className="flex items-center gap-1.5 truncate min-w-0 flex-1 mr-1">
             {hasChildren ? (
               <button
                 type="button"
                 onClick={(e) => toggleNodeExpanded(node.path, e)}
-                className="p-0.5 hover:text-white rounded text-slate-500 transition"
+                className="p-0.5 hover:text-white rounded text-slate-500 transition cursor-pointer"
+                aria-label={isExpanded ? "Recolher pasta" : "Expandir pasta"}
               >
-                {isExpanded ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                )}
+                {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
               </button>
             ) : (
-              <span className="w-4 inline-block" />
+              <span className="w-4 inline-block shrink-0" />
             )}
 
             <Folder
@@ -1007,23 +1172,22 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
             <span className="truncate">{node.name}</span>
           </div>
 
-          <div className="flex items-center space-x-1 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {node.itemsCount > 0 && (
-              <span className="text-[9px] bg-slate-900 border border-slate-800 text-slate-400 px-1.5 py-0.2 rounded-full font-bold">
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums px-1">
                 {node.itemsCount}
               </span>
             )}
 
-            {/* Quick Actions on Hover */}
-            <div className="opacity-0 group-hover:opacity-100 flex items-center space-x-0.5 transition">
+            <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition">
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   handleOpenCreateModal(node.path);
                 }}
-                title="Criar Subpasta aqui"
-                className="p-1 hover:bg-slate-800 text-slate-400 hover:text-indigo-300 rounded"
+                title="Criar subpasta"
+                className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-300 rounded cursor-pointer"
               >
                 <Plus className="w-3 h-3" />
               </button>
@@ -1036,8 +1200,8 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                       setRenamingItem({ name: node.name, path: node.path });
                       setRenameNewName(node.name);
                     }}
-                    title="Renomear Pasta"
-                    className="p-1 hover:bg-slate-800 text-slate-400 hover:text-white rounded"
+                    title="Renomear pasta"
+                    className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
                   >
                     <Edit className="w-3 h-3" />
                   </button>
@@ -1045,10 +1209,10 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDeleteItem({ name: node.name, path: node.path, isFolder: true });
+                      requestDeleteItem({ name: node.name, path: node.path, isFolder: true });
                     }}
-                    title="Excluir Pasta"
-                    className="p-1 hover:bg-rose-950 text-slate-500 hover:text-rose-400 rounded"
+                    title="Excluir pasta"
+                    className="p-1 hover:bg-rose-950/80 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
@@ -1059,15 +1223,14 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         </div>
 
         {hasChildren && isExpanded && (
-          <div className="flex flex-col mt-0.5 border-l border-slate-800/80 ml-3">
-            {node.children.map(child => renderTreeItem(child, depth + 1))}
+          <div className="flex flex-col mt-0.5 border-l border-[#252A33] ml-3.5">
+            {node.children.map((child) => renderTreeItem(child, depth + 1))}
           </div>
         )}
       </div>
     );
   };
 
-  // Recursive Tree Picker Renderer for the Move Modal
   const renderTreePicker = (node: TreeNode, depth = 0) => {
     const isSelected = selectedDestinationPath === node.path;
     const hasChildren = node.children && node.children.length > 0;
@@ -1077,115 +1240,120 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
         <div
           onClick={() => setSelectedDestinationPath(node.path)}
           style={{ paddingLeft: `${depth * 16 + 10}px` }}
-          className={`flex items-center justify-between py-2 pr-3 rounded-lg text-xs font-mono transition cursor-pointer border ${
+          className={`flex items-center justify-between py-2 pr-3 rounded-lg text-xs transition cursor-pointer border ${
             isSelected
-              ? "bg-indigo-600 text-white font-bold border-indigo-500 shadow-md"
-              : "hover:bg-slate-900 text-slate-300 border-transparent"
+              ? "bg-indigo-600 text-white font-semibold border-indigo-500"
+              : "hover:bg-[#191D24] text-slate-300 border-transparent"
           }`}
         >
-          <div className="flex items-center space-x-2 truncate">
+          <div className="flex items-center gap-2 truncate">
             <Folder className={`w-4 h-4 shrink-0 ${isSelected ? "text-white fill-white/20" : "text-amber-400"}`} />
             <span className="truncate">{node.name}</span>
           </div>
-          <span className={`text-[10px] font-bold ${isSelected ? "text-indigo-200" : "text-slate-500"}`}>
-            {node.totalItemsCount} mídias
+          <span className={`text-[11px] font-mono tabular-nums ${isSelected ? "text-indigo-100" : "text-slate-500"}`}>
+            {node.totalItemsCount}
           </span>
         </div>
         {hasChildren && (
-          <div className="flex flex-col space-y-0.5 mt-0.5 border-l border-slate-800 ml-4">
-            {node.children.map(child => renderTreePicker(child, depth + 1))}
+          <div className="flex flex-col gap-0.5 mt-0.5 border-l border-[#252A33] ml-4">
+            {node.children.map((child) => renderTreePicker(child, depth + 1))}
           </div>
         )}
       </div>
     );
   };
 
-  return (
-    <div className="bg-[#111111] border border-[#222222] rounded-2xl p-6 shadow-2xl relative overflow-hidden flex flex-col space-y-5" id="file-explorer-container">
-      {/* Background ambient glow */}
-      <div className="absolute top-0 right-0 w-96 h-96 bg-indigo-600/5 blur-3xl pointer-events-none rounded-full" />
+  const pendingDurationCount = useMemo(
+    () => files.filter((f) => f.durationNeedsAttention).length,
+    [files]
+  );
 
-      {/* TOP HEADER: TITLE & CORE ACTIONS */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-[#222222] pb-5">
-        <div className="flex items-center space-x-3">
-          <div className="w-10 h-10 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400 shadow-inner">
+  return (
+    <div
+      className="bg-[#0D0F13] border border-[#252A33] rounded-xl p-5 lg:p-6 flex flex-col gap-5 relative"
+      id="file-explorer-container"
+    >
+      {/* TOP HEADER */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-[#252A33] pb-4">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-lg bg-[#13161B] border border-[#252A33] flex items-center justify-center text-indigo-400 shrink-0">
             <FolderTree className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base font-black text-white flex items-center gap-2 font-mono tracking-wide">
-              <span>EXPLORADOR DE ARQUIVOS & SUBPASTAS</span>
-              <span className="text-[9px] bg-indigo-950 border border-indigo-800 text-indigo-300 px-2 py-0.5 rounded uppercase font-bold">
-                Avançado
-              </span>
+            <h2 className="text-base font-semibold text-slate-100 tracking-tight">
+              Explorador de Arquivos e Pastas
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Gerencie diretórios hierárquicos, subpastas infinitas, mídias em nuvem e arquivos de disco.
+              Organize diretórios, vincule links diretos, gerencie metadados TMDB e envie seleções para a grade.
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
           <button
+            type="button"
             onClick={() => handleOpenCreateModal(currentPath)}
-            className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-3.5 py-2 rounded-lg text-xs flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-md shadow-indigo-950/30"
-            title="Criar uma nova subpasta dentro da pasta atual"
+            className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
           >
             <FolderPlus className="w-4 h-4" />
             <span>Nova Subpasta</span>
           </button>
 
           <button
-            onClick={() => handleAddFolderToPlaylist(currentPath, false)}
-            className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3.5 py-2 rounded-lg text-xs flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-md shadow-emerald-950/30"
-            title="Adiciona todas as mídias desta pasta diretamente à grade do playout"
-          >
-            <Film className="w-4 h-4" />
-            <span>Adicionar Pasta à Grade</span>
-          </button>
-
-          <button
+            type="button"
             onClick={() => setShowManualModal(true)}
-            className="bg-sky-600 hover:bg-sky-500 text-white font-bold px-3.5 py-2 rounded-lg text-xs flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-md shadow-sky-950/30"
-            title="Adicionar arquivo de vídeo pelo link externo ou caminho local sem ocupar espaço extra"
+            className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
           >
-            <LinkIcon className="w-4 h-4" />
-            <span>Vincular Vídeo / Link</span>
+            <LinkIcon className="w-4 h-4 text-sky-400" />
+            <span>Vincular Link / Disco</span>
           </button>
 
-          <label className="bg-[#1A1A1A] hover:bg-[#222222] text-slate-300 hover:text-white border border-[#333333] font-bold px-3.5 py-2 rounded-lg text-xs flex items-center gap-1.5 transition active:scale-95 cursor-pointer">
-            {uploadingFile ? <Loader2 className="w-4 h-4 animate-spin text-indigo-400" /> : <Plus className="w-4 h-4" />}
+          <label className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer">
+            {uploadingFile ? <Loader2 className="w-4 h-4 animate-spin text-indigo-400" /> : <Plus className="w-4 h-4 text-indigo-400" />}
             <span>{uploadingFile ? "Enviando..." : "Upload Vídeo"}</span>
             <input type="file" accept="video/*" className="hidden" onChange={handleFileUpload} disabled={uploadingFile} />
           </label>
 
           <button
-            onClick={() => setShowTmdbModal(true)}
-            className="bg-amber-600 hover:bg-amber-500 text-white font-bold px-3.5 py-2 rounded-lg text-xs flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-md shadow-amber-950/30"
+            type="button"
+            onClick={() => handleAddFolderToPlaylist(currentPath, false)}
+            className="bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+            title="Adicionar todas as mídias desta pasta à grade"
           >
-            <Sparkles className="w-4 h-4" />
+            <Film className="w-4 h-4" />
+            <span>Pasta na Grade</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowTmdbModal(true)}
+            className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4 text-amber-400" />
             <span>TMDB / Debrid</span>
           </button>
 
           <button
+            type="button"
             onClick={handleSyncDebrid}
             disabled={syncingDebrid}
-            className="bg-[#1A1A1A] hover:bg-[#222222] text-slate-300 border border-[#333333] font-bold px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition active:scale-95 cursor-pointer disabled:opacity-50"
+            className="bg-[#13161B] hover:bg-[#191D24] text-slate-300 border border-[#252A33] font-medium px-3 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncingDebrid ? "animate-spin text-indigo-400" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingDebrid ? "animate-spin text-indigo-400" : "text-slate-400"}`} />
             <span>{syncingDebrid ? "Sincronizando..." : "Sync Debrid"}</span>
           </button>
         </div>
       </div>
 
-      {/* BREADCRUMB NAVIGATION & PATH TOOLBAR */}
-      <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-inner">
-        {/* Breadcrumb Trail */}
-        <div className="flex items-center space-x-1.5 overflow-x-auto custom-scrollbar py-0.5 text-xs font-mono">
+      {/* BREADCRUMB & VIEW SWITCHER */}
+      <div className="bg-[#13161B] border border-[#252A33] rounded-xl px-3.5 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 text-xs">
           {parentPath && (
             <button
+              type="button"
               onClick={() => browseFolder(parentPath)}
-              title="Subir um nível (Pasta Pai)"
-              className="p-1.5 rounded-lg bg-[#1A1A1A] hover:bg-[#222222] text-slate-300 hover:text-white border border-[#333333] transition mr-1"
+              title="Subir um nível"
+              className="p-1.5 rounded-lg bg-[#0D0F13] hover:bg-[#191D24] text-slate-300 hover:text-white border border-[#252A33] transition mr-1 cursor-pointer"
             >
               <ArrowUp className="w-3.5 h-3.5" />
             </button>
@@ -1195,13 +1363,14 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
             const isLast = idx === breadcrumbs.length - 1;
             return (
               <React.Fragment key={crumb.path}>
-                {idx > 0 && <span className="text-slate-600 select-none">/</span>}
+                {idx > 0 && <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />}
                 <button
+                  type="button"
                   onClick={() => browseFolder(crumb.path)}
-                  className={`px-2.5 py-1 rounded-md transition font-semibold truncate max-w-[200px] cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-md transition font-medium truncate max-w-[200px] cursor-pointer ${
                     isLast
-                      ? "bg-indigo-600/30 text-indigo-300 border border-indigo-500/40"
-                      : "hover:bg-slate-800 text-slate-400 hover:text-slate-100"
+                      ? "bg-indigo-500/15 text-indigo-300 border border-indigo-500/30"
+                      : "hover:bg-[#191D24] text-slate-400 hover:text-slate-100"
                   }`}
                 >
                   {crumb.name}
@@ -1211,111 +1380,119 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
           })}
 
           <button
+            type="button"
             onClick={() => {
               navigator.clipboard.writeText(currentPath);
-              alert("Caminho copiado: " + currentPath);
+              notify("info", `Caminho copiado: ${currentPath}`);
             }}
             title="Copiar caminho da pasta"
-            className="p-1 rounded hover:bg-slate-800 text-slate-500 hover:text-slate-300 ml-1"
+            className="p-1.5 rounded-md hover:bg-[#191D24] text-slate-500 hover:text-slate-200 ml-1 cursor-pointer"
           >
             <Copy className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        {/* Folder Stats & Path Input Bar */}
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center space-x-2 text-[11px] font-mono text-slate-400 bg-[#141414] px-3 py-1.5 rounded-lg border border-[#222222]">
-            <span className="text-amber-400 font-bold">{subfolders.length} subpastas</span>
-            <span>•</span>
-            <span className="text-indigo-400 font-bold">{totalMediaInFolder} mídias</span>
-            <span>•</span>
-            <span className="text-emerald-400 font-bold">{formatDuration(totalDurationInFolder)}</span>
+        <div className="flex items-center gap-3 shrink-0">
+          <div className="text-xs font-mono text-slate-400 tabular-nums flex items-center gap-2">
+            <span>{subfolders.length} subpastas</span>
+            <span className="text-slate-600">·</span>
+            <span>{totalMediaInFolder} mídias</span>
+            <span className="text-slate-600">·</span>
+            <span className="text-slate-200">{formatDuration(totalDurationInFolder)}</span>
           </div>
 
-          <div className="flex items-center space-x-1">
+          <div className="inline-flex rounded-lg border border-[#252A33] bg-[#0D0F13] p-0.5">
             <button
+              type="button"
               onClick={() => setViewMode("grid")}
-              className={`p-1.5 rounded-lg border transition ${
+              className={`px-2.5 py-1 rounded-md text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
                 viewMode === "grid"
-                  ? "bg-indigo-600 text-white border-indigo-500"
-                  : "bg-[#1A1A1A] text-slate-400 border-[#333333] hover:text-white"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
               }`}
-              title="Visualização em Grade de Cards"
+              title="Visualização em Grade"
             >
-              <LayoutGrid className="w-4 h-4" />
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Grade</span>
             </button>
             <button
+              type="button"
               onClick={() => setViewMode("list")}
-              className={`p-1.5 rounded-lg border transition ${
+              className={`px-2.5 py-1 rounded-md text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
                 viewMode === "list"
-                  ? "bg-indigo-600 text-white border-indigo-500"
-                  : "bg-[#1A1A1A] text-slate-400 border-[#333333] hover:text-white"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
               }`}
-              title="Visualização em Tabela / Lista"
+              title="Visualização em Lista"
             >
-              <List className="w-4 h-4" />
+              <List className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Lista</span>
             </button>
           </div>
         </div>
       </div>
 
       {/* FILTER & SEARCH TOOLBAR */}
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-        <div className="md:col-span-5 relative">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-[240px]">
           <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5 pointer-events-none" />
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Filtrar por nome de pasta ou título de mídia..."
-            className="w-full bg-[#0A0A0A] border border-[#222222] focus:border-indigo-500 rounded-lg py-2 pl-9 pr-8 text-xs text-slate-200 placeholder-slate-600 focus:outline-none font-mono"
+            placeholder="Buscar pasta ou mídia nesta visualização..."
+            className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 pl-9 pr-8 text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
           />
           {searchTerm && (
             <button
+              type="button"
               onClick={() => setSearchTerm("")}
-              className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300 text-xs"
+              className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-200 cursor-pointer"
+              aria-label="Limpar busca"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
 
-        <div className="md:col-span-3 flex items-center space-x-1 overflow-x-auto custom-scrollbar">
-          {["ALL", "Filme", "Série", "Anime", "Música"].map(cat => (
-            <button
-              key={cat}
-              onClick={() => setSelectedCategory(cat)}
-              className={`px-2.5 py-1.5 rounded-lg text-[10px] font-mono font-bold uppercase transition whitespace-nowrap border ${
-                selectedCategory === cat
-                  ? "bg-indigo-600 text-white border-indigo-500"
-                  : "bg-[#0A0A0A] text-slate-400 border-[#222222] hover:text-slate-200"
-              }`}
-            >
-              {cat === "ALL" ? "Todas" : cat}
-            </button>
-          ))}
-        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex items-center rounded-lg border border-[#252A33] bg-[#13161B] p-0.5 overflow-x-auto">
+            {["ALL", "Filme", "Série", "Anime", "Música"].map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setSelectedCategory(cat)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition whitespace-nowrap cursor-pointer ${
+                  selectedCategory === cat
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {cat === "ALL" ? "Todas" : cat}
+              </button>
+            ))}
+          </div>
 
-        <div className="md:col-span-4 flex items-center justify-end space-x-2">
           <button
+            type="button"
             onClick={() => setShowPendingDurationOnly(!showPendingDurationOnly)}
-            className={`px-2.5 py-1.5 rounded-lg text-[10px] font-mono font-bold transition flex items-center space-x-1.5 border ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 border cursor-pointer tabular-nums ${
               showPendingDurationOnly
-                ? "bg-amber-950 text-amber-300 border-amber-800"
-                : "bg-[#0A0A0A] text-slate-400 border-[#222222] hover:text-slate-200"
+                ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                : "bg-[#13161B] text-slate-400 border-[#252A33] hover:text-slate-200"
             }`}
           >
-            <AlertTriangle className="w-3 h-3 text-amber-400" />
-            <span>Pendentes ({files.filter(f => f.durationNeedsAttention).length})</span>
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+            <span>Pendentes ({pendingDurationCount})</span>
           </button>
 
           <select
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value)}
-            className="bg-[#0A0A0A] border border-[#222222] text-slate-300 text-[11px] font-mono rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500"
+            className="bg-[#13161B] border border-[#252A33] text-slate-200 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500 cursor-pointer"
           >
-            <option value="name-asc">Nome (A - Z)</option>
-            <option value="name-desc">Nome (Z - A)</option>
+            <option value="name-asc">Nome (A → Z)</option>
+            <option value="name-desc">Nome (Z → A)</option>
             <option value="duration-desc">Maior Duração</option>
             <option value="duration-asc">Menor Duração</option>
             <option value="date-desc">Mais Recentes</option>
@@ -1325,100 +1502,153 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
 
       {/* ERROR NOTICE */}
       {error && (
-        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs font-mono flex items-center space-x-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
+        <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
-      {/* MAIN TWO-PANEL LAYOUT */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-[500px]">
-        {/* LEFT COLUMN: FOLDER TREE SIDEBAR */}
-        <div className="lg:col-span-3 bg-[#0A0A0A] border border-[#222222] rounded-2xl p-4 flex flex-col space-y-4 shadow-inner">
-          <div className="flex items-center justify-between border-b border-[#222222] pb-2.5">
-            <span className="text-[10px] font-mono font-bold tracking-widest text-slate-400 uppercase flex items-center gap-1.5">
+      {/* MAIN TWO-PANEL WORKSPACE */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 min-h-[520px]">
+        {/* LEFT COLUMN: FOLDER TREE */}
+        <aside className="lg:col-span-3 bg-[#13161B] border border-[#252A33] rounded-xl p-3.5 flex flex-col gap-3">
+          <div className="flex items-center justify-between border-b border-[#252A33] pb-2.5">
+            <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase flex items-center gap-1.5">
               <FolderTree className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Árvore de Pastas</span>
+              <span>Diretórios</span>
             </span>
             <button
+              type="button"
               onClick={() => handleOpenCreateModal("/")}
-              title="Criar Pasta na Raiz"
-              className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-indigo-400 transition"
+              title="Criar pasta na raiz"
+              className="p-1 hover:bg-[#191D24] rounded text-slate-400 hover:text-indigo-300 transition cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto custom-scrollbar max-h-[600px] pr-1 space-y-0.5">
+          <div className="flex-1 overflow-y-auto max-h-[600px] pr-1 space-y-0.5">
             {folderTree ? (
               renderTreeItem(folderTree)
             ) : (
-              <div className="py-8 text-center text-xs text-slate-500 font-mono">
-                Carregando estrutura...
-              </div>
+              <div className="py-8 text-center text-xs text-slate-500">Carregando diretórios...</div>
             )}
           </div>
 
-          <div className="border-t border-[#222222] pt-3 space-y-2">
+          <div className="border-t border-[#252A33] pt-3">
             <button
+              type="button"
               onClick={() => handleOpenCreateModal(currentPath)}
-              className="w-full bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-300 border border-indigo-800/40 py-2 rounded-xl text-xs font-bold font-mono transition flex items-center justify-center gap-1.5 cursor-pointer"
+              className="w-full bg-[#0D0F13] hover:bg-[#191D24] text-indigo-300 border border-[#252A33] py-2 rounded-lg text-xs font-medium transition inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
-              <span>+ Subpasta Nesta Pasta</span>
+              <span>Nova Subpasta Aqui</span>
             </button>
           </div>
-        </div>
+        </aside>
 
-        {/* RIGHT COLUMN: CURRENT FOLDER CONTENT */}
-        <div className="lg:col-span-9 flex flex-col space-y-5">
-          {/* BULK ACTION BAR WHEN ITEMS ARE SELECTED */}
+        {/* RIGHT COLUMN: CONTENT AREA */}
+        <section className="lg:col-span-9 flex flex-col gap-5 min-w-0">
+          {/* BULK ACTION BAR */}
           {selectedPaths.length > 0 && (
-            <div className="bg-indigo-950/90 border border-indigo-800/80 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-3 animate-in slide-in-from-top-2">
-              <div className="flex items-center space-x-2 text-indigo-200">
-                <CheckSquare className="w-4 h-4 text-indigo-400" />
-                <span className="text-xs font-mono font-bold">
-                  {selectedPaths.length} item(ns) selecionado(s)
-                </span>
+            <div className="bg-[#161B26] border border-indigo-500/40 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-slate-100">
+                <CheckboxControl
+                  checked={true}
+                  label="Limpar seleção atual"
+                  onToggle={() => setSelectedPaths([])}
+                />
+                <div className="text-xs font-medium tabular-nums">
+                  <span className="text-indigo-300 font-semibold">{selectedPaths.length}</span>{" "}
+                  selecionado(s)
+                  <span className="text-slate-400 ml-1.5">
+                    ({selectedFileCount} mídia{selectedFileCount === 1 ? "" : "s"}
+                    {selectedFolderCount > 0 ? `, ${selectedFolderCount} pasta${selectedFolderCount === 1 ? "" : "s"}` : ""})
+                  </span>
+                </div>
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
                 <button
+                  type="button"
+                  onClick={() => handleBulkAddToPlaylist()}
+                  disabled={actionLoading}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                >
+                  <ListPlus className="w-3.5 h-3.5" />
+                  <span>Adicionar à Grade</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => {
-                    const targets = selectedPaths.map(p => {
-                      const sf = subfolders.find(s => s.path === p);
-                      const fl = files.find(f => f.id === p);
+                    const targets = selectedPaths.map((p) => {
+                      const sf = subfolders.find((s) => s.path === p);
+                      const fl = files.find((f) => f.id === p);
                       return { path: p, name: sf ? sf.name : fl ? fl.name : p };
                     });
                     handleOpenMoveModal(targets);
                   }}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1 transition"
+                  disabled={actionLoading}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                 >
                   <Move className="w-3.5 h-3.5" />
-                  <span>Mover para...</span>
+                  <span>Mover...</span>
                 </button>
 
-                <button
-                  onClick={handleBulkDetectDuration}
-                  className="bg-sky-950 hover:bg-sky-900 border border-sky-800 text-sky-200 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1 transition"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Sondar Duração</span>
-                </button>
+                {selectedFileCount > 0 && (
+                  <div className="inline-flex items-center gap-1 bg-[#0D0F13] border border-[#252A33] rounded-lg px-2 py-1">
+                    <Tag className="w-3.5 h-3.5 text-slate-400" />
+                    <select
+                      value={bulkCategoryValue}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setBulkCategoryValue(next);
+                        if (next) void handleBulkChangeCategory(next);
+                      }}
+                      disabled={actionLoading}
+                      aria-label="Alterar categoria dos arquivos selecionados"
+                      className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer"
+                    >
+                      <option value="" className="bg-[#13161B]">Alterar categoria...</option>
+                      <option value="Filme" className="bg-[#13161B]">Filme</option>
+                      <option value="Série" className="bg-[#13161B]">Série</option>
+                      <option value="Anime" className="bg-[#13161B]">Anime</option>
+                      <option value="Música" className="bg-[#13161B]">Música</option>
+                      <option value="Programa" className="bg-[#13161B]">Programa</option>
+                      <option value="Institucional" className="bg-[#13161B]">Institucional</option>
+                    </select>
+                  </div>
+                )}
+
+                {selectedFileCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleBulkDetectDuration}
+                    disabled={actionLoading}
+                    className="bg-[#13161B] hover:bg-[#191D24] border border-[#252A33] text-sky-300 font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Sondar Duração</span>
+                  </button>
+                )}
 
                 <button
-                  onClick={handleBulkDelete}
-                  className="bg-rose-950 hover:bg-rose-900 border border-rose-800 text-rose-200 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1 transition"
+                  type="button"
+                  onClick={requestBulkDelete}
+                  disabled={actionLoading}
+                  className="bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Excluir</span>
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => setSelectedPaths([])}
-                  className="bg-[#1A1A1A] hover:bg-[#222222] text-slate-400 hover:text-white px-2.5 py-1.5 rounded-lg text-xs font-bold transition"
+                  className="text-slate-400 hover:text-white px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
                 >
-                  Cancelar
+                  Limpar
                 </button>
               </div>
             </div>
@@ -1426,16 +1656,27 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
 
           {/* SUBFOLDERS SECTION */}
           <div>
-            <div className="flex items-center justify-between border-b border-[#222222] pb-2 mb-3">
-              <div className="flex items-center space-x-2">
-                <Folder className="w-4 h-4 text-amber-500" />
-                <span className="text-xs font-mono font-bold tracking-wider text-slate-300 uppercase">
+            <div className="flex items-center justify-between border-b border-[#252A33] pb-2.5 mb-3">
+              <div className="flex items-center gap-2.5">
+                <Folder className="w-4 h-4 text-amber-400" />
+                <span className="text-xs font-semibold tracking-wider text-slate-300 uppercase tabular-nums">
                   Subpastas ({filteredSubfolders.length})
                 </span>
+                {filteredSubfolders.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleToggleSelectAllSubfolders}
+                    className="text-xs text-indigo-400 hover:text-indigo-300 font-medium cursor-pointer"
+                  >
+                    {allFoldersSelected ? "Desmarcar pastas" : "Selecionar pastas"}
+                  </button>
+                )}
               </div>
+
               <button
+                type="button"
                 onClick={() => handleOpenCreateModal(currentPath)}
-                className="text-xs font-mono text-indigo-400 hover:text-indigo-300 flex items-center space-x-1"
+                className="text-xs text-indigo-400 hover:text-indigo-300 inline-flex items-center gap-1 font-medium cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Nova Subpasta</span>
@@ -1443,12 +1684,12 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
             </div>
 
             {filteredSubfolders.length === 0 ? (
-              <div className="p-4 rounded-xl border border-dashed border-[#222222] text-center text-xs text-slate-500 font-mono">
-                Nenhuma subpasta neste diretório. Clique em "+ Nova Subpasta" para criar.
+              <div className="p-4 rounded-xl border border-dashed border-[#252A33] text-center text-xs text-slate-500">
+                Nenhuma subpasta neste diretório.
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-                {filteredSubfolders.map(subfolder => {
+                {filteredSubfolders.map((subfolder) => {
                   const isSelected = selectedPaths.includes(subfolder.path);
                   const isDragOver = dragOverPath === subfolder.path;
 
@@ -1457,11 +1698,14 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                       key={subfolder.path}
                       draggable
                       onDragStart={(e) => {
-                        e.dataTransfer.setData("application/json", JSON.stringify({
-                          path: subfolder.path,
-                          name: subfolder.name,
-                          type: "folder"
-                        }));
+                        e.dataTransfer.setData(
+                          "application/json",
+                          JSON.stringify({
+                            path: subfolder.path,
+                            name: subfolder.name,
+                            type: "folder",
+                          })
+                        );
                       }}
                       onDragOver={(e) => {
                         e.preventDefault();
@@ -1472,82 +1716,94 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                       onDrop={(e) => handleDropOnFolder(e, subfolder.path)}
                       className={`group p-3.5 rounded-xl border transition flex flex-col justify-between select-none ${
                         isDragOver
-                          ? "bg-indigo-950 border-dashed border-indigo-500 scale-[1.02]"
+                          ? "bg-indigo-950/60 border-dashed border-indigo-400"
                           : isSelected
-                          ? "bg-indigo-950/40 border-indigo-500/60"
-                          : "bg-[#0A0A0A] hover:bg-[#141414] border-[#222222] hover:border-slate-700"
+                            ? "bg-indigo-500/10 border-indigo-500/60"
+                            : "bg-[#13161B] hover:bg-[#191D24] border-[#252A33]"
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start justify-between gap-2.5">
                         <div
                           onClick={() => browseFolder(subfolder.path)}
-                          className="flex items-center space-x-2.5 flex-1 min-w-0 cursor-pointer"
+                          className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer"
                         >
-                          <Folder className="w-8 h-8 text-amber-500 fill-amber-500/20 shrink-0 group-hover:scale-105 transition" />
+                          <Folder className="w-7 h-7 text-amber-400 fill-amber-400/15 shrink-0" />
                           <div className="min-w-0 flex-1">
-                            <h4 className="text-xs font-bold text-slate-200 group-hover:text-amber-400 truncate transition">
+                            <h4 className="text-xs font-semibold text-slate-100 group-hover:text-indigo-300 truncate transition">
                               {subfolder.name}
                             </h4>
-                            <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-                              {subfolder.itemsCount} mídias • {subfolder.subfoldersCount} subpastas
+                            <p className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                              {subfolder.itemsCount} mídias · {subfolder.subfoldersCount} subpastas
                             </p>
                           </div>
                         </div>
 
-                        <button
-                          onClick={() => handleToggleSelect(subfolder.path)}
-                          className="text-slate-600 hover:text-indigo-400 p-1"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4 text-indigo-400" />
-                          ) : (
-                            <Square className="w-4 h-4" />
-                          )}
-                        </button>
+                        <CheckboxControl
+                          checked={isSelected}
+                          label={`Selecionar pasta ${subfolder.name}`}
+                          onToggle={() => handleToggleSelect(subfolder.path)}
+                        />
                       </div>
 
-                      {/* Folder Card Footer: Duration & Quick Actions */}
-                      <div className="mt-3 pt-2.5 border-t border-[#1F1F1F] flex items-center justify-between text-[10px] font-mono">
-                        <span className="text-slate-500">
+                      <div className="mt-3 pt-2.5 border-t border-[#252A33]/70 flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-slate-500 tabular-nums">
                           {subfolder.totalDuration > 0 ? formatShortDuration(subfolder.totalDuration) : "Vazia"}
                         </span>
 
-                        <div className="flex items-center space-x-1 opacity-0 group-hover:opacity-100 transition">
+                        <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100 transition">
                           <button
-                            onClick={() => handleOpenCreateModal(subfolder.path)}
-                            title="Criar Subpasta dentro desta"
-                            className="p-1 hover:bg-[#222222] text-slate-400 hover:text-indigo-300 rounded"
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenCreateModal(subfolder.path);
+                            }}
+                            title="Criar subpasta dentro"
+                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-300 rounded cursor-pointer"
                           >
                             <Plus className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => handleAddFolderToPlaylist(subfolder.path, true)}
-                            title="Adicionar todo conteúdo desta pasta à Grade"
-                            className="p-1 hover:bg-[#222222] text-slate-400 hover:text-emerald-400 rounded"
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleAddFolderToPlaylist(subfolder.path, true);
+                            }}
+                            title="Adicionar pasta à grade"
+                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-emerald-400 rounded cursor-pointer"
                           >
-                            <Film className="w-3.5 h-3.5" />
+                            <ListPlus className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => handleOpenMoveModal([{ path: subfolder.path, name: subfolder.name }])}
-                            title="Mover Pasta"
-                            className="p-1 hover:bg-[#222222] text-slate-400 hover:text-indigo-400 rounded"
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenMoveModal([{ path: subfolder.path, name: subfolder.name }]);
+                            }}
+                            title="Mover pasta"
+                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-400 rounded cursor-pointer"
                           >
                             <Move className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => {
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setRenamingItem({ name: subfolder.name, path: subfolder.path });
                               setRenameNewName(subfolder.name);
                             }}
-                            title="Renomear Pasta"
-                            className="p-1 hover:bg-[#222222] text-slate-400 hover:text-white rounded"
+                            title="Renomear pasta"
+                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
                           >
                             <Edit className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => handleDeleteItem({ name: subfolder.name, path: subfolder.path, isFolder: true })}
-                            title="Excluir Pasta e Subpastas"
-                            className="p-1 hover:bg-rose-950 text-slate-500 hover:text-rose-400 rounded"
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              requestDeleteItem({ name: subfolder.name, path: subfolder.path, isFolder: true });
+                            }}
+                            title="Excluir pasta"
+                            className="p-1 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1560,54 +1816,52 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
             )}
           </div>
 
-          {/* FILES & MEDIA SECTION */}
+          {/* MEDIA FILES SECTION */}
           <div>
-            <div className="flex items-center justify-between border-b border-[#222222] pb-2 mb-3">
-              <div className="flex items-center space-x-2">
+            <div className="flex items-center justify-between border-b border-[#252A33] pb-2.5 mb-3 gap-2 flex-wrap">
+              <div className="flex items-center gap-2.5">
                 <Video className="w-4 h-4 text-indigo-400" />
-                <span className="text-xs font-mono font-bold tracking-wider text-slate-300 uppercase">
-                  Mídias e Vídeos ({filteredFiles.length})
+                <span className="text-xs font-semibold tracking-wider text-slate-300 uppercase tabular-nums">
+                  Mídias ({filteredFiles.length})
                 </span>
                 {filteredFiles.length > 0 && (
                   <button
-                    onClick={handleSelectAllInView}
-                    className="text-[10px] text-indigo-400 hover:underline font-mono ml-2"
+                    type="button"
+                    onClick={handleToggleSelectAllFiles}
+                    className="text-xs text-indigo-400 hover:text-indigo-300 font-medium cursor-pointer"
                   >
-                    Selecionar Todos
+                    {allFilesSelected ? "Desmarcar todas" : "Selecionar todas"}
                   </button>
                 )}
               </div>
 
-              <div className="flex items-center space-x-2">
-                <button
-                  onClick={() => handleBulkDetectDuration()}
-                  disabled={actionLoading || files.length === 0}
-                  className="text-xs font-mono text-indigo-400 hover:text-indigo-300 flex items-center space-x-1"
-                  title="Sondar duração de todas as mídias desta pasta com FFprobe"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Sondar Duração (FFprobe)</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={handleBulkDetectDuration}
+                disabled={actionLoading || files.length === 0}
+                className="text-xs text-slate-300 hover:text-white inline-flex items-center gap-1.5 font-medium cursor-pointer disabled:opacity-40"
+                title="Sondar duração de todas as mídias desta pasta com FFprobe"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${actionLoading ? "animate-spin" : ""}`} />
+                <span>Sondar Duração (FFprobe)</span>
+              </button>
             </div>
 
             {loading ? (
-              <div className="py-16 text-center text-slate-500 font-mono text-xs flex flex-col items-center justify-center gap-2">
-                <Loader2 className="w-6 h-6 animate-spin text-indigo-500" />
+              <div className="py-16 text-center text-slate-400 text-xs flex flex-col items-center justify-center gap-2">
+                <Loader2 className="w-6 h-6 animate-spin text-indigo-400" />
                 <span>Carregando mídias...</span>
               </div>
             ) : filteredFiles.length === 0 ? (
-              <div className="p-8 rounded-xl border border-dashed border-[#222222] text-center text-xs text-slate-500 font-mono flex flex-col items-center justify-center gap-2">
-                <Video className="w-8 h-8 text-slate-700" />
-                <span>Nenhum arquivo de vídeo encontrado nesta pasta.</span>
-                <span className="text-[10px] text-slate-600">
-                  Clique em "Vincular Vídeo / Link" ou arraste arquivos para esta pasta.
-                </span>
+              <div className="p-10 rounded-xl border border-dashed border-[#252A33] text-center text-xs text-slate-500 flex flex-col items-center justify-center gap-2">
+                <Video className="w-8 h-8 text-slate-600" />
+                <span className="text-slate-300 font-medium">Nenhuma mídia encontrada nesta pasta</span>
+                <span>Use &ldquo;Vincular Link / Disco&rdquo;, envie um arquivo ou arraste mídias para cá.</span>
               </div>
             ) : viewMode === "grid" ? (
               /* GRID VIEW */
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
-                {filteredFiles.map(file => {
+                {filteredFiles.map((file) => {
                   const isSelected = selectedPaths.includes(file.id);
 
                   return (
@@ -1615,20 +1869,26 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                       key={file.id}
                       draggable
                       onDragStart={(e) => {
-                        e.dataTransfer.setData("application/json", JSON.stringify({
-                          path: file.id,
-                          name: file.name,
-                          type: "file"
-                        }));
+                        e.dataTransfer.setData(
+                          "application/json",
+                          JSON.stringify({
+                            path: file.id,
+                            name: file.name,
+                            type: "file",
+                          })
+                        );
                       }}
                       className={`group rounded-xl border overflow-hidden flex flex-col justify-between transition ${
                         isSelected
-                          ? "bg-indigo-950/40 border-indigo-500/80 shadow-lg"
-                          : "bg-[#0A0A0A] hover:bg-[#141414] border-[#222222] hover:border-slate-700"
+                          ? "bg-indigo-500/10 border-indigo-500/70"
+                          : "bg-[#13161B] hover:bg-[#191D24] border-[#252A33]"
                       }`}
                     >
-                      {/* Media Card Thumbnail / Banner */}
-                      <div className="relative aspect-video bg-black/60 overflow-hidden flex items-center justify-center border-b border-[#222222]">
+                      {/* Thumbnail Container */}
+                      <div
+                        onClick={() => setPreviewMedia(file)}
+                        className="relative aspect-video bg-[#090B0E] overflow-hidden flex items-center justify-center border-b border-[#252A33] cursor-pointer"
+                      >
                         {file.backdropUrl || file.posterUrl ? (
                           <img
                             src={file.backdropUrl || file.posterUrl}
@@ -1637,19 +1897,19 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                             referrerPolicy="no-referrer"
                           />
                         ) : (
-                          <div className="flex flex-col items-center justify-center text-slate-700 space-y-1">
+                          <div className="flex flex-col items-center justify-center text-slate-600 gap-1">
                             <Video className="w-8 h-8" />
-                            <span className="text-[9px] font-mono uppercase">{file.ext || ".mp4"}</span>
+                            <span className="text-[10px] font-mono uppercase">{file.ext || ".mp4"}</span>
                           </div>
                         )}
 
-                        {/* Top Badges */}
-                        <div className="absolute top-2 left-2 flex items-center space-x-1">
-                          <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-black/80 text-white backdrop-blur-sm border border-white/10 uppercase">
+                        {/* Top-Left Metadata Tags */}
+                        <div className="absolute top-2 left-2 z-20 flex items-center gap-1">
+                          <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-black/80 text-slate-100 border border-white/10 uppercase">
                             {file.type || "Filme"}
                           </span>
                           {file.ratingTag && (
-                            <span className="text-[9px] font-mono font-black px-1.5 py-0.5 rounded bg-amber-500 text-black">
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-500 text-black">
                               {file.ratingTag}
                             </span>
                           )}
@@ -1658,9 +1918,9 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                               href={file.metadataJsonPath}
                               target="_blank"
                               rel="noopener noreferrer"
-                              title="Metadados .JSON TMDB vinculados (Clique para abrir/baixar)"
+                              title="Metadados .JSON TMDB vinculados"
                               onClick={(e) => e.stopPropagation()}
-                              className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white flex items-center gap-0.5 shadow"
+                              className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white inline-flex items-center gap-0.5"
                             >
                               <FileText className="w-2.5 h-2.5" />
                               <span>.JSON</span>
@@ -1668,78 +1928,87 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                           )}
                         </div>
 
-                        {/* Selection Checkbox */}
-                        <button
-                          onClick={() => handleToggleSelect(file.id)}
-                          className="absolute top-2 right-2 p-1 rounded bg-black/60 backdrop-blur-sm text-slate-300 hover:text-indigo-400"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4 text-indigo-400" />
-                          ) : (
-                            <Square className="w-4 h-4" />
-                          )}
-                        </button>
+                        {/* Top-Right Working Checkbox (z-20 + stopPropagation so preview overlay never steals clicks) */}
+                        <div className="absolute top-2 right-2 z-20">
+                          <CheckboxControl
+                            checked={isSelected}
+                            label={`Selecionar ${file.name}`}
+                            onToggle={(e) => handleToggleSelect(file.id, e, true)}
+                          />
+                        </div>
 
-                        {/* Duration Pill */}
-                        <div className="absolute bottom-2 right-2 bg-black/80 backdrop-blur-sm px-2 py-0.5 rounded text-[10px] font-mono text-slate-200 border border-white/10 flex items-center space-x-1">
+                        {/* Bottom-Right Duration */}
+                        <div className="absolute bottom-2 right-2 z-20 bg-black/80 px-2 py-0.5 rounded text-[11px] font-mono text-slate-100 border border-white/10 inline-flex items-center gap-1 tabular-nums">
                           <Clock className="w-3 h-3 text-slate-400" />
                           <span>{formatShortDuration(file.duration)}</span>
                           {file.durationNeedsAttention && (
-                            <span title="Duração precisa de verificação" className="text-amber-400 font-bold ml-1">
-                              ⚠️
-                            </span>
+                            <AlertTriangle
+                              className="w-3 h-3 text-amber-400 ml-0.5"
+                              aria-label="Duração precisa de verificação"
+                            />
                           )}
                         </div>
 
-                        {/* Quick Play Hover Overlay */}
-                        <div
-                          onClick={() => setPreviewMedia(file)}
-                          className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition flex items-center justify-center cursor-pointer"
-                        >
-                          <div className="w-10 h-10 rounded-full bg-indigo-600 text-white flex items-center justify-center shadow-lg transform group-hover:scale-110 transition">
+                        {/* Non-Blocking Center Play Hover Overlay */}
+                        <div className="absolute inset-0 z-10 bg-black/45 opacity-0 group-hover:opacity-100 transition flex items-center justify-center pointer-events-none">
+                          <div className="w-10 h-10 rounded-full bg-indigo-600 text-white flex items-center justify-center shadow-lg transform group-hover:scale-105 transition">
                             <Play className="w-5 h-5 ml-0.5" />
                           </div>
                         </div>
                       </div>
 
-                      {/* Content Info */}
-                      <div className="p-3 flex flex-col justify-between flex-1">
+                      {/* Card Body */}
+                      <div className="p-3 flex flex-col justify-between flex-1 gap-2">
                         <div>
-                          <h4 className="text-xs font-bold text-slate-200 truncate group-hover:text-indigo-300 transition" title={file.name}>
+                          <h4
+                            onClick={() => setPreviewMedia(file)}
+                            className="text-xs font-semibold text-slate-100 truncate hover:text-indigo-300 transition cursor-pointer"
+                            title={file.name}
+                          >
                             {file.name}
                           </h4>
                           {file.description && (
-                            <p className="text-[10px] text-slate-500 line-clamp-2 mt-1 leading-relaxed">
+                            <p className="text-[11px] text-slate-400 line-clamp-2 mt-1 leading-relaxed">
                               {file.description}
                             </p>
                           )}
                         </div>
 
-                        {/* Card Action Buttons */}
-                        <div className="mt-3 pt-2.5 border-t border-[#1F1F1F] flex items-center justify-between">
-                          <span className="text-[9px] font-mono text-slate-500 truncate max-w-[90px]">
+                        <div className="pt-2 border-t border-[#252A33]/70 flex items-center justify-between">
+                          <span className="text-[11px] font-mono text-slate-500 truncate max-w-[90px]">
                             {file.ext || ".mp4"}
                           </span>
 
-                          <div className="flex items-center space-x-1">
+                          <div className="flex items-center gap-1">
                             <button
+                              type="button"
+                              onClick={() => handleBulkAddToPlaylist([file.id])}
+                              title="Adicionar à grade"
+                              className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-emerald-400 rounded cursor-pointer"
+                            >
+                              <ListPlus className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleStartEditMedia(file)}
-                              title="Editar Metadados & Cortes"
-                              className="p-1 hover:bg-[#222222] text-slate-400 hover:text-white rounded"
+                              title="Editar metadados e cortes"
+                              className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
                             >
                               <Edit className="w-3.5 h-3.5" />
                             </button>
                             <button
+                              type="button"
                               onClick={() => handleOpenMoveModal([{ path: file.id, name: file.name }])}
-                              title="Mover Arquivo"
-                              className="p-1 hover:bg-[#222222] text-slate-400 hover:text-indigo-400 rounded"
+                              title="Mover arquivo"
+                              className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-400 rounded cursor-pointer"
                             >
                               <Move className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => handleDeleteItem({ name: file.name, path: file.id, isFolder: false })}
-                              title="Excluir Mídia"
-                              className="p-1 hover:bg-rose-950 text-slate-500 hover:text-rose-400 rounded"
+                              type="button"
+                              onClick={() => requestDeleteItem({ name: file.name, path: file.id, isFolder: false })}
+                              title="Excluir mídia"
+                              className="p-1 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -1752,20 +2021,23 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
               </div>
             ) : (
               /* LIST / TABLE VIEW */
-              <div className="bg-[#0A0A0A] border border-[#222222] rounded-xl overflow-hidden divide-y divide-[#1A1A1A]">
-                <div className="grid grid-cols-12 px-4 py-2.5 bg-[#141414] text-[10px] font-mono text-slate-400 uppercase font-bold">
+              <div className="bg-[#13161B] border border-[#252A33] rounded-xl overflow-hidden divide-y divide-[#252A33]">
+                <div className="grid grid-cols-12 px-4 py-2.5 bg-[#0D0F13] text-[11px] font-semibold text-slate-400 uppercase tracking-wider items-center">
                   <div className="col-span-1 flex items-center">
-                    <button onClick={handleSelectAllInView} className="text-slate-500 hover:text-white">
-                      <Square className="w-3.5 h-3.5" />
-                    </button>
+                    <CheckboxControl
+                      checked={allFilesSelected}
+                      indeterminate={someFilesSelected}
+                      label="Selecionar todas as mídias visíveis"
+                      onToggle={() => handleToggleSelectAllFiles()}
+                    />
                   </div>
                   <div className="col-span-6">Título da Mídia</div>
                   <div className="col-span-2">Categoria</div>
-                  <div className="col-span-2 text-right">Duração</div>
-                  <div className="col-span-1 text-center">Ações</div>
+                  <div className="col-span-1 text-right">Duração</div>
+                  <div className="col-span-2 text-right">Ações</div>
                 </div>
 
-                {filteredFiles.map(file => {
+                {filteredFiles.map((file) => {
                   const isSelected = selectedPaths.includes(file.id);
 
                   return (
@@ -1773,37 +2045,33 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                       key={file.id}
                       draggable
                       onDragStart={(e) => {
-                        e.dataTransfer.setData("application/json", JSON.stringify({
-                          path: file.id,
-                          name: file.name,
-                          type: "file"
-                        }));
+                        e.dataTransfer.setData(
+                          "application/json",
+                          JSON.stringify({
+                            path: file.id,
+                            name: file.name,
+                            type: "file",
+                          })
+                        );
                       }}
-                      className={`grid grid-cols-12 px-4 py-2.5 items-center text-xs font-mono transition ${
-                        isSelected
-                          ? "bg-indigo-950/40 text-indigo-200"
-                          : "hover:bg-[#141414] text-slate-300"
+                      className={`grid grid-cols-12 px-4 py-2.5 items-center text-xs transition ${
+                        isSelected ? "bg-indigo-500/10 text-indigo-100" : "hover:bg-[#191D24] text-slate-200"
                       }`}
                     >
                       <div className="col-span-1 flex items-center">
-                        <button
-                          onClick={() => handleToggleSelect(file.id)}
-                          className="text-slate-600 hover:text-indigo-400"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4 text-indigo-400" />
-                          ) : (
-                            <Square className="w-4 h-4" />
-                          )}
-                        </button>
+                        <CheckboxControl
+                          checked={isSelected}
+                          label={`Selecionar ${file.name}`}
+                          onToggle={(e) => handleToggleSelect(file.id, e, true)}
+                        />
                       </div>
 
                       <div
                         onClick={() => setPreviewMedia(file)}
-                        className="col-span-6 flex items-center space-x-2.5 truncate cursor-pointer pr-2"
+                        className="col-span-6 flex items-center gap-2.5 truncate cursor-pointer pr-3"
                       >
                         <Video className="w-4 h-4 text-indigo-400 shrink-0" />
-                        <span className="font-bold truncate text-slate-200 hover:text-indigo-300 transition">
+                        <span className="font-medium truncate hover:text-indigo-300 transition">
                           {file.name}
                         </span>
                         {file.metadataJsonPath && (
@@ -1813,46 +2081,56 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                             rel="noopener noreferrer"
                             title="Arquivo de metadados .JSON TMDB"
                             onClick={(e) => e.stopPropagation()}
-                            className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white flex items-center gap-0.5 shrink-0 ml-1.5"
+                            className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white inline-flex items-center gap-0.5 shrink-0"
                           >
                             <FileText className="w-2.5 h-2.5" />
                             <span>.JSON</span>
                           </a>
                         )}
                         {file.durationNeedsAttention && (
-                          <span title="Duração precisa de atenção" className="text-amber-400 text-[10px]">
-                            ⚠️
-                          </span>
+                          <AlertTriangle
+                            className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                            aria-label="Duração precisa de atenção"
+                          />
                         )}
                       </div>
 
-                      <div className="col-span-2 text-[10px] uppercase font-bold text-slate-400">
-                        {file.type || "Filme"}
-                      </div>
+                      <div className="col-span-2 text-xs text-slate-400">{file.type || "Filme"}</div>
 
-                      <div className="col-span-2 text-right text-slate-300 font-bold">
+                      <div className="col-span-1 text-right font-mono text-slate-300 tabular-nums">
                         {formatShortDuration(file.duration)}
                       </div>
 
-                      <div className="col-span-1 flex items-center justify-center space-x-1">
+                      <div className="col-span-2 flex items-center justify-end gap-1">
                         <button
+                          type="button"
+                          onClick={() => handleBulkAddToPlaylist([file.id])}
+                          title="Adicionar à grade"
+                          className="p-1.5 hover:bg-[#252A33] text-slate-400 hover:text-emerald-400 rounded cursor-pointer"
+                        >
+                          <ListPlus className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => handleStartEditMedia(file)}
                           title="Editar"
-                          className="p-1 hover:bg-[#222222] text-slate-400 hover:text-white rounded"
+                          className="p-1.5 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
                         >
                           <Edit className="w-3.5 h-3.5" />
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleOpenMoveModal([{ path: file.id, name: file.name }])}
                           title="Mover"
-                          className="p-1 hover:bg-[#222222] text-slate-400 hover:text-indigo-400 rounded"
+                          className="p-1.5 hover:bg-[#252A33] text-slate-400 hover:text-indigo-400 rounded cursor-pointer"
                         >
                           <Move className="w-3.5 h-3.5" />
                         </button>
                         <button
-                          onClick={() => handleDeleteItem({ name: file.name, path: file.id, isFolder: false })}
+                          type="button"
+                          onClick={() => requestDeleteItem({ name: file.name, path: file.id, isFolder: false })}
                           title="Excluir"
-                          className="p-1 hover:bg-rose-950 text-slate-500 hover:text-rose-400 rounded"
+                          className="p-1.5 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1863,62 +2141,99 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
               </div>
             )}
           </div>
-        </div>
+        </section>
       </div>
 
       {/* ========================================================= */}
-      {/* MODAL: CRIAR NOVA PASTA / SUBPASTA                        */}
+      {/* MODAL: CONFIRMAÇÃO DE EXCLUSÃO                            */}
+      {/* ========================================================= */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-sm font-semibold text-white">{confirmDialog.title}</h4>
+                <p className="text-xs text-slate-400 leading-relaxed">{confirmDialog.description}</p>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#252A33]">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                disabled={actionLoading}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-[#191D24] cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDialog.onConfirm()}
+                disabled={actionLoading}
+                className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer disabled:opacity-50"
+              >
+                {actionLoading ? "Processando..." : confirmDialog.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* MODAL: CRIAR NOVA SUBPASTA                                */}
       {/* ========================================================= */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="bg-[#141414] border border-[#2B2B2B] rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#222222] pb-3">
-              <div className="flex items-center space-x-2">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-[#252A33] pb-3">
+              <div className="flex items-center gap-2">
                 <FolderPlus className="w-5 h-5 text-indigo-400" />
-                <h4 className="text-sm font-bold text-white font-mono uppercase tracking-wider">
-                  Criar Nova Subpasta
-                </h4>
+                <h4 className="text-sm font-semibold text-white">Criar Nova Subpasta</h4>
               </div>
               <button
+                type="button"
                 onClick={() => setShowCreateModal(false)}
-                className="text-slate-500 hover:text-slate-200"
+                className="text-slate-500 hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="text-xs font-mono text-slate-400 bg-[#0A0A0A] p-2.5 rounded-lg border border-[#222222]">
-              Pasta Pai: <strong className="text-indigo-300">{createParentPath}</strong>
+            <div className="text-xs font-mono text-slate-400 bg-[#0D0F13] p-2.5 rounded-lg border border-[#252A33]">
+              Pasta pai: <strong className="text-indigo-300">{createParentPath}</strong>
             </div>
 
             <form onSubmit={handleCreateFolderSubmit} className="space-y-4">
               <div>
-                <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1.5">
-                  Nome da Nova Subpasta
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Nome da Subpasta
                 </label>
                 <input
                   type="text"
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
-                  placeholder="Ex: Temporada 01, Ação, Extras, 2024..."
-                  className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none font-mono"
+                  placeholder="Ex: Temporada 01, Filmes Ação..."
+                  className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none"
                   required
                   autoFocus
                 />
               </div>
 
-              <div className="flex justify-end space-x-2 pt-2">
+              <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
-                  className="bg-transparent hover:bg-slate-800 text-slate-400 px-4 py-2 rounded-lg text-xs font-semibold"
+                  className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={actionLoading}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-4 py-2 rounded-lg text-xs transition"
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                 >
                   {actionLoading ? "Criando..." : "Criar Subpasta"}
                 </button>
@@ -1929,49 +2244,48 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       )}
 
       {/* ========================================================= */}
-      {/* MODAL: MOVER ITENS (FOLDER TREE PICKER)                  */}
+      {/* MODAL: MOVER ITENS                                        */}
       {/* ========================================================= */}
       {showMoveModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="bg-[#141414] border border-[#2B2B2B] rounded-2xl p-6 w-full max-w-lg shadow-2xl space-y-4 flex flex-col max-h-[85vh]">
-            <div className="flex items-center justify-between border-b border-[#222222] pb-3 shrink-0">
-              <div className="flex items-center space-x-2">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-lg shadow-2xl space-y-4 flex flex-col max-h-[85vh]">
+            <div className="flex items-center justify-between border-b border-[#252A33] pb-3 shrink-0">
+              <div className="flex items-center gap-2">
                 <Move className="w-5 h-5 text-indigo-400" />
-                <h4 className="text-sm font-bold text-white font-mono uppercase tracking-wider">
-                  Mover {movingTargets.length} Item(ns)
+                <h4 className="text-sm font-semibold text-white">
+                  Mover {movingTargets.length} item(ns)
                 </h4>
               </div>
               <button
+                type="button"
                 onClick={() => setShowMoveModal(false)}
-                className="text-slate-500 hover:text-slate-200"
+                className="text-slate-500 hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <p className="text-xs text-slate-400 font-mono shrink-0">
-              Selecione o diretório ou subpasta de destino na árvore abaixo:
+            <p className="text-xs text-slate-400 shrink-0">
+              Selecione a pasta de destino na árvore abaixo:
             </p>
 
-            <div className="flex-1 overflow-y-auto custom-scrollbar bg-[#0A0A0A] p-3 rounded-xl border border-[#222222] min-h-[260px]">
+            <div className="flex-1 overflow-y-auto bg-[#0D0F13] p-3 rounded-xl border border-[#252A33] min-h-[260px]">
               {folderTree ? (
                 renderTreePicker(folderTree)
               ) : (
-                <div className="p-4 text-center text-xs text-slate-500 font-mono">
-                  Carregando árvore...
-                </div>
+                <div className="p-4 text-center text-xs text-slate-500">Carregando árvore...</div>
               )}
             </div>
 
-            <div className="bg-indigo-950/40 border border-indigo-900/60 p-2.5 rounded-lg text-xs font-mono text-indigo-300 shrink-0">
-              Destino selecionado: <strong>{selectedDestinationPath}</strong>
+            <div className="bg-indigo-500/10 border border-indigo-500/30 p-2.5 rounded-lg text-xs font-mono text-indigo-200 shrink-0">
+              Destino: <strong>{selectedDestinationPath}</strong>
             </div>
 
-            <div className="flex justify-end space-x-2 pt-2 border-t border-[#222222] shrink-0">
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#252A33] shrink-0">
               <button
                 type="button"
                 onClick={() => setShowMoveModal(false)}
-                className="bg-transparent hover:bg-slate-800 text-slate-400 px-4 py-2 rounded-lg text-xs font-semibold"
+                className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
               >
                 Cancelar
               </button>
@@ -1979,7 +2293,7 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                 type="button"
                 onClick={handleExecuteMove}
                 disabled={actionLoading}
-                className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-5 py-2 rounded-lg text-xs transition"
+                className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-5 py-2 rounded-lg text-xs transition cursor-pointer"
               >
                 {actionLoading ? "Movendo..." : `Mover para "${selectedDestinationPath}"`}
               </button>
@@ -1989,38 +2303,36 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       )}
 
       {/* ========================================================= */}
-      {/* MODAL: RENOMEAR                                          */}
+      {/* MODAL: RENOMEAR                                           */}
       {/* ========================================================= */}
       {renamingItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="bg-[#141414] border border-[#2B2B2B] rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
-            <h4 className="text-sm font-bold text-white font-mono uppercase tracking-wider">
-              Renomear Item
-            </h4>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <h4 className="text-sm font-semibold text-white">Renomear Item</h4>
             <form onSubmit={handleRenameSubmit} className="space-y-4">
               <input
                 type="text"
                 value={renameNewName}
                 onChange={(e) => setRenameNewName(e.target.value)}
                 placeholder="Novo nome"
-                className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none font-mono"
+                className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none"
                 required
                 autoFocus
               />
-              <div className="flex justify-end space-x-2">
+              <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setRenamingItem(null)}
-                  className="bg-transparent hover:bg-slate-800 text-slate-400 px-4 py-2 rounded-lg text-xs font-semibold"
+                  className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={actionLoading}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-4 py-2 rounded-lg text-xs transition"
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                 >
-                  {actionLoading ? "Renomeando..." : "Salvar"}
+                  {actionLoading ? "Salvando..." : "Salvar"}
                 </button>
               </div>
             </form>
@@ -2029,27 +2341,26 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       )}
 
       {/* ========================================================= */}
-      {/* MODAL: PREVIEW DE VÍDEO (PLAYER HTML5)                    */}
+      {/* MODAL: PREVIEW DE VÍDEO                                   */}
       {/* ========================================================= */}
       {previewMedia && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4 animate-in fade-in">
-          <div className="bg-[#141414] border border-[#2B2B2B] rounded-2xl p-5 w-full max-w-3xl shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#222222] pb-3">
-              <div className="flex items-center space-x-2.5 truncate">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-5 w-full max-w-3xl shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-[#252A33] pb-3">
+              <div className="flex items-center gap-2.5 truncate">
                 <Video className="w-5 h-5 text-indigo-400 shrink-0" />
-                <h4 className="text-sm font-bold text-white truncate font-mono">
-                  {previewMedia.name}
-                </h4>
+                <h4 className="text-sm font-semibold text-white truncate">{previewMedia.name}</h4>
               </div>
               <button
+                type="button"
                 onClick={() => setPreviewMedia(null)}
-                className="text-slate-500 hover:text-white p-1 rounded-lg"
+                className="text-slate-500 hover:text-white p-1 rounded-lg cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="relative aspect-video bg-black rounded-xl overflow-hidden border border-[#222222]">
+            <div className="relative aspect-video bg-black rounded-lg overflow-hidden border border-[#252A33]">
               <video
                 src={previewMedia.originalUrl || `/api/media/stream-local?path=${encodeURIComponent(previewMedia.path)}`}
                 controls
@@ -2058,19 +2369,37 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
               />
             </div>
 
-            <div className="flex items-center justify-between text-xs font-mono text-slate-400">
-              <span>Duração: <strong className="text-slate-200">{formatDuration(previewMedia.duration)}</strong></span>
-              <span>Categoria: <strong className="text-indigo-400">{previewMedia.type || "Filme"}</strong></span>
-              <button
-                onClick={() => {
-                  const itemToEdit = previewMedia;
-                  setPreviewMedia(null);
-                  handleStartEditMedia(itemToEdit);
-                }}
-                className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-3 py-1.5 rounded-lg text-xs transition"
-              >
-                Editar Metadados & Cortes
-              </button>
+            <div className="flex items-center justify-between text-xs text-slate-400 flex-wrap gap-2">
+              <div className="flex items-center gap-3 font-mono tabular-nums">
+                <span>
+                  Duração: <strong className="text-slate-200">{formatDuration(previewMedia.duration)}</strong>
+                </span>
+                <span>·</span>
+                <span>
+                  Categoria: <strong className="text-indigo-300">{previewMedia.type || "Filme"}</strong>
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleBulkAddToPlaylist([previewMedia.id])}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <ListPlus className="w-3.5 h-3.5" />
+                  <span>Adicionar à Grade</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const itemToEdit = previewMedia;
+                    setPreviewMedia(null);
+                    void handleStartEditMedia(itemToEdit);
+                  }}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs transition cursor-pointer"
+                >
+                  Editar Metadados & Cortes
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -2080,61 +2409,66 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
       {/* MODAL: VINCULAR VÍDEO / LINK MANUAL                       */}
       {/* ========================================================= */}
       {showManualModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="bg-[#141414] border border-[#2B2B2B] rounded-2xl p-6 w-full max-w-lg shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#222222] pb-3">
-              <h4 className="text-sm font-bold text-white font-mono uppercase tracking-wider flex items-center gap-2">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-lg shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-[#252A33] pb-3">
+              <h4 className="text-sm font-semibold text-white flex items-center gap-2">
                 <LinkIcon className="w-4 h-4 text-sky-400" />
                 <span>Vincular Caminho de Disco / Link</span>
               </h4>
-              <button onClick={() => setShowManualModal(false)} className="text-slate-500 hover:text-white">
+              <button
+                type="button"
+                onClick={() => setShowManualModal(false)}
+                className="text-slate-500 hover:text-white cursor-pointer"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="bg-sky-950/30 border border-sky-800/40 p-3 rounded-xl text-xs text-sky-300 font-mono leading-relaxed">
-              💡 <strong>Zero Cópia de Arquivo:</strong> Cole o caminho absoluto do vídeo no computador (ex: <code>C:\Videos\Filmes\filme.mp4</code> ou <code>/var/media/video.mkv</code>) ou uma URL HTTP/M3U8. Ele será transmitido sem duplicar armazenamento!
+            <div className="bg-[#0D0F13] border border-[#252A33] p-3 rounded-lg text-xs text-slate-300 leading-relaxed">
+              Cole o caminho absoluto no disco (ex:{" "}
+              <code className="font-mono text-sky-300">/var/media/video.mp4</code>) ou URL direta HTTP/M3U8 sem duplicar arquivos.
             </div>
 
             {manualError && (
-              <div className="bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs p-3 rounded-lg font-mono">
+              <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs p-3 rounded-lg">
                 {manualError}
               </div>
             )}
 
-            <form onSubmit={handleAddManualLink} className="space-y-4 font-mono text-xs">
+            <form onSubmit={handleAddManualLink} className="space-y-4 text-xs">
               <div>
-                <label className="block text-[10px] text-slate-400 uppercase tracking-wider mb-1">Título do Vídeo</label>
+                <label className="block text-slate-300 font-medium mb-1">Título do Vídeo</label>
                 <input
                   type="text"
                   value={manualTitle}
                   onChange={(e) => setManualTitle(e.target.value)}
-                  placeholder="Ex: Matrix Resurrections, Episódio 01, etc."
-                  className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-sky-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
+                  placeholder="Ex: Episódio 01, Documentário..."
+                  className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
                   required
                   autoFocus
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] text-slate-400 uppercase tracking-wider mb-1">Caminho de Disco ou URL Direta</label>
+                <label className="block text-slate-300 font-medium mb-1">Caminho de Disco ou URL Direta</label>
                 <input
                   type="text"
                   value={manualUrl}
                   onChange={(e) => setManualUrl(e.target.value)}
-                  placeholder="Ex: C:\Filmes\Matrix.mp4 OU https://site.com/video.mp4"
-                  className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-sky-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
+                  placeholder="Ex: /var/media/video.mp4 ou https://servidor/video.mp4"
+                  className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white font-mono focus:outline-none"
                   required
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[10px] text-slate-400 uppercase tracking-wider mb-1">Categoria</label>
+                  <label className="block text-slate-300 font-medium mb-1">Categoria</label>
                   <select
                     value={manualType}
                     onChange={(e) => setManualType(e.target.value)}
-                    className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-sky-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
+                    className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
                   >
                     <option value="Filme">Filme</option>
                     <option value="Série">Série</option>
@@ -2146,30 +2480,30 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                 </div>
 
                 <div>
-                  <label className="block text-[10px] text-slate-400 uppercase tracking-wider mb-1">Duração Estimada</label>
+                  <label className="block text-slate-300 font-medium mb-1">Duração Estimada</label>
                   <input
                     type="text"
                     value={manualDurationInput}
                     onChange={(e) => setManualDurationInput(e.target.value)}
                     placeholder="Ex: 10:00 ou 600"
-                    className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-sky-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
+                    className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white font-mono focus:outline-none"
                     required
                   />
                 </div>
               </div>
 
-              <div className="flex justify-end space-x-2 pt-2 border-t border-[#222222]">
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#252A33]">
                 <button
                   type="button"
                   onClick={() => setShowManualModal(false)}
-                  className="bg-transparent hover:bg-slate-800 text-slate-400 px-4 py-2 rounded-lg text-xs"
+                  className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={addingManualLink}
-                  className="bg-sky-600 hover:bg-sky-500 text-white font-bold px-4 py-2 rounded-lg text-xs transition"
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                 >
                   {addingManualLink ? "Registrando..." : "Adicionar à Pasta"}
                 </button>
@@ -2193,44 +2527,44 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
 
       {/* INLINE MEDIA EDITOR */}
       {editingMedia && (
-        <div className="mt-8 border-t border-[#222222] pt-8 animate-fadeIn w-full" id="editing-media-section">
-          <div className="bg-[#141414] border border-[#222222] rounded-2xl w-full shadow-2xl relative overflow-hidden flex flex-col">
-            <div className="flex items-center justify-between border-b border-[#222222] px-6 py-4 bg-[#0A0A0A]">
-              <div className="flex items-center space-x-2.5">
-                <Video className="w-5 h-5 text-indigo-400 animate-pulse" />
-                <h4 className="text-sm font-bold text-slate-100 uppercase tracking-widest font-mono">
+        <div className="mt-4 border-t border-[#252A33] pt-6 w-full" id="editing-media-section">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl w-full overflow-hidden flex flex-col">
+            <div className="flex items-center justify-between border-b border-[#252A33] px-5 py-3.5 bg-[#0D0F13]">
+              <div className="flex items-center gap-2.5">
+                <Video className="w-4 h-4 text-indigo-400" />
+                <h4 className="text-sm font-semibold text-slate-100">
                   Editor de Propriedades da Mídia
                 </h4>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingMedia(null)}
-                className="text-slate-400 hover:text-white transition p-1.5 bg-[#1A1A1A] hover:bg-[#222222] rounded-full"
+                className="text-slate-400 hover:text-white transition p-1.5 hover:bg-[#191D24] rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 space-y-6">
+            <div className="p-5 space-y-5">
               {isEditingBreaks ? (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between bg-[#0A0A0A] p-3 rounded-lg border border-[#222222]">
-                    <span className="text-xs font-mono text-slate-400 uppercase tracking-wider">
-                      Definindo intervalos comerciais para: <strong className="text-emerald-400">{editingMedia.title}</strong>
+                  <div className="flex items-center justify-between bg-[#0D0F13] p-3 rounded-lg border border-[#252A33]">
+                    <span className="text-xs text-slate-300">
+                      Intervalos comerciais de: <strong className="text-emerald-400">{editingMedia.title}</strong>
                     </span>
                     <button
                       type="button"
                       onClick={() => setIsEditingBreaks(false)}
-                      className="text-xs bg-[#1A1A1A] hover:bg-[#222222] text-slate-200 px-3 py-1 rounded font-semibold transition border border-[#333333]"
+                      className="text-xs bg-[#191D24] hover:bg-[#252A33] text-slate-200 px-3 py-1.5 rounded-lg font-medium transition border border-[#252A33] cursor-pointer"
                     >
-                      Voltar ao Form
+                      Voltar ao Formulário
                     </button>
                   </div>
-                  <div className="bg-[#0A0A0A] p-4 rounded-xl border border-[#222222]">
+                  <div className="bg-[#0D0F13] p-4 rounded-xl border border-[#252A33]">
                     <VideoBreaksEditor
                       content={editingMedia}
                       onRefresh={async () => {
-                        const res = await fetch(`/api/contents`);
+                        const res = await fetch("/api/contents");
                         const contents = await res.json();
                         const updated = contents.find((c: any) => c.id === editingMedia.id);
                         if (updated) setEditingMedia(updated);
@@ -2243,8 +2577,8 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                 <form onSubmit={handleSaveMediaDetails} className="space-y-5">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="md:col-span-2">
-                      <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1.5 flex justify-between items-center">
-                        <span>Título da Mídia</span>
+                      <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                        Título da Mídia
                       </label>
                       <div className="flex gap-2">
                         <input
@@ -2252,14 +2586,14 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                           value={editingMediaForm.title}
                           onChange={(e) => setEditingMediaForm({ ...editingMediaForm, title: e.target.value })}
                           placeholder="Digite o título da mídia"
-                          className="flex-1 bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                          className="flex-1 bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                           required
                         />
                         <button
                           type="button"
                           onClick={handleSearchTmdbForMedia}
                           disabled={searchingTmdb}
-                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-800 text-white font-mono text-[10px] uppercase font-bold rounded-lg transition flex items-center gap-1.5"
+                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           {searchingTmdb ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
                           <span>Buscar TMDB</span>
@@ -2267,18 +2601,20 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                       </div>
 
                       {tmdbSearchResults.length > 0 && (
-                        <div className="mt-3 bg-slate-950 border border-slate-800 rounded-xl overflow-hidden shadow-xl max-h-60 overflow-y-auto divide-y divide-slate-900">
+                        <div className="mt-3 bg-[#0D0F13] border border-[#252A33] rounded-xl overflow-hidden max-h-60 overflow-y-auto divide-y divide-[#252A33]">
                           {tmdbSearchResults.map((result) => (
                             <div
                               key={result.id}
-                              className="p-2.5 flex items-start gap-3 hover:bg-slate-900/40 transition cursor-pointer"
+                              className="p-2.5 flex items-start justify-between gap-3 hover:bg-[#191D24] transition cursor-pointer"
                               onClick={() => handleSelectTmdbResult(result)}
                             >
                               <div className="flex-1 min-w-0">
-                                <h6 className="text-xs font-bold text-slate-200">{result.title}</h6>
-                                <p className="text-[10px] font-mono text-slate-500">{result.year} • Avaliação: {result.rating}/10</p>
+                                <h6 className="text-xs font-semibold text-slate-100">{result.title}</h6>
+                                <p className="text-[11px] font-mono text-slate-400">
+                                  {result.year} · Nota {result.rating}/10
+                                </p>
                               </div>
-                              <span className="text-[10px] font-mono text-indigo-400">Selecionar</span>
+                              <span className="text-xs text-indigo-400 font-medium">Aplicar</span>
                             </div>
                           ))}
                         </div>
@@ -2286,11 +2622,11 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                     </div>
 
                     <div>
-                      <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1.5">Categoria / Tipo</label>
+                      <label className="block text-xs font-medium text-slate-300 mb-1.5">Categoria / Tipo</label>
                       <select
                         value={editingMediaForm.type}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, type: e.target.value })}
-                        className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                       >
                         <option value="Filme">Filme</option>
                         <option value="Série">Série</option>
@@ -2302,11 +2638,13 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                     </div>
 
                     <div>
-                      <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1.5">Classificação Indicativa</label>
+                      <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                        Classificação Indicativa
+                      </label>
                       <select
                         value={editingMediaForm.ratingTag}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, ratingTag: e.target.value })}
-                        className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                       >
                         <option value="">Livre para todos (L)</option>
                         <option value="10">10 Anos</option>
@@ -2318,71 +2656,173 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
                     </div>
 
                     <div className="md:col-span-2">
-                      <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1.5">Caminho / URL de Vídeo</label>
+                      <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                        Caminho / URL de Vídeo
+                      </label>
                       <input
                         type="text"
                         value={editingMediaForm.url}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, url: e.target.value })}
-                        className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono"
+                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono"
                         required
                       />
                     </div>
 
                     <div>
-                      <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1.5">Duração (Segundos)</label>
+                      <label className="block text-xs font-medium text-slate-300 mb-1.5">Duração (Segundos)</label>
                       <input
                         type="number"
                         value={editingMediaForm.duration}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, duration: Number(e.target.value) })}
-                        className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono"
+                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono tabular-nums"
                         required
                       />
                     </div>
 
                     <div>
-                      <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-1.5">Poster / Backdrop URL</label>
+                      <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                        Poster / Backdrop URL
+                      </label>
                       <input
                         type="text"
                         value={editingMediaForm.backdropUrl}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, backdropUrl: e.target.value })}
                         placeholder="https://..."
-                        className="w-full bg-[#0A0A0A] border border-[#333333] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                       />
                     </div>
                   </div>
 
-                  {/* Cuts / Breaks button */}
-                  <div className="bg-[#0A0A0A] p-4 rounded-xl border border-[#222222] flex items-center justify-between">
+                  <div className="bg-[#0D0F13] p-4 rounded-xl border border-[#252A33] space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h5 className="text-xs font-semibold text-white flex items-center gap-1.5">
+                          <Subtitles className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Legendas (Músicas/Forçadas na Tela + CC no .m3u8)</span>
+                        </h5>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Forçadas/Músicas são gravadas na imagem; legendas CC são desativadas da tela e embutidas no .m3u8.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleInspectMediaSubtitles()}
+                        disabled={inspectingSubs}
+                        className="px-3 py-1.5 rounded-lg bg-[#191D24] hover:bg-[#252A33] border border-[#252A33] text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {inspectingSubs ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5 text-emerald-400" />}
+                        <span>{inspectingSubs ? "Analisando..." : "Detectar Faixas"}</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Modo nesta mídia</label>
+                        <select
+                          value={editingMediaForm.subtitleMode}
+                          onChange={(e) =>
+                            setEditingMediaForm({
+                              ...editingMediaForm,
+                              subtitleMode: e.target.value as any,
+                            })
+                          }
+                          className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-1.5 px-2.5 text-xs text-white focus:outline-none"
+                        >
+                          <option value="auto">Automático (padrão do canal)</option>
+                          <option value="burn_forced">Queimar Forçadas/Músicas + CC no .m3u8</option>
+                          <option value="burn_all">Queimar Tudo (exceto CC) + CC no .m3u8</option>
+                          <option value="cc_only">Somente CC no .m3u8 (não queimar tela)</option>
+                          <option value="off">Desativar legendas</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Arquivo/URL Tela (.ass / .srt opcional)</label>
+                        <input
+                          type="text"
+                          value={editingMediaForm.subtitleUrl}
+                          onChange={(e) => setEditingMediaForm({ ...editingMediaForm, subtitleUrl: e.target.value })}
+                          placeholder="/uploads/musica_forced.ass"
+                          className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-1.5 px-2.5 text-xs text-white font-mono focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Arquivo/URL CC (.srt / .vtt no .m3u8)</label>
+                        <input
+                          type="text"
+                          value={editingMediaForm.subtitleCcUrl}
+                          onChange={(e) => setEditingMediaForm({ ...editingMediaForm, subtitleCcUrl: e.target.value })}
+                          placeholder="/uploads/filme.cc.srt"
+                          className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-1.5 px-2.5 text-xs text-white font-mono focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    {detectedSubTracks !== null && (
+                      <div className="pt-2 border-t border-[#252A33]/70 space-y-1.5">
+                        {detectedSubTracks.length === 0 ? (
+                          <p className="text-[11px] text-slate-500">
+                            Nenhuma faixa de legenda embutida ou arquivo .srt/.ass adjacente detectado nesta mídia.
+                          </p>
+                        ) : (
+                          <div className="flex flex-wrap gap-2">
+                            {detectedSubTracks.map((tr: any) => {
+                              const isBurn = recommendedBurnId === tr.id;
+                              const isCc = recommendedCcId === tr.id;
+                              return (
+                                <span
+                                  key={tr.id}
+                                  className={`px-2 py-1 rounded text-[11px] font-mono border ${
+                                    isBurn
+                                      ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-300"
+                                      : isCc
+                                        ? "bg-indigo-500/10 border-indigo-500/40 text-indigo-300"
+                                        : "bg-[#13161B] border-[#252A33] text-slate-400"
+                                  }`}
+                                >
+                                  {tr.label}
+                                  {isBurn ? " → Tela" : isCc ? " → .m3u8 CC" : ""}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-[#0D0F13] p-4 rounded-xl border border-[#252A33] flex items-center justify-between">
                     <div>
-                      <h5 className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <h5 className="text-xs font-semibold text-white flex items-center gap-1.5">
                         <Scissors className="w-3.5 h-3.5 text-indigo-400" />
                         <span>Intervalos Comerciais & Capítulos</span>
                       </h5>
-                      <p className="text-[10px] text-slate-400 font-mono mt-0.5">
+                      <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
                         {editingMedia.breaks ? editingMedia.breaks.length : 0} intervalo(s) configurado(s).
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => setIsEditingBreaks(true)}
-                      className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-4 py-2 rounded-lg text-xs transition"
+                      className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                     >
                       Abrir Editor de Cortes
                     </button>
                   </div>
 
-                  <div className="flex justify-end space-x-2 pt-4 border-t border-[#222222]">
+                  <div className="flex justify-end gap-2 pt-4 border-t border-[#252A33]">
                     <button
                       type="button"
                       onClick={() => setEditingMedia(null)}
-                      className="bg-transparent hover:bg-slate-800 text-slate-400 px-4 py-2 rounded-lg text-xs"
+                      className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                     >
                       Cancelar
                     </button>
                     <button
                       type="submit"
                       disabled={actionLoading}
-                      className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-5 py-2 rounded-lg text-xs transition"
+                      className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-5 py-2 rounded-lg text-xs transition cursor-pointer"
                     >
                       {actionLoading ? "Salvando..." : "Salvar Alterações"}
                     </button>
@@ -2391,6 +2831,39 @@ export default function FileExplorer({ onRefresh, onLinkSeries, config, initialF
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* IN-APP TOAST FEEDBACK */}
+      {toasts.length > 0 && (
+        <div className="fixed bottom-12 right-4 z-[9990] flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0">
+          {toasts.map((t) => {
+            const Icon =
+              t.type === "error" ? AlertCircle : t.type === "success" ? CheckCircle2 : Info;
+            const iconColor =
+              t.type === "error"
+                ? "text-rose-400"
+                : t.type === "success"
+                  ? "text-emerald-400"
+                  : "text-sky-400";
+            return (
+              <div
+                key={t.id}
+                className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg bg-[#13161B] border border-[#252A33] text-slate-100 shadow-xl"
+              >
+                <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${iconColor}`} />
+                <p className="text-xs leading-snug flex-1">{t.message}</p>
+                <button
+                  type="button"
+                  onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+                  className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                  aria-label="Fechar notificação"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

@@ -17,6 +17,8 @@ import { Content, Asset, PlaylistScheduleItem, NowPlayingState, ContentCategory,
 import { BroadcastEngine } from "./server/encoder/broadcastEngine.js";
 import { ServiceLauncher } from "./server/launcher/serviceLauncher.js";
 import { registerGoogleAdsRoutes } from "./server/ads/googleAdsService.js";
+import { VpsOptimizerService } from "./server/encoder/vpsOptimizer.js";
+import { applyGapFillerToSchedule, registerEpgAndIptvRoutes } from "./server/encoder/epgAndFiller.js";
 import { runFfmpegDetection, probeMediaInfo } from "./src/ffmpegDetector.js";
 import { GoogleGenAI, Type } from "@google/genai";
 
@@ -1585,7 +1587,7 @@ async function startServer() {
   });
   const uploadOverlayMedia = multer({
     storage: overlayMediaStorage,
-    limits: { fileSize: 30 * 1024 * 1024 },
+    limits: { fileSize: 200 * 1024 * 1024 },
     fileFilter: (_req, file, cb) => {
       const ext = path.extname(file.originalname || "").toLowerCase();
       if (!ALLOWED_OVERLAY_EXTS.has(ext)) {
@@ -1596,6 +1598,7 @@ async function startServer() {
     }
   });
 
+  let vpsOptimizerRef: VpsOptimizerService | null = null;
   const broadcastEngine = new BroadcastEngine({
     app,
     db,
@@ -1604,6 +1607,8 @@ async function startServer() {
     uploadsDir: UPLOADS_DIR,
     overlayMediaDir: OVERLAY_MEDIA_DIR,
     injectCachedUrls,
+    getPretranscodedPath: (contentId, sourcePath) =>
+      vpsOptimizerRef ? vpsOptimizerRef.getPretranscodedPath(contentId, sourcePath) : null,
     onProducerEarlyEof: (sourceKey: string) => {
       const state = db.getNowPlaying();
       const cfg = db.getConfig();
@@ -1648,6 +1653,62 @@ async function startServer() {
   });
   onPlayoutTransitionCallback = () => broadcastEngine.notifyPlayoutTransition();
   broadcastEngine.init();
+
+  const resolveProtectedMediaPaths = (): Set<string> => {
+    const protectedSet = new Set<string>();
+    const np = db.getNowPlaying();
+    const candidates = [
+      np.currentContent?.url,
+      np.nextContent?.url,
+      np.currentBreakAsset?.url,
+      ...(np.breakQueue || []).map((b) => b.url),
+    ].filter(Boolean) as string[];
+
+    for (const raw of candidates) {
+      if (raw.includes("/api/media/stream-local?path=")) {
+        try {
+          const parsed = new URL(raw, `http://127.0.0.1:${PORT}`);
+          const p = parsed.searchParams.get("path");
+          if (p) protectedSet.add(path.resolve(p));
+        } catch {}
+      } else if (raw.startsWith("/uploads/")) {
+        protectedSet.add(path.resolve(path.join(DATA_DIR, raw.replace(/^\//, ""))));
+      } else if (!/^https?:\/\//i.test(raw)) {
+        protectedSet.add(path.resolve(raw));
+      }
+    }
+
+    const activeIds = [np.currentContent?.id, np.nextContent?.id, np.currentBreakAsset?.id].filter(Boolean) as string[];
+    if (fs.existsSync(CACHE_DIR)) {
+      try {
+        for (const name of fs.readdirSync(CACHE_DIR)) {
+          const idPart = name.split(".")[0];
+          if (activeIds.includes(idPart)) {
+            protectedSet.add(path.resolve(path.join(CACHE_DIR, name)));
+          }
+        }
+      } catch {}
+    }
+    return protectedSet;
+  };
+
+  vpsOptimizerRef = new VpsOptimizerService({
+    app,
+    db,
+    dataDir: DATA_DIR,
+    cacheDir: CACHE_DIR,
+    subsCacheDir: broadcastEngine.getSubsCacheDir(),
+    hlsDir: broadcastEngine.getHlsDir(),
+    uploadsDir: UPLOADS_DIR,
+    port: PORT,
+    getCurrentGeneration: () => broadcastEngine.getCurrentGeneration(),
+    getProtectedPaths: resolveProtectedMediaPaths,
+    getActiveDownloadIds: () => new Set<string>(Array.from(activeDownloads.keys())),
+  });
+  vpsOptimizerRef.init();
+  process.on("exit", () => vpsOptimizerRef?.shutdown());
+
+  registerEpgAndIptvRoutes(app, db, PORT);
 
   const serviceLauncher = new ServiceLauncher({
     app,
@@ -3585,6 +3646,73 @@ async function startServer() {
     }
   });
 
+  app.post("/api/explorer/bulk-add-to-playlist", (req, res) => {
+    const { targetPaths } = req.body;
+    if (!Array.isArray(targetPaths) || targetPaths.length === 0) {
+      return res.status(400).json({ error: "targetPaths (array) é obrigatório" });
+    }
+
+    try {
+      const contents = db.getContents();
+      const matchedMap = new Map<string, (typeof contents)[number]>();
+
+      for (const target of targetPaths) {
+        if (typeof target !== "string") continue;
+        if (target.startsWith("/")) {
+          let virtualPath = target;
+          if (virtualPath !== "/" && virtualPath.endsWith("/")) virtualPath = virtualPath.slice(0, -1);
+          const prefix = virtualPath === "/" ? "/" : virtualPath + "/";
+          const folderContents = contents
+            .filter(c => {
+              let fpath = c.folderPath || "/";
+              if (!fpath.startsWith("/")) fpath = "/" + fpath;
+              if (fpath !== "/" && fpath.endsWith("/")) fpath = fpath.slice(0, -1);
+              return fpath === virtualPath || fpath.startsWith(prefix);
+            })
+            .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }));
+          for (const item of folderContents) {
+            matchedMap.set(item.id, item);
+          }
+        } else {
+          const item = contents.find(c => c.id === target);
+          if (item) matchedMap.set(item.id, item);
+        }
+      }
+
+      const matched = Array.from(matchedMap.values());
+      if (matched.length === 0) {
+        return res.status(404).json({ error: "Nenhuma mídia válida encontrada na seleção." });
+      }
+
+      const currentSchedules = db.getSchedules();
+      let nextOrder = currentSchedules.length > 0 ? Math.max(...currentSchedules.map(s => s.order)) + 1 : 1;
+
+      const newItems: PlaylistScheduleItem[] = matched.map(c => {
+        const itemOverlayIds = c.overlayIds && c.overlayIds.length > 0 ? c.overlayIds : getAutoOverlayIdsForContent(c);
+        return {
+          id: "s-" + Math.random().toString(36).substring(2, 9),
+          contentId: c.id,
+          order: nextOrder++,
+          overlayIds: itemOverlayIds,
+        };
+      });
+
+      db.setSchedules([...currentSchedules, ...newItems]);
+
+      if (currentSchedules.length === 0 && !db.getNowPlaying().currentContent) {
+        loadScheduleContent(0);
+      }
+
+      res.status(201).json({
+        success: true,
+        addedCount: newItems.length,
+        message: `${newItems.length} mídia(s) adicionada(s) à grade de exibição!`,
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: "Erro ao adicionar seleção à grade: " + e.message });
+    }
+  });
+
   // --- PLAYLISTS API ---
 
   app.get("/api/playlists", (req, res) => {
@@ -4112,16 +4240,45 @@ Retorne sua resposta estritamente no seguinte formato JSON.
         }
       }
 
-      // Apply to playout schedules
+      // Apply smart hour-boundary gap filler when requested or enabled in config
+      let finalSchedules = newSchedules;
+      let gapFillReport: any = null;
       if (newSchedules.length > 0) {
-        db.setSchedules(newSchedules);
-        
+        const cfg = db.getConfig();
+        const requestedMode = req.body?.fillToBoundary;
+        const effectiveFillMode: "off" | "hour" | "half_hour" =
+          requestedMode === "off" || requestedMode === "hour" || requestedMode === "half_hour"
+            ? requestedMode
+            : cfg.gapFillMode || "off";
+
+        if (effectiveFillMode !== "off") {
+          const sortedRules = [...matchedRules].sort((a, b) => a.startTime.localeCompare(b.startTime));
+          const [startHour, startMinute] = (sortedRules[0]?.startTime || "00:00").split(":").map(Number);
+          const filled = applyGapFillerToSchedule({
+            schedules: newSchedules,
+            contents,
+            assets: db.getAssets(),
+            allSeries,
+            targetDate,
+            startHour: Number.isFinite(startHour) ? startHour : 0,
+            startMinute: Number.isFinite(startMinute) ? startMinute : 0,
+            mode: effectiveFillMode,
+            toleranceSeconds: cfg.gapFillToleranceSeconds,
+            noRepeatIntervalMinutes: cfg.noRepeatIntervalMinutes,
+          });
+          finalSchedules = filled.schedules;
+          gapFillReport = filled.report;
+        }
+
+        db.setSchedules(finalSchedules);
+
         // Auto-run first playout content
         loadScheduleContent(0);
-        
+
         res.json({
           success: true,
-          compiledCount: newSchedules.length,
+          compiledCount: finalSchedules.length,
+          gapFillReport,
           rulesApplied: matchedRules.map(r => ({ name: r.name, startTime: r.startTime, priority: r.priority, useGeminiAI: r.useGeminiAI }))
         });
       } else {
@@ -4384,7 +4541,8 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   app.post("/api/contents", async (req, res) => {
     const { 
       title, type, url, duration, overlay, breaks, overlayIds, tmdbId, backdropUrl, posterUrl, folderPath,
-      introStart, introEnd, outroStart, outroEnd, description, originalFilename
+      introStart, introEnd, outroStart, outroEnd, description, originalFilename,
+      subtitleUrl, subtitleCcUrl, subtitleMode
     } = req.body;
     if (!title || !type || !url) {
       res.status(400).json({ error: "Título, tipo e URL são obrigatórios" });
@@ -4602,7 +4760,13 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       durationNeedsAttention: finalDurationNeedsAttention,
       ratingTag: finalRatingTag || undefined,
       tmdbRating: finalTmdbRating,
-      originalFilename: originalFilename || filename
+      originalFilename: originalFilename || filename,
+      subtitleUrl: typeof subtitleUrl === "string" && subtitleUrl.trim() ? subtitleUrl.trim() : undefined,
+      subtitleCcUrl: typeof subtitleCcUrl === "string" && subtitleCcUrl.trim() ? subtitleCcUrl.trim() : undefined,
+      subtitleMode:
+        subtitleMode === "auto" || subtitleMode === "burn_forced" || subtitleMode === "burn_all" || subtitleMode === "cc_only" || subtitleMode === "off"
+          ? subtitleMode
+          : undefined
     };
 
     db.addContent(newContent);
@@ -4612,7 +4776,8 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   app.put("/api/contents/:id", (req, res) => {
     const { 
       title, type, url, duration, overlay, breaks, overlayIds, tmdbId, backdropUrl, posterUrl, folderPath,
-      introStart, introEnd, outroStart, outroEnd, description 
+      introStart, introEnd, outroStart, outroEnd, description,
+      subtitleUrl, subtitleCcUrl, subtitleMode
     } = req.body;
     const contents = db.getContents();
     const existing = contents.find(c => c.id === req.params.id);
@@ -4622,6 +4787,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       return;
     }
 
+    const validSubtitleModes = ["auto", "burn_forced", "burn_all", "cc_only", "off"];
     const updated: Content = {
       ...existing,
       title: title || existing.title,
@@ -4642,7 +4808,10 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       outroEnd: outroEnd !== undefined ? (outroEnd !== "" && outroEnd !== null ? Number(outroEnd) : undefined) : existing.outroEnd,
       durationNeedsAttention: req.body.durationNeedsAttention !== undefined ? req.body.durationNeedsAttention : existing.durationNeedsAttention,
       ratingTag: req.body.ratingTag !== undefined ? req.body.ratingTag : existing.ratingTag,
-      tmdbRating: req.body.tmdbRating !== undefined ? req.body.tmdbRating : existing.tmdbRating
+      tmdbRating: req.body.tmdbRating !== undefined ? req.body.tmdbRating : existing.tmdbRating,
+      subtitleUrl: subtitleUrl !== undefined ? (typeof subtitleUrl === "string" && subtitleUrl.trim() ? subtitleUrl.trim() : undefined) : existing.subtitleUrl,
+      subtitleCcUrl: subtitleCcUrl !== undefined ? (typeof subtitleCcUrl === "string" && subtitleCcUrl.trim() ? subtitleCcUrl.trim() : undefined) : existing.subtitleCcUrl,
+      subtitleMode: subtitleMode !== undefined ? (validSubtitleModes.includes(String(subtitleMode)) ? subtitleMode : undefined) : existing.subtitleMode
     };
 
     db.updateContent(updated);
@@ -7346,7 +7515,28 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       vpsPollIntervalMs,
       vpsMaxCacheMB,
       vpsHardwareProfile,
-      hlsDelaySeconds
+      hlsDelaySeconds,
+      subtitlesBurnForced,
+      subtitlesBurnAllDialogue,
+      subtitlesCcInM3u8,
+      subtitlesPreferredLang,
+      subtitlesFontSize,
+      audioNormMode,
+      hlsAbrEnabled,
+      hlsAbrProfile,
+      vpsAutoCleanEnabled,
+      vpsMaxCacheAgeHours,
+      vpsMaxSubsCacheMB,
+      vpsMaxPretranscodeMB,
+      vpsMinFreeRamMB,
+      pretranscodeThreads,
+      pretranscodeTargetPreset,
+      pretranscodeAutoOnUpload,
+      epgDaysAhead,
+      iptvChannelNumber,
+      iptvGroupTitle,
+      gapFillMode,
+      gapFillToleranceSeconds
     } = req.body;
 
     const validCorners = ["top-right", "top-left", "bottom-right", "bottom-left"];
@@ -7415,6 +7605,72 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       hlsDelaySeconds:
         hlsDelaySeconds !== undefined && Number.isFinite(Number(hlsDelaySeconds))
           ? Math.max(0, Math.min(30, Math.round(Number(hlsDelaySeconds))))
+          : undefined,
+      subtitlesBurnForced:
+        subtitlesBurnForced !== undefined ? Boolean(subtitlesBurnForced) : undefined,
+      subtitlesBurnAllDialogue:
+        subtitlesBurnAllDialogue !== undefined ? Boolean(subtitlesBurnAllDialogue) : undefined,
+      subtitlesCcInM3u8:
+        subtitlesCcInM3u8 !== undefined ? Boolean(subtitlesCcInM3u8) : undefined,
+      subtitlesPreferredLang:
+        subtitlesPreferredLang !== undefined ? String(subtitlesPreferredLang).trim().slice(0, 80) : undefined,
+      subtitlesFontSize:
+        subtitlesFontSize !== undefined && Number.isFinite(Number(subtitlesFontSize))
+          ? Math.max(12, Math.min(48, Math.round(Number(subtitlesFontSize))))
+          : undefined,
+      audioNormMode:
+        audioNormMode !== undefined && ["off", "dynaudnorm", "loudnorm_tv", "loudnorm_loud"].includes(String(audioNormMode))
+          ? (String(audioNormMode) as any)
+          : undefined,
+      hlsAbrEnabled: hlsAbrEnabled !== undefined ? Boolean(hlsAbrEnabled) : undefined,
+      hlsAbrProfile:
+        hlsAbrProfile !== undefined && (hlsAbrProfile === "720_480" || hlsAbrProfile === "1080_720_480")
+          ? hlsAbrProfile
+          : undefined,
+      vpsAutoCleanEnabled: vpsAutoCleanEnabled !== undefined ? Boolean(vpsAutoCleanEnabled) : undefined,
+      vpsMaxCacheAgeHours:
+        vpsMaxCacheAgeHours !== undefined && Number.isFinite(Number(vpsMaxCacheAgeHours))
+          ? Math.max(1, Math.min(720, Math.round(Number(vpsMaxCacheAgeHours))))
+          : undefined,
+      vpsMaxSubsCacheMB:
+        vpsMaxSubsCacheMB !== undefined && Number.isFinite(Number(vpsMaxSubsCacheMB))
+          ? Math.max(16, Math.min(4096, Math.round(Number(vpsMaxSubsCacheMB))))
+          : undefined,
+      vpsMaxPretranscodeMB:
+        vpsMaxPretranscodeMB !== undefined && Number.isFinite(Number(vpsMaxPretranscodeMB))
+          ? Math.max(128, Math.min(51200, Math.round(Number(vpsMaxPretranscodeMB))))
+          : undefined,
+      vpsMinFreeRamMB:
+        vpsMinFreeRamMB !== undefined && Number.isFinite(Number(vpsMinFreeRamMB))
+          ? Math.max(128, Math.min(4096, Math.round(Number(vpsMinFreeRamMB))))
+          : undefined,
+      pretranscodeThreads:
+        pretranscodeThreads !== undefined && Number.isFinite(Number(pretranscodeThreads))
+          ? Math.max(1, Math.min(4, Math.round(Number(pretranscodeThreads))))
+          : undefined,
+      pretranscodeTargetPreset:
+        pretranscodeTargetPreset !== undefined && ["480p", "720p", "1080p"].includes(String(pretranscodeTargetPreset))
+          ? (String(pretranscodeTargetPreset) as any)
+          : undefined,
+      pretranscodeAutoOnUpload:
+        pretranscodeAutoOnUpload !== undefined ? Boolean(pretranscodeAutoOnUpload) : undefined,
+      epgDaysAhead:
+        epgDaysAhead !== undefined && Number.isFinite(Number(epgDaysAhead))
+          ? Math.max(1, Math.min(7, Math.round(Number(epgDaysAhead))))
+          : undefined,
+      iptvChannelNumber:
+        iptvChannelNumber !== undefined && Number.isFinite(Number(iptvChannelNumber))
+          ? Math.max(1, Math.min(9999, Math.round(Number(iptvChannelNumber))))
+          : undefined,
+      iptvGroupTitle:
+        iptvGroupTitle !== undefined ? String(iptvGroupTitle).trim().slice(0, 48) : undefined,
+      gapFillMode:
+        gapFillMode !== undefined && ["off", "hour", "half_hour"].includes(String(gapFillMode))
+          ? (String(gapFillMode) as any)
+          : undefined,
+      gapFillToleranceSeconds:
+        gapFillToleranceSeconds !== undefined && Number.isFinite(Number(gapFillToleranceSeconds))
+          ? Math.max(0, Math.min(120, Math.round(Number(gapFillToleranceSeconds))))
           : undefined,
     });
 

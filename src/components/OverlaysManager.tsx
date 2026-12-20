@@ -406,7 +406,12 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
     htmlFilePath: overlayType === "file" ? htmlFilePath : "",
     targetCategories,
     mediaUrl: overlayType === "media" ? mediaUrl : (mediaUrl || bakedVideoPath),
-    burnInFfmpeg: overlayType === "media" || overlayType === "lottie" ? burnInFfmpeg : false,
+    burnInFfmpeg:
+      overlayType === "media" ||
+      overlayType === "lottie" ||
+      (overlayType === "file" && /\.(mov|webm|mp4|png|webp|gif|jpe?g)(\?.*)?$/i.test(htmlFilePath.trim()))
+        ? burnInFfmpeg
+        : false,
     position,
     scale: Number(scale) || 1,
     opacity: Number(opacity) || 1,
@@ -433,7 +438,7 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
       const method = editingId ? "PUT" : "POST";
 
       if (overlayType === "file" && !htmlFilePath.trim()) {
-        setSaveError("Por favor, preencha o caminho local do arquivo .html!");
+        setSaveError("Por favor, preencha o caminho local do arquivo (.html, .mov, .webm ou .mp4)!");
         setSaveLoading(false);
         return;
       }
@@ -445,7 +450,7 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
       }
 
       if (overlayType === "media" && !mediaUrl.trim()) {
-        setSaveError("Envie um arquivo (PNG, WebP, GIF, WebM, MP4) ou informe a URL da mídia.");
+        setSaveError("Envie um arquivo (PNG, WebP, GIF, WebM, MP4 ou MOV) ou informe a URL/caminho local da mídia.");
         setSaveLoading(false);
         return;
       }
@@ -582,7 +587,7 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
 
       const blob = await bakeLottieToWebm(sourceJson, {
         durationSeconds: Math.min(12, Math.max(2, Number(lottieDurationSeconds) || 5)),
-        fps: 25,
+        fps: 60,
         maxWidth: 960,
         loop: freezeOnLastFrame ? false : lottieLoop,
         freezeOnLastFrame,
@@ -777,7 +782,12 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                   .map((item) => {
                     const isLottie = item.overlayType === "lottie";
                     const isMedia = item.overlayType === "media";
-                    const isBurned = item.burnInFfmpeg !== false && Boolean(item.bakedVideoPath || item.mediaUrl || item.videoUrl);
+                    const isFileMediaBurn =
+                      item.overlayType === "file" &&
+                      Boolean(item.htmlFilePath && /\.(mov|webm|mp4|png|webp|gif|jpe?g)(\?.*)?$/i.test(item.htmlFilePath));
+                    const isBurned =
+                      item.burnInFfmpeg !== false &&
+                      Boolean(item.bakedVideoPath || item.mediaUrl || item.videoUrl || isFileMediaBurn);
                     const triggerMap: Record<string, string> = {
                       always: "Sempre no ar",
                       break_all: "Intervalo inteiro",
@@ -1388,7 +1398,9 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                 </div>
 
                 {/* CONDITIONAL RENDERING ON OVERLAY TYPE */}
-                {(overlayType === "lottie" || overlayType === "media") && (
+                {(overlayType === "lottie" ||
+                  overlayType === "media" ||
+                  (overlayType === "file" && /\.(mov|webm|mp4|png|webp|gif|jpe?g)(\?.*)?$/i.test(htmlFilePath.trim()))) && (
                   <div className="space-y-3 bg-[#0D0F12] border border-[#252A33] rounded-lg p-3">
                     <div className="grid grid-cols-2 gap-2.5">
                       <div className="space-y-1">
@@ -1663,7 +1675,9 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                         <Upload className="w-4 h-4 text-slate-300 mb-1" />
                       )}
                       <span className="text-xs font-medium text-slate-200">
-                        {uploadingMedia ? "Enviando arquivo..." : "Enviar PNG, WebP, GIF, WebM (transparente) ou MP4"}
+                        {uploadingMedia
+                          ? "Enviando arquivo..."
+                          : "Enviar PNG, WebP, GIF, WebM, MOV (ProRes/Alpha) ou MP4"}
                       </span>
                       <input
                         type="file"
@@ -1729,16 +1743,21 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                 {overlayType === "file" && (
                   <div className="space-y-2">
                     <label className="text-[10px] font-bold font-mono uppercase tracking-wider text-slate-400 block">
-                      Caminho Absoluto do arquivo HTML ou Vídeo local (.html, .webm, .mp4)
+                      Caminho Absoluto do arquivo HTML ou Vídeo local (.html, .mov, .webm, .mp4)
                     </label>
                     <input 
                       type="text"
                       required={overlayType === "file"}
                       value={htmlFilePath}
                       onChange={(e) => setHtmlFilePath(e.target.value)}
-                      placeholder="Ex: C:\FPlayout_Overlays\logo.webm ou /home/relogio.html"
+                      placeholder="Ex: C:\FPlayout_Overlays\logo_alpha.mov ou /home/overlay.mov"
                       className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-2 text-xs text-indigo-400 focus:outline-none focus:border-indigo-500 font-mono"
                     />
+                    {/\.mov(\?.*)?$/i.test(htmlFilePath.trim()) && (
+                      <p className="text-[10px] text-emerald-300/90 leading-snug">
+                        Camada local .MOV detectada (ProRes 4444, Animation/qtrle ou PNG com transparência): será queimada diretamente pelo FFmpeg no sinal .m3u8 preservando o canal alpha.
+                      </p>
+                    )}
                     {/\.(webm|mp4|mov)(\?.*)?$/i.test(htmlFilePath.trim()) && (
                       <div className="bg-[#0D0F12] border border-[#252A33] rounded-lg p-2.5 space-y-1.5">
                         <label className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 block">

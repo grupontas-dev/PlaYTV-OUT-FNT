@@ -4,11 +4,53 @@
  */
 
 import fs from "fs";
+import os from "os";
 import { execSync, spawnSync } from "child_process";
 import type { EncoderHardwareId, EncoderHardwareOption } from "../../src/types.js";
 
 export type ResolutionPresetId = "360p" | "480p" | "720p" | "1080p" | "custom";
 export type EncoderSpeedPreset = "ultrafast" | "veryfast" | "fast" | "medium";
+export type AudioNormMode = "off" | "dynaudnorm" | "loudnorm_tv" | "loudnorm_loud";
+export type HlsAbrProfile = "720_480" | "1080_720_480";
+
+export interface AbrVariantSpec {
+  index: number;
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  bitrateKbps: number;
+  audioKbps: number;
+}
+
+export function getAbrLadderSpecs(profile: HlsAbrProfile): AbrVariantSpec[] {
+  if (profile === "1080_720_480") {
+    return [
+      { index: 0, id: "1080p", label: "1080p Full HD", width: 1920, height: 1080, bitrateKbps: 4800, audioKbps: 192 },
+      { index: 1, id: "720p", label: "720p HD", width: 1280, height: 720, bitrateKbps: 2600, audioKbps: 128 },
+      { index: 2, id: "480p", label: "480p SD", width: 854, height: 480, bitrateKbps: 1200, audioKbps: 96 },
+    ];
+  }
+  return [
+    { index: 0, id: "720p", label: "720p HD", width: 1280, height: 720, bitrateKbps: 2800, audioKbps: 128 },
+    { index: 1, id: "480p", label: "480p SD", width: 854, height: 480, bitrateKbps: 1300, audioKbps: 96 },
+  ];
+}
+
+export function buildAudioFilterChain(mode: AudioNormMode, includeAresample = true): string {
+  const parts: string[] = [];
+  if (mode === "dynaudnorm") {
+    parts.push("dynaudnorm=f=150:g=15:p=0.92:m=10", "alimiter=limit=0.89:attack=5:release=50");
+  } else if (mode === "loudnorm_tv") {
+    parts.push("loudnorm=I=-16:TP=-1.5:LRA=11:linear=false");
+  } else if (mode === "loudnorm_loud") {
+    parts.push("loudnorm=I=-14:TP=-1.5:LRA=11:linear=false");
+  }
+  if (includeAresample) {
+    parts.push("aresample=async=1000:first_pts=0");
+  }
+  return parts.join(",");
+}
 
 export const RESOLUTION_PRESETS: Record<
   Exclude<ResolutionPresetId, "custom">,
@@ -146,8 +188,8 @@ function sanitizeEncodeParams(params: {
     targetKbps,
     gop,
     vBitrate: `${targetKbps}k`,
-    vMaxrate: `${targetKbps}k`,
-    vBufsize: `${targetKbps * 2}k`,
+    vMaxrate: `${Math.round(targetKbps * 1.15)}k`,
+    vBufsize: `${Math.round(targetKbps * 2.5)}k`,
   };
 }
 
@@ -401,7 +443,8 @@ function getProfileCandidates(
             encodeArgs: [
               "-c:v", "libx264",
               "-preset", speedPreset,
-              "-tune", "zerolatency",
+              "-bf", "0",
+              "-rc-lookahead", "10",
               "-threads", String(cpuThreads),
               "-b:v", vBitrate,
               "-maxrate", vMaxrate,
@@ -647,7 +690,9 @@ export function buildVideoEncoderSpec(params: {
   }
 
   const safeParams = sanitizeEncodeParams(params);
-  const cpuThreads = params.cpuThreads ?? (params.isSlate ? 2 : 0);
+  const hostCores = Math.max(1, os.cpus().length);
+  const autoCpuThreads = hostCores >= 4 ? Math.max(2, Math.min(8, hostCores - 1)) : 0;
+  const cpuThreads = params.cpuThreads && params.cpuThreads > 0 ? params.cpuThreads : params.isSlate ? 2 : autoCpuThreads;
   const candidates = getProfileCandidates(
     chosen,
     params.speedPreset,
