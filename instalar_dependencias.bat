@@ -5,7 +5,7 @@ color 0B
 
 echo ==============================================================================
 echo               FPLAYOUT MCR - INSTALADOR DE DEPENDÊNCIAS
-echo          Instalando automaticamente: Node.js, Python e VLC Media Player
+echo        Instalando automaticamente: Node.js, FFmpeg, Python e Build
 echo ==============================================================================
 echo.
 
@@ -22,9 +22,9 @@ set "TEMP_DIR=%TEMP%\fplayout_setup"
 if not exist "%TEMP_DIR%" mkdir "%TEMP_DIR%"
 
 :: Atualiza PATH temporário caso algo já tenha sido instalado recentemente
-set "PATH=%PATH%;C:\Program Files\nodejs;C:\Program Files\VideoLAN\VLC;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;C:\Program Files\Python311;C:\Program Files\Python311\Scripts;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts"
+set "PATH=%PATH%;C:\Program Files\nodejs;C:\ffmpeg\bin;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;C:\Program Files\Python311;C:\Program Files\Python311\Scripts;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts"
 
-echo [1/6] Verificando e Instalando Node.js (LTS)...
+echo [1/5] Verificando e Instalando Node.js (LTS)...
 where node >nul 2>&1
 if %errorLevel% equ 0 (
     for /f "tokens=*" %%v in ('node -v') do set "NODE_VER=%%v"
@@ -54,7 +54,7 @@ if %errorLevel% equ 0 (
 )
 echo.
 
-echo [2/6] Verificando e Instalando FFmpeg (Codificador & Live Stream)...
+echo [2/5] Verificando e Instalando FFmpeg (Codificador ^& Live Stream)...
 where ffmpeg >nul 2>&1
 if %errorLevel% equ 0 (
     echo   [OK] FFmpeg ja esta instalado no sistema.
@@ -77,7 +77,7 @@ if %errorLevel% equ 0 (
 )
 echo.
 
-echo [3/6] Verificando e Instalando Python (3.12)...
+echo [3/5] Verificando e Instalando Python (3.12)...
 where python >nul 2>&1
 if %errorLevel% equ 0 (
     for /f "tokens=*" %%v in ('python --version 2^>^&1') do set "PY_VER=%%v"
@@ -104,40 +104,13 @@ if %errorLevel% equ 0 (
     echo   [OK] Python instalado com sucesso!
 )
 
-echo   [-] Atualizando pip e instalando bibliotecas Python (python-vlc, scenedetect, yt-dlp, requests)...
+echo   [-] Atualizando pip e instalando bibliotecas Python (scenedetect, yt-dlp, requests)...
 python -m pip install --upgrade pip --quiet --no-warn-script-location >nul 2>&1
-python -m pip install python-vlc requests yt-dlp "scenedetect[opencv]" --quiet --no-warn-script-location >nul 2>&1
+python -m pip install requests yt-dlp "scenedetect[opencv]" --quiet --no-warn-script-location >nul 2>&1
 echo   [OK] Bibliotecas Python configuradas!
 echo.
 
-echo [4/6] Verificando e Instalando VLC Media Player (64-bit)...
-set "VLC_FOUND=0"
-if exist "C:\Program Files\VideoLAN\VLC\vlc.exe" set "VLC_FOUND=1"
-if exist "C:\Program Files (x86)\VideoLAN\VLC\vlc.exe" set "VLC_FOUND=1"
-
-if "%VLC_FOUND%"=="1" (
-    echo   [OK] VLC Media Player ja esta instalado no sistema.
-) else (
-    echo   [-] VLC nao encontrado. Baixando e instalando VLC Media Player oficial...
-    
-    where winget >nul 2>&1
-    if %errorLevel% equ 0 (
-        echo   [-] Tentando via Windows Package Manager (winget)...
-        winget install VideoLAN.VLC --silent --accept-package-agreements --accept-source-agreements
-    )
-    
-    if not exist "C:\Program Files\VideoLAN\VLC\vlc.exe" (
-        echo   [-] Baixando instalador oficial do VLC 64-bit...
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe', '%TEMP_DIR%\vlc_setup.exe')"
-        echo   [-] Instalando VLC Media Player em modo silencioso...
-        "%TEMP_DIR%\vlc_setup.exe" /S
-    )
-    echo   [OK] VLC Media Player instalado com sucesso!
-)
-set "PATH=%PATH%;C:\Program Files\VideoLAN\VLC"
-echo.
-
-echo [5/6] Instalando Dependencias do Projeto FPlayout (npm install e build)...
+echo [4/5] Instalando Dependencias do Projeto FPlayout (npm install e build)...
 if exist "package.json" (
     echo   [-] Executando npm install...
     call npm install --quiet
@@ -149,7 +122,7 @@ if exist "package.json" (
 )
 echo.
 
-echo [6/6] Configurando Firewall e Inicializacao Automatica com o Windows...
+echo [5/5] Configurando Firewall e Inicializacao Automatica com o Windows...
 netsh advfirewall firewall add rule name="FPlayout" dir=in action=allow protocol=TCP localport=3000 >nul 2>&1
 set "STARTUP_BAT=%~dp0iniciar_playout.bat"
 schtasks /Create /TN "FPlayoutMCR_AutoStart" /TR "\"%STARTUP_BAT%\" --autostart" /SC ONSTART /RU SYSTEM /RL HIGHEST /F >nul 2>&1

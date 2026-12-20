@@ -20,11 +20,9 @@ import {
   Eye, 
   EyeOff, 
   Radio, 
-  Tv, 
   Palette, 
   Layers, 
   Terminal, 
-  Copy, 
   SkipForward, 
   Server, 
   Activity, 
@@ -92,6 +90,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
   const [autoWatermarkPosition, setAutoWatermarkPosition] = useState<"top-right" | "top-left" | "bottom-right" | "bottom-left">("top-right");
   const [autoWatermarkColor, setAutoWatermarkColor] = useState("#6366f1");
   const [autoWatermarkOpacity, setAutoWatermarkOpacity] = useState(0.9);
+  const [autoWatermarkProgramOnly, setAutoWatermarkProgramOnly] = useState(false);
   const [autoLowerThirdNowLabel, setAutoLowerThirdNowLabel] = useState("NO AR");
   const [autoLowerThirdNextLabel, setAutoLowerThirdNextLabel] = useState("A SEGUIR");
   const [autoLowerThirdAccentColor, setAutoLowerThirdAccentColor] = useState("#6366f1");
@@ -123,9 +122,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
 
   // Diagnostics & Status
   const [systemStatus, setSystemStatus] = useState<any>(null);
-  const [showVlcCode, setShowVlcCode] = useState(false);
-  const [copiedVlcCode, setCopiedVlcCode] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
   // Initialize from props
   const [isInitialized, setIsInitialized] = useState(false);
@@ -148,6 +144,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setAutoWatermarkPosition(config.autoWatermarkPosition || "top-right");
       setAutoWatermarkColor(config.autoWatermarkColor || "#6366f1");
       setAutoWatermarkOpacity(config.autoWatermarkOpacity !== undefined ? Number(config.autoWatermarkOpacity) : 0.9);
+      setAutoWatermarkProgramOnly(Boolean(config.autoWatermarkProgramOnly));
       setAutoLowerThirdNowLabel(config.autoLowerThirdNowLabel || "NO AR");
       setAutoLowerThirdNextLabel(config.autoLowerThirdNextLabel || "A SEGUIR");
       setAutoLowerThirdAccentColor(config.autoLowerThirdAccentColor || "#6366f1");
@@ -241,6 +238,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           autoWatermarkPosition,
           autoWatermarkColor,
           autoWatermarkOpacity,
+          autoWatermarkProgramOnly,
           autoLowerThirdNowLabel: autoLowerThirdNowLabel.trim() || "NO AR",
           autoLowerThirdNextLabel: autoLowerThirdNextLabel.trim() || "A SEGUIR",
           autoLowerThirdAccentColor,
@@ -418,14 +416,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setBkUploadLoading(false);
       e.target.value = "";
     }
-  };
-
-  const copyToClipboard = async (text: string, id: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedCmd(id);
-      setTimeout(() => setCopiedCmd(null), 2500);
-    } catch (_) {}
   };
 
   return (
@@ -842,7 +832,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                 />
                 <div className="space-y-1">
                   <label htmlFor="chkHideBreaks" className="text-xs font-bold text-slate-200 font-mono uppercase tracking-wide cursor-pointer flex items-center gap-1.5">
-                    <EyeOff className="w-3.5 h-3.5 text-indigo-400" /> Ocultar Comerciais em Players Externos (VLC)
+                    <EyeOff className="w-3.5 h-3.5 text-indigo-400" /> Ocultar Comerciais em Players Externos (API)
                   </label>
                   <p className="text-[11px] text-slate-400 font-sans leading-normal">
                     Durante os comerciais, o player externo manterá a tela do filme principal em pause, sem exibir arquivos de intervalo.
@@ -975,6 +965,18 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                         value={autoWatermarkOpacity}
                         onChange={e => setAutoWatermarkOpacity(Number(e.target.value))}
                         className="mt-1 w-full accent-indigo-600 cursor-pointer"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between gap-2 pt-1 cursor-pointer select-none">
+                      <span className="text-[10px] font-mono uppercase text-slate-400">
+                        Somente sobre programas (ocultar em anúncios)
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={autoWatermarkProgramOnly}
+                        onChange={e => setAutoWatermarkProgramOnly(e.target.checked)}
+                        className="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
                       />
                     </label>
                   </div>
@@ -1371,7 +1373,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
         </div>
       )}
 
-      {/* TAB CONTENT 5: DIAGNÓSTICO & LibVLC */}
+      {/* TAB CONTENT 5: DIAGNÓSTICO */}
       {activeTab === "diagnostics" && (
         <div className="space-y-6 animate-fadeIn" id="tab-diagnostics-content">
           
@@ -1413,145 +1415,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                   ? `${Math.floor(systemStatus.system.uptimeSeconds / 3600)}h ${Math.floor((systemStatus.system.uptimeSeconds % 3600) / 60)}m ${systemStatus.system.uptimeSeconds % 60}s`
                   : "0s"}
               </div>
-            </div>
-
-          </div>
-
-          {/* LIBVLC NATIVE PLAYER */}
-          <div className="grid grid-cols-1 gap-6">
-            {/* Python LibVLC Native Player */}
-            <div className="bg-slate-900 border border-slate-800/80 rounded-xl p-6 shadow-xl space-y-4">
-              <div className="flex items-center space-x-2 text-emerald-400">
-                <Tv className="w-4 h-4" />
-                <h4 className="text-xs font-bold uppercase tracking-wider font-mono">Player Nativo de TV (LibVLC Python)</h4>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Para exibição em tela cheia na TV ou monitor secundário sem travamentos de navegadores:
-              </p>
-
-              <div className="space-y-2">
-                <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800 flex items-center justify-between">
-                  <code className="text-xs font-mono text-emerald-400">pip install python-vlc</code>
-                  <button
-                    type="button"
-                    onClick={() => copyToClipboard("pip install python-vlc", "pip-cmd")}
-                    className="text-[10px] text-slate-400 hover:text-white font-mono font-bold px-2 py-0.5 bg-slate-900 rounded border border-slate-800"
-                  >
-                    {copiedCmd === "pip-cmd" ? "Copiado!" : "Copiar"}
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setShowVlcCode(!showVlcCode)}
-                  className="w-full bg-slate-950 hover:bg-slate-800 text-slate-300 text-xs font-mono font-bold py-2 px-3 rounded-lg border border-slate-800 transition flex items-center justify-center gap-1.5"
-                >
-                  <Terminal className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>{showVlcCode ? "Ocultar Código do Script" : "Visualizar Código do vlc_player.py"}</span>
-                </button>
-              </div>
-
-              {showVlcCode && (
-                <div className="space-y-2 animate-fadeIn">
-                  <div className="flex justify-between items-center text-[10px] font-mono text-slate-500">
-                    <span>vlc_player.py • FPlayout Native</span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const code = `import os, sys, time, json, urllib.request
-
-try:
-    import vlc
-except ImportError:
-    print("\\n⚠️ Biblioteca 'python-vlc' não encontrada. Execute: pip install python-vlc\\n")
-    sys.exit(1)
-
-SERVER_URL = "${typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'}"
-
-def get_playout_state():
-    try:
-        req = urllib.request.Request(f"{SERVER_URL}/api/overlays", headers={"User-Agent": "FPlayout-LibVLC/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
-
-def main():
-    print("📺 FPLAYOUT LIBVLC NATIVE SYNCHRONIZER")
-    print(f"🔌 Monitorando: {SERVER_URL}")
-    vlc_instance = vlc.Instance("--no-video-title-show", "--quiet")
-    player = vlc_instance.media_player_new()
-    current_video_url = None
-
-    while True:
-        state = get_playout_state()
-        if not state:
-            time.sleep(1.5)
-            continue
-        
-        is_break = state.get("isBreakActive", False)
-        video_url = None
-        if state.get("emergencyActive"):
-            video_url = "emergency"
-        elif is_break and state.get("currentBreakAsset"):
-            video_url = state["currentBreakAsset"].get("url")
-        elif state.get("currentContent"):
-            video_url = state["currentContent"].get("url")
-        
-        elapsed = state.get("elapsedSeconds", 0)
-        
-        if not video_url:
-            player.stop()
-            current_video_url = None
-            time.sleep(1.0)
-            continue
-            
-        if video_url != current_video_url:
-            current_video_url = video_url
-            if video_url == "emergency":
-                player.stop()
-            else:
-                media = vlc_instance.media_new(video_url)
-                player.set_media(media)
-                player.play()
-                time.sleep(0.5)
-                player.set_time(int(elapsed * 1000))
-        else:
-            if video_url != "emergency":
-                v_state = player.get_state()
-                if state.get("isPlaying", True):
-                    if v_state in [vlc.State.Paused, vlc.State.Stopped]:
-                        player.play()
-                else:
-                    if v_state == vlc.State.Playing:
-                        player.pause()
-                if v_state == vlc.State.Playing:
-                    diff = abs(player.get_time() - (elapsed * 1000))
-                    if diff > 1500:
-                        player.set_time(int(elapsed * 1000))
-                        
-        time.sleep(0.5)
-
-if __name__ == "__main__":
-    main()`;
-                        await navigator.clipboard.writeText(code);
-                        setCopiedVlcCode(true);
-                        setTimeout(() => setCopiedVlcCode(false), 2000);
-                      }}
-                      className="text-xs text-indigo-400 hover:text-white font-bold flex items-center gap-1"
-                    >
-                      {copiedVlcCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedVlcCode ? "Copiado!" : "Copiar Script"}</span>
-                    </button>
-                  </div>
-                  <pre className="bg-slate-950 p-3 rounded-lg text-[9.5px] font-mono text-slate-300 border border-slate-800 overflow-x-auto max-h-48 scrollbar-thin">
-{`# vlc_player.py - FPlayout Native TV Playout
-import os, sys, time, json, urllib.request
-# pip install python-vlc
-# Sincroniza áudio e vídeo em janela nativa dedicada`}
-                  </pre>
-                </div>
-              )}
             </div>
 
           </div>

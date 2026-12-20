@@ -51,6 +51,7 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   autoWatermarkPosition: "top-right",
   autoWatermarkColor: "#6366f1",
   autoWatermarkOpacity: 0.9,
+  autoWatermarkProgramOnly: false,
   autoLowerThirdNowLabel: "NO AR",
   autoLowerThirdNextLabel: "A SEGUIR",
   autoLowerThirdAccentColor: "#6366f1",

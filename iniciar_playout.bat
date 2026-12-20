@@ -23,7 +23,7 @@ netsh advfirewall firewall add rule name="FPlayout" dir=in action=allow protocol
 cd /d "%~dp0"
 
 :: Garante que caminhos comuns de instalacao estejam presentes no PATH desta sessao
-set "PATH=%PATH%;C:\Program Files\nodejs;C:\ffmpeg\bin;C:\Program Files\VideoLAN\VLC;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;C:\Program Files\Python311;C:\Program Files\Python311\Scripts;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts"
+set "PATH=%PATH%;C:\Program Files\nodejs;C:\ffmpeg\bin;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;C:\Program Files\Python311;C:\Program Files\Python311\Scripts;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts"
 set "NODE_ENV=production"
 
 :INICIAR

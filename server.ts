@@ -472,7 +472,7 @@ async function startServer() {
     return `http://localhost:3000/api/media/stream-local?path=${encodeURIComponent(url)}`;
   }
 
-  // Interceptor to swap streaming URLs to locally cached paths on the fly so VLC and browsers consume cached versions
+  // Interceptor to swap streaming URLs to locally cached paths on the fly so FFmpeg and browsers consume cached versions
   function injectCachedUrls(state: any) {
     if (!state) return state;
     const newState = JSON.parse(JSON.stringify(state)); // deep clone
@@ -1945,16 +1945,25 @@ async function startServer() {
 
     const nowMs = Date.now();
     const triggeredOverlayIds = broadcastEngine.getManualTriggeredOverlayIds();
+    const isMainProgramActive = Boolean(
+      injected.isPlaying && injected.currentContent && !injected.isBreakActive && !injected.emergencyActive
+    );
 
-    // Activate Lottie / media / video / HTML-file overlays matching trigger rules or manual callouts
+    // Activate Lottie / media / video / HTML-file / programOnly overlays matching trigger rules or manual callouts
     processedOverlays.forEach(o => {
       if (!o.active || o.id === "o-ecp") return;
       const hasCategories = Array.isArray(o.targetCategories) && o.targetCategories.length > 0;
       const isDynamic = o.overlayType === "lottie" || o.overlayType === "media" || Boolean(o.lottieTrigger);
       const isUntargetedHtmlFile = o.overlayType === "file" && !hasCategories && o.lottieTrigger !== "manual" && !injected.emergencyActive;
+      const isUntargetedProgramOnlyCode =
+        Boolean(o.programOnly) &&
+        !hasCategories &&
+        o.overlayType === "code" &&
+        o.lottieTrigger !== "manual" &&
+        isMainProgramActive;
       const isDedicatedOnBreak = injected.isBreakActive && activeBreakAssetOverlayIds.includes(o.id);
 
-      if (isDedicatedOnBreak) {
+      if (isDedicatedOnBreak && !o.programOnly) {
         if (!currentOverlayIds.includes(o.id)) {
           currentOverlayIds.push(o.id);
         }
@@ -1962,7 +1971,7 @@ async function startServer() {
         if (!currentOverlayIds.includes(o.id)) {
           currentOverlayIds.push(o.id);
         }
-      } else if (isUntargetedHtmlFile && !currentOverlayIds.includes(o.id)) {
+      } else if ((isUntargetedHtmlFile || isUntargetedProgramOnlyCode) && !currentOverlayIds.includes(o.id)) {
         currentOverlayIds.push(o.id);
       }
     });
@@ -1974,6 +1983,16 @@ async function startServer() {
         currentOverlayIds.push("o-ecp");
       }
     }
+
+    // Enforce "Somente sobre programas": hide programOnly overlays during commercials, promos, breaks or emergency slate
+    currentOverlayIds = currentOverlayIds.filter((id) => {
+      if (broadcastEngine.getManualTriggeredExpiry(id) > nowMs) return true;
+      const ov = processedOverlays.find((item) => item.id === id);
+      if (ov && ov.programOnly && !isMainProgramActive) {
+        return false;
+      }
+      return true;
+    });
 
     // Pause-hide logic: Clear and deactivate overlays if system is paused (except manual live triggers)
     const isPaused = !nowPlaying.isPlaying;
@@ -2016,6 +2035,7 @@ async function startServer() {
       autoWatermarkPosition: config.autoWatermarkPosition || "top-right",
       autoWatermarkColor: config.autoWatermarkColor || "#6366f1",
       autoWatermarkOpacity: config.autoWatermarkOpacity !== undefined ? Math.max(0.1, Math.min(1, Number(config.autoWatermarkOpacity))) : 0.9,
+      autoWatermarkProgramOnly: Boolean(config.autoWatermarkProgramOnly),
       autoLowerThirdNowLabel: config.autoLowerThirdNowLabel || "NO AR",
       autoLowerThirdNextLabel: config.autoLowerThirdNextLabel || "A SEGUIR",
       autoLowerThirdAccentColor: config.autoLowerThirdAccentColor || "#6366f1",
@@ -4142,6 +4162,8 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       lottieUrl,
       lottieTrigger,
       lottieLoop,
+      freezeOnLastFrame,
+      programOnly,
       lottieDurationSeconds,
       bakedVideoPath
     } = req.body;
@@ -4150,6 +4172,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       return;
     }
 
+    const freezeFlag = Boolean(freezeOnLastFrame);
     const newOverlay = {
       id: id || ("o-" + Math.random().toString(36).substring(2, 9)),
       name,
@@ -4168,12 +4191,15 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       lottieJson: lottieJson || "",
       lottieUrl: lottieUrl || "",
       lottieTrigger: lottieTrigger || (overlayType === "lottie" ? "break_start" : "always"),
-      lottieLoop: lottieLoop !== undefined ? !!lottieLoop : true,
+      lottieLoop: freezeFlag ? false : (lottieLoop !== undefined ? !!lottieLoop : true),
+      freezeOnLastFrame: freezeFlag,
+      programOnly: Boolean(programOnly),
       lottieDurationSeconds: Math.max(2, Math.min(60, Number(lottieDurationSeconds) || 6)),
       bakedVideoPath: bakedVideoPath || ""
     };
 
     db.addCustomOverlay(newOverlay);
+    broadcastEngine.refreshProducerNow();
     res.status(201).json(newOverlay);
   });
 
@@ -4195,6 +4221,8 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       lottieUrl,
       lottieTrigger,
       lottieLoop,
+      freezeOnLastFrame,
+      programOnly,
       lottieDurationSeconds,
       bakedVideoPath
     } = req.body;
@@ -4205,6 +4233,9 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       res.status(404).json({ error: "Overlay não encontrado" });
       return;
     }
+
+    const nextFreeze = freezeOnLastFrame !== undefined ? Boolean(freezeOnLastFrame) : Boolean(existing.freezeOnLastFrame);
+    const nextLoop = nextFreeze ? false : (lottieLoop !== undefined ? !!lottieLoop : existing.lottieLoop);
 
     const updatedOverlay = {
       ...existing,
@@ -4223,12 +4254,15 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       lottieJson: lottieJson !== undefined ? lottieJson : existing.lottieJson,
       lottieUrl: lottieUrl !== undefined ? lottieUrl : existing.lottieUrl,
       lottieTrigger: lottieTrigger !== undefined ? lottieTrigger : existing.lottieTrigger,
-      lottieLoop: lottieLoop !== undefined ? !!lottieLoop : existing.lottieLoop,
+      lottieLoop: nextLoop,
+      freezeOnLastFrame: nextFreeze,
+      programOnly: programOnly !== undefined ? Boolean(programOnly) : Boolean(existing.programOnly),
       lottieDurationSeconds: lottieDurationSeconds !== undefined ? Math.max(2, Math.min(60, Number(lottieDurationSeconds) || 6)) : existing.lottieDurationSeconds,
       bakedVideoPath: bakedVideoPath !== undefined ? bakedVideoPath : existing.bakedVideoPath
     };
 
     db.updateCustomOverlay(updatedOverlay);
+    broadcastEngine.refreshProducerNow();
     res.json(updatedOverlay);
   });
 
@@ -7293,6 +7327,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       autoWatermarkPosition,
       autoWatermarkColor,
       autoWatermarkOpacity,
+      autoWatermarkProgramOnly,
       autoLowerThirdNowLabel,
       autoLowerThirdNextLabel,
       autoLowerThirdAccentColor,
@@ -7342,6 +7377,8 @@ Retorne sua resposta estritamente no seguinte formato JSON.
         autoWatermarkOpacity !== undefined
           ? Math.max(0.1, Math.min(1, Number(autoWatermarkOpacity) || 0.9))
           : undefined,
+      autoWatermarkProgramOnly:
+        autoWatermarkProgramOnly !== undefined ? Boolean(autoWatermarkProgramOnly) : undefined,
       autoLowerThirdNowLabel: autoLowerThirdNowLabel !== undefined ? String(autoLowerThirdNowLabel).trim().slice(0, 28) : undefined,
       autoLowerThirdNextLabel: autoLowerThirdNextLabel !== undefined ? String(autoLowerThirdNextLabel).trim().slice(0, 28) : undefined,
       autoLowerThirdAccentColor: autoLowerThirdAccentColor !== undefined ? safeColor(autoLowerThirdAccentColor, "#6366f1") : undefined,
@@ -7747,10 +7784,9 @@ Retorne sua resposta estritamente no seguinte formato JSON.
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`[SPLX Playout Server] rodando na porta ${PORT}`);
-    console.log(`[VLC Virtual Player Engine] ativo e monitorando a grade 24/7`);
+    console.log(`[Broadcast Engine FFmpeg + Chromium] ativo e monitorando a grade 24/7`);
     console.log(`[Overlays Dinâmicos API] disponível em http://localhost:${PORT}/api/overlays`);
     broadcastEngine.startCompositorDelayed();
-    console.log(`[VLC Info] Execute "python vlc_player.py" no seu CMD para reproduzir o playout nativamente.`);
     console.log(`[Sincronização & Metadados] Execute "npm run worker" (desenvolvimento) ou "npm run worker:prod" (produção) em outro CMD/Terminal separado para processamento de análise e sincronização contínua.`);
   });
 }

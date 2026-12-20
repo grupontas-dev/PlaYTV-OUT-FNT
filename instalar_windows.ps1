@@ -9,7 +9,7 @@ $ErrorActionPreference = "Continue"
 
 Write-Host "==============================================================================" -ForegroundColor Cyan
 Write-Host "             FPLAYOUT MCR - INSTALADOR AUTOMÁTICO PARA WINDOWS" -ForegroundColor Cyan
-Write-Host "  Node.js LTS + FFmpeg + Python 3.12 + VLC + Build + Inicialização Automática" -ForegroundColor Cyan
+Write-Host "     Node.js LTS + FFmpeg + Python 3.12 + Build + Inicialização Automática" -ForegroundColor Cyan
 Write-Host "==============================================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -30,14 +30,14 @@ if (-not (Test-Path $TempDir)) { New-Item -ItemType Directory -Path $TempDir -Fo
 
 function Refresh-EnvPath {
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-    $env:Path += ";C:\Program Files\nodejs;C:\ffmpeg\bin;C:\Program Files\VideoLAN\VLC;C:\Program Files\Python312;C:\Program Files\Python312\Scripts"
+    $env:Path += ";C:\Program Files\nodejs;C:\ffmpeg\bin;C:\Program Files\Python312;C:\Program Files\Python312\Scripts"
 }
 Refresh-EnvPath
 
 $HasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
 
 # 1. Node.js LTS
-Write-Host "[1/6] Verificando Node.js (LTS)..." -ForegroundColor Green
+Write-Host "[1/5] Verificando Node.js (LTS)..." -ForegroundColor Green
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     if ($HasWinget) {
         winget install OpenJS.NodeJS.LTS --silent --accept-package-agreements --accept-source-agreements
@@ -53,7 +53,7 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 Write-Host "  [OK] Node.js: $(node -v)" -ForegroundColor Gray
 
 # 2. FFmpeg
-Write-Host "[2/6] Verificando FFmpeg..." -ForegroundColor Green
+Write-Host "[2/5] Verificando FFmpeg..." -ForegroundColor Green
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     if ($HasWinget) {
         winget install Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements
@@ -77,7 +77,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 Write-Host "  [OK] FFmpeg pronto." -ForegroundColor Gray
 
 # 3. Python 3.12 + Pacotes
-Write-Host "[3/6] Verificando Python 3.12..." -ForegroundColor Green
+Write-Host "[3/5] Verificando Python 3.12..." -ForegroundColor Green
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
     if ($HasWinget) {
         winget install Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
@@ -91,32 +91,19 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
     Refresh-EnvPath
 }
 python -m pip install --upgrade pip --quiet 2>$null
-python -m pip install python-vlc requests yt-dlp "scenedetect[opencv]" --quiet 2>$null
+python -m pip install requests yt-dlp "scenedetect[opencv]" --quiet 2>$null
 Write-Host "  [OK] Python e pacotes configurados." -ForegroundColor Gray
 
-# 4. VLC Media Player
-Write-Host "[4/6] Verificando VLC Media Player..." -ForegroundColor Green
-if (-not (Test-Path "C:\Program Files\VideoLAN\VLC\vlc.exe") -and -not (Test-Path "C:\Program Files (x86)\VideoLAN\VLC\vlc.exe")) {
-    if ($HasWinget) {
-        winget install VideoLAN.VLC --silent --accept-package-agreements --accept-source-agreements
-    } else {
-        $vlcExe = Join-Path $TempDir "vlc_setup.exe"
-        Invoke-WebRequest -Uri "https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe" -OutFile $vlcExe
-        Start-Process $vlcExe -Wait -ArgumentList "/S"
-    }
-}
-Write-Host "  [OK] VLC verificado." -ForegroundColor Gray
-
-# 5. npm install & build
-Write-Host "[5/6] Instalando pacotes e compilando FPlayout..." -ForegroundColor Green
+# 4. npm install & build
+Write-Host "[4/5] Instalando pacotes e compilando FPlayout..." -ForegroundColor Green
 if (Test-Path (Join-Path $AppDir "package.json")) {
     npm install --no-audit --no-fund
     npm run build
 }
 Write-Host "  [OK] Aplicação compilada." -ForegroundColor Gray
 
-# 6. Firewall & Inicialização Automática
-Write-Host "[6/6] Configurando Firewall (Porta 3000) e Inicialização Automática..." -ForegroundColor Green
+# 5. Firewall & Inicialização Automática
+Write-Host "[5/5] Configurando Firewall (Porta 3000) e Inicialização Automática..." -ForegroundColor Green
 netsh advfirewall firewall add rule name="FPlayout" dir=in action=allow protocol=TCP localport=3000 | Out-Null
 
 $BatPath = Join-Path $AppDir "iniciar_playout.bat"

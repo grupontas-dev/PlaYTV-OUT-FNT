@@ -29,6 +29,8 @@ interface CustomOverlay {
   lottieUrl?: string;
   lottieTrigger?: "always" | "break_all" | "break_start" | "break_end" | "manual";
   lottieLoop?: boolean;
+  freezeOnLastFrame?: boolean;
+  programOnly?: boolean;
   lottieDurationSeconds?: number;
   bakedVideoPath?: string;
 }
@@ -86,6 +88,7 @@ interface OverlayState {
   autoWatermarkPosition?: CornerPosition;
   autoWatermarkColor?: string;
   autoWatermarkOpacity?: number;
+  autoWatermarkProgramOnly?: boolean;
   autoLowerThirdNowLabel?: string;
   autoLowerThirdNextLabel?: string;
   autoLowerThirdAccentColor?: string;
@@ -177,6 +180,66 @@ ${populatedCode}
 </html>`;
 }
 
+function OverlayVideoElement({
+  src,
+  loop,
+  freezeOnLastFrame,
+  className,
+  style
+}: {
+  src: string;
+  loop: boolean;
+  freezeOnLastFrame: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [endedHidden, setEndedHidden] = useState(false);
+
+  useEffect(() => {
+    setEndedHidden(false);
+    const el = videoRef.current;
+    if (el) {
+      try {
+        el.currentTime = 0;
+        void el.play();
+      } catch {}
+    }
+  }, [src, loop, freezeOnLastFrame]);
+
+  const handleEnded = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (freezeOnLastFrame) {
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        try {
+          el.currentTime = Math.max(0, el.duration - 0.01);
+        } catch {}
+      }
+      el.pause();
+    } else if (!loop) {
+      setEndedHidden(true);
+    }
+  };
+
+  return (
+    <video
+      ref={videoRef}
+      src={src}
+      autoPlay
+      loop={loop && !freezeOnLastFrame}
+      playsInline
+      muted
+      onEnded={handleEnded}
+      className={className}
+      style={{
+        ...style,
+        opacity: endedHidden ? 0 : style?.opacity
+      }}
+    />
+  );
+}
+
 function CustomOverlayLayer({
   overlay,
   zIndex,
@@ -247,6 +310,7 @@ function CustomOverlayLayer({
           lottieJson={overlay.lottieJson}
           lottieUrl={overlay.lottieUrl}
           loop={overlay.lottieLoop !== false}
+          freezeOnLastFrame={Boolean(overlay.freezeOnLastFrame)}
           scale={overlay.scale || 1}
           opacity={overlay.opacity || 1}
           position={overlay.position || "fullscreen"}
@@ -285,13 +349,10 @@ function CustomOverlayLayer({
           }}
         >
           {isVideoAsset ? (
-            <video
-              key={overlay.id}
+            <OverlayVideoElement
               src={finalMediaUrl}
-              autoPlay
               loop={overlay.lottieLoop !== false}
-              playsInline
-              muted
+              freezeOnLastFrame={Boolean(overlay.freezeOnLastFrame)}
               className="w-full h-full object-contain bg-transparent"
             />
           ) : (
@@ -321,12 +382,10 @@ function CustomOverlayLayer({
         className="absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-1000 ease-in-out"
         style={{ zIndex, opacity: shouldFadeOut ? 0 : 1 }}
       >
-        <video
-          key={overlay.id}
+        <OverlayVideoElement
           src={finalVideoUrl}
-          autoPlay
-          playsInline
-          muted
+          loop={overlay.lottieLoop !== false}
+          freezeOnLastFrame={Boolean(overlay.freezeOnLastFrame)}
           style={{
             width: "100%",
             height: "100%",
@@ -511,7 +570,10 @@ export default function OverlaysHtml() {
   const totalDur = Number(data.duration || 0);
 
   // Automatic Watermark config
-  const wmEnabled = data.showAutoWatermark !== false && isOnAir;
+  const wmEnabled =
+    data.showAutoWatermark !== false &&
+    isOnAir &&
+    (!data.autoWatermarkProgramOnly || (!data.isBreakActive && Boolean(data.currentContent)));
   const wmText = (data.autoWatermarkText || data.stationName || "FPLAYOUT").trim();
   const wmImageUrl = (data.autoWatermarkImageUrl || "").trim();
   const wmPos = getCornerClasses(data.autoWatermarkPosition || "top-right");
@@ -681,7 +743,17 @@ export default function OverlaysHtml() {
           id="virtual-custom-overlays-container"
         >
           {(data.customOverlays || [])
-            .filter(o => o.active && data.currentOverlayIds && data.currentOverlayIds.includes(o.id))
+            .filter(o => {
+              if (!o.active || !data.currentOverlayIds || !data.currentOverlayIds.includes(o.id)) {
+                return false;
+              }
+              if (o.programOnly && (!isOnAir || !data.currentContent || data.isBreakActive)) {
+                if (!data.triggeredOverlayIds?.includes(o.id)) {
+                  return false;
+                }
+              }
+              return true;
+            })
             .sort((a, b) => {
               if (a.zIndex !== b.zIndex) {
                 return a.zIndex - b.zIndex;

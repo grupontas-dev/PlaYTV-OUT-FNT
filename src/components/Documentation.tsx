@@ -1244,13 +1244,13 @@ http://localhost:3000/media/vinheta.mp4`,
                 <div className="bg-[#141414] p-3 rounded-lg border border-[#2A2A2A]">
                   <span className="font-mono text-indigo-400 font-bold block mb-1">Linux: instalar_linux.sh / iniciar_linux.sh</span>
                   <span className="text-slate-400 text-[11px] leading-relaxed block">
-                    Execute <code className="text-slate-200">sudo bash instalar_linux.sh</code> para instalar Node.js 22, FFmpeg, Chromium, Python, VLC, compilar e criar o serviço <code className="text-emerald-400">fplayout.service</code> com boot automático.
+                    Execute <code className="text-slate-200">sudo bash instalar_linux.sh</code> para instalar Node.js 22, FFmpeg, Chromium e Python, compilar e criar o serviço <code className="text-emerald-400">fplayout.service</code> com boot automático.
                   </span>
                 </div>
                 <div className="bg-[#141414] p-3 rounded-lg border border-[#2A2A2A]">
                   <span className="font-mono text-amber-400 font-bold block mb-1">Windows: instalar_dependencias.bat / instalar_windows.ps1</span>
                   <span className="text-slate-400 text-[11px] leading-relaxed block">
-                    Instala Node.js LTS, FFmpeg, Python 3.12 e VLC 64-bit, compila o projeto, abre a porta 3000 no firewall e registra <code className="text-emerald-400">FPlayoutMCR_AutoStart</code> para iniciar com o Windows.
+                    Instala Node.js LTS, FFmpeg e Python 3.12, compila o projeto, abre a porta 3000 no firewall e registra <code className="text-emerald-400">FPlayoutMCR_AutoStart</code> para iniciar com o Windows.
                   </span>
                 </div>
               </div>

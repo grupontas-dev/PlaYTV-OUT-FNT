@@ -181,6 +181,9 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
   const [lottieUrl, setLottieUrl] = useState("");
   const [lottieTrigger, setLottieTrigger] = useState<"always" | "break_all" | "break_start" | "break_end" | "manual">("break_start");
   const [lottieLoop, setLottieLoop] = useState(true);
+  const [freezeOnLastFrame, setFreezeOnLastFrame] = useState(false);
+  const [programOnly, setProgramOnly] = useState(false);
+  const [previewReplayKey, setPreviewReplayKey] = useState(0);
   const [lottieDurationSeconds, setLottieDurationSeconds] = useState(6);
   const [bakedVideoPath, setBakedVideoPath] = useState("");
 
@@ -385,6 +388,8 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
     setLottieUrl("");
     setLottieTrigger("break_start");
     setLottieLoop(true);
+    setFreezeOnLastFrame(false);
+    setProgramOnly(false);
     setLottieDurationSeconds(6);
     setBakedVideoPath("");
     setSaveError(null);
@@ -408,7 +413,9 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
     lottieJson: overlayType === "lottie" ? lottieJson : "",
     lottieUrl: overlayType === "lottie" ? lottieUrl : "",
     lottieTrigger,
-    lottieLoop,
+    lottieLoop: freezeOnLastFrame ? false : lottieLoop,
+    freezeOnLastFrame,
+    programOnly,
     lottieDurationSeconds: Number(lottieDurationSeconds) || 6,
     bakedVideoPath
   });
@@ -577,6 +584,8 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
         durationSeconds: Math.min(12, Math.max(2, Number(lottieDurationSeconds) || 5)),
         fps: 25,
         maxWidth: 960,
+        loop: freezeOnLastFrame ? false : lottieLoop,
+        freezeOnLastFrame,
         placeholders: {
           agora: "Programação",
           aseguir: "Próxima atração",
@@ -647,7 +656,9 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
     setLottieJson(item.lottieJson || "");
     setLottieUrl(item.lottieUrl || "");
     setLottieTrigger(item.lottieTrigger || "break_start");
-    setLottieLoop(item.lottieLoop !== false);
+    setLottieLoop(Boolean(item.freezeOnLastFrame) ? false : item.lottieLoop !== false);
+    setFreezeOnLastFrame(Boolean(item.freezeOnLastFrame));
+    setProgramOnly(Boolean(item.programOnly));
     setLottieDurationSeconds(Number(item.lottieDurationSeconds) || 6);
     setBakedVideoPath(item.bakedVideoPath || "");
     setSaveError(null);
@@ -801,11 +812,23 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                           </span>
                           <h4 className="text-xs font-semibold text-white truncate max-w-[200px] sm:max-w-xs">{item.name}</h4>
                         </div>
-                        <div className="font-mono text-[10px] text-slate-400 flex items-center gap-3 flex-wrap">
+                        <div className="font-mono text-[10px] text-slate-400 flex items-center gap-2.5 flex-wrap">
                           <span>Camada {item.zIndex}</span>
                           {(isLottie || isMedia) && (
                             <span className="text-slate-300">
-                              {triggerMap[item.lottieTrigger || (isLottie ? "break_start" : "always")] || "Sempre no ar"}
+                              {item.programOnly && (item.lottieTrigger === "always" || !item.lottieTrigger)
+                                ? "Somente programas"
+                                : triggerMap[item.lottieTrigger || (isLottie ? "break_start" : "always")] || "Sempre no ar"}
+                            </span>
+                          )}
+                          {item.programOnly && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/25">
+                              Somente Programas
+                            </span>
+                          )}
+                          {item.freezeOnLastFrame && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25">
+                              Trava último frame
                             </span>
                           )}
                           {item.targetCategories && item.targetCategories.length > 0 && (
@@ -914,19 +937,30 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                   <h4 className="text-xs font-bold text-slate-200 mt-1">Logo / Marca d'Água</h4>
                   <p className="text-[10px] text-slate-400">Exibe uma marca d'água discreta de canto do transmissor para criar um logo fixo de canal.</p>
                 </div>
-                <div className="flex items-center justify-between pt-2 border-t border-slate-900">
-                  <span className="text-[9px] font-mono font-semibold text-slate-500 uppercase">Sinal no Ar</span>
-                  <button
-                    type="button"
-                    onClick={() => handleToggleAutoOverlay("showAutoWatermark", config?.showAutoWatermark ?? true)}
-                    className={`px-2.5 py-1 rounded text-[9.5px] font-bold font-mono transition shadow-sm ${
-                      (config?.showAutoWatermark ?? true)
-                        ? "bg-indigo-950/40 text-indigo-300 border border-indigo-900/60 hover:bg-slate-900"
-                        : "bg-slate-900 text-slate-500 border border-slate-800 hover:bg-slate-800"
-                    }`}
-                  >
-                    {(config?.showAutoWatermark ?? true) ? "ATIVADO" : "DESATIVADO"}
-                  </button>
+                <div className="space-y-2 pt-2 border-t border-slate-900">
+                  <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                    <span className="text-[10px] text-slate-400">Somente sobre programas</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config?.autoWatermarkProgramOnly)}
+                      onChange={() => handleToggleAutoOverlay("autoWatermarkProgramOnly", Boolean(config?.autoWatermarkProgramOnly))}
+                      className="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer"
+                    />
+                  </label>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[9px] font-mono font-semibold text-slate-500 uppercase">Sinal no Ar</span>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleAutoOverlay("showAutoWatermark", config?.showAutoWatermark ?? true)}
+                      className={`px-2.5 py-1 rounded text-[9.5px] font-bold font-mono transition shadow-sm ${
+                        (config?.showAutoWatermark ?? true)
+                          ? "bg-indigo-950/40 text-indigo-300 border border-indigo-900/60 hover:bg-slate-900"
+                          : "bg-slate-900 text-slate-500 border border-slate-800 hover:bg-slate-800"
+                      }`}
+                    >
+                      {(config?.showAutoWatermark ?? true) ? "ATIVADO" : "DESATIVADO"}
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1070,7 +1104,12 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setOverlayType("media")}
+                      onClick={() => {
+                        setOverlayType("media");
+                        if (!editingId && lottieTrigger === "break_start") {
+                          setLottieTrigger("always");
+                        }
+                      }}
                       className={`py-1.5 rounded-md text-[11px] font-semibold transition flex items-center justify-center space-x-1 cursor-pointer ${
                         overlayType === "media"
                           ? "bg-rose-600 text-white"
@@ -1174,6 +1213,32 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                       })}
                     </div>
                   </div>
+                </div>
+
+                {/* Escopo de exibição: somente sobre programas */}
+                <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 space-y-1.5">
+                  <label className="flex items-center justify-between gap-3 cursor-pointer select-none">
+                    <div>
+                      <span className="text-xs font-semibold text-slate-200 block">
+                        Exibir somente sobre programas
+                      </span>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">
+                        Aparece apenas em filmes, séries e programas; fica oculto automaticamente em comerciais, promos, vinhetas e calhaus.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={programOnly}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setProgramOnly(checked);
+                        if (checked && (lottieTrigger === "break_start" || lottieTrigger === "break_end" || lottieTrigger === "break_all")) {
+                          setLottieTrigger("always");
+                        }
+                      }}
+                      className="w-4 h-4 accent-indigo-500 rounded cursor-pointer shrink-0"
+                    />
+                  </label>
                 </div>
 
                 {/* AUXILIARY MEDIA CONTROLLERS TOOLBAR FOR QUICK SELECT / UPLOAD */}
@@ -1332,13 +1397,19 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                         </label>
                         <select
                           value={lottieTrigger}
-                          onChange={(e) => setLottieTrigger(e.target.value as any)}
+                          onChange={(e) => {
+                            const nextTrigger = e.target.value as any;
+                            setLottieTrigger(nextTrigger);
+                            if (nextTrigger === "break_start" || nextTrigger === "break_end" || nextTrigger === "break_all") {
+                              setProgramOnly(false);
+                            }
+                          }}
                           className="w-full bg-[#13161B] border border-[#252A33] rounded px-2 py-1.5 text-xs text-slate-100"
                         >
-                          <option value="break_start">Início do intervalo</option>
-                          <option value="break_end">Fim do intervalo</option>
-                          <option value="break_all">Durante todo o intervalo</option>
-                          <option value="always">Sempre no ar</option>
+                          <option value="always">{programOnly ? "Sempre nos programas" : "Sempre no ar"}</option>
+                          <option value="break_start" disabled={programOnly}>Início do intervalo</option>
+                          <option value="break_end" disabled={programOnly}>Fim do intervalo</option>
+                          <option value="break_all" disabled={programOnly}>Durante todo o intervalo</option>
                           <option value="manual">Somente disparo manual</option>
                         </select>
                       </div>
@@ -1399,7 +1470,62 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 pt-1">
+                    <div className="space-y-2 pt-1 border-t border-[#252A33]">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 block">
+                          Reprodução de Vídeo / Lottie
+                        </label>
+                        <div className="grid grid-cols-3 gap-1.5 bg-[#13161B] p-1 rounded-lg border border-[#252A33]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFreezeOnLastFrame(false);
+                              setLottieLoop(true);
+                            }}
+                            className={`py-1.5 px-2 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                              !freezeOnLastFrame && lottieLoop
+                                ? "bg-indigo-600 text-white"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Repetir em loop
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFreezeOnLastFrame(true);
+                              setLottieLoop(false);
+                            }}
+                            className={`py-1.5 px-2 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                              freezeOnLastFrame
+                                ? "bg-amber-600 text-white"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Travar último frame
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFreezeOnLastFrame(false);
+                              setLottieLoop(false);
+                            }}
+                            className={`py-1.5 px-2 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                              !freezeOnLastFrame && !lottieLoop
+                                ? "bg-rose-600 text-white"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Tocar 1x e ocultar
+                          </button>
+                        </div>
+                        {freezeOnLastFrame && (
+                          <p className="text-[10px] text-amber-300/90 leading-snug pt-0.5">
+                            Executa a animação de entrada da logo uma única vez e mantém o último frame visível e travado na tela.
+                          </p>
+                        )}
+                      </div>
+
                       <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
                         <input
                           type="checkbox"
@@ -1408,15 +1534,6 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                           className="accent-rose-600"
                         />
                         <span>Queimar direto no vídeo (.m3u8 / FFmpeg)</span>
-                      </label>
-                      <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={lottieLoop}
-                          onChange={(e) => setLottieLoop(e.target.checked)}
-                          className="accent-rose-600"
-                        />
-                        <span>Loop</span>
                       </label>
                     </div>
                   </div>
@@ -1479,9 +1596,11 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                     {(lottieJson.trim() || lottieUrl.trim()) && (
                       <div className="relative h-36 rounded-lg border border-[#252A33] bg-[#0D0F12] overflow-hidden">
                         <LottieOverlayPlayer
+                          key={`lottie-prev-${previewReplayKey}-${freezeOnLastFrame}-${lottieLoop}`}
                           lottieJson={lottieJson}
                           lottieUrl={lottieUrl}
-                          loop={lottieLoop}
+                          loop={freezeOnLastFrame ? false : lottieLoop}
+                          freezeOnLastFrame={freezeOnLastFrame}
                           scale={Math.min(1, scale)}
                           opacity={opacity}
                           position={position}
@@ -1492,9 +1611,18 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                             hora: "20:00"
                           }}
                         />
-                        <span className="absolute top-1.5 right-2 text-[10px] text-slate-500 font-mono">
-                          Prévia ao vivo
-                        </span>
+                        <div className="absolute top-1.5 right-2 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewReplayKey((k) => k + 1)}
+                            className="px-2 py-0.5 rounded bg-slate-900/90 border border-slate-700 text-[10px] text-slate-300 hover:text-white cursor-pointer"
+                          >
+                            Reiniciar prévia
+                          </button>
+                          <span className="text-[10px] text-slate-500 font-mono">
+                            Prévia
+                          </span>
+                        </div>
                       </div>
                     )}
 
@@ -1561,14 +1689,35 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                     {mediaUrl && (
                       <div className="relative h-32 rounded-lg border border-[#252A33] bg-[#0D0F12] flex items-center justify-center overflow-hidden">
                         {/\.(webm|mp4|mov)(\?.*)?$/i.test(mediaUrl) ? (
-                          <video
-                            src={mediaUrl}
-                            autoPlay
-                            loop
-                            muted
-                            playsInline
-                            className="max-h-full max-w-full object-contain"
-                          />
+                          <>
+                            <video
+                              key={`media-prev-${previewReplayKey}-${freezeOnLastFrame}-${lottieLoop}`}
+                              src={mediaUrl}
+                              autoPlay
+                              loop={freezeOnLastFrame ? false : lottieLoop}
+                              muted
+                              playsInline
+                              onEnded={(e) => {
+                                if (freezeOnLastFrame) {
+                                  const el = e.currentTarget;
+                                  if (Number.isFinite(el.duration) && el.duration > 0) {
+                                    try {
+                                      el.currentTime = Math.max(0, el.duration - 0.01);
+                                    } catch {}
+                                  }
+                                  el.pause();
+                                }
+                              }}
+                              className="max-h-full max-w-full object-contain"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setPreviewReplayKey((k) => k + 1)}
+                              className="absolute top-1.5 right-2 px-2 py-0.5 rounded bg-slate-900/90 border border-slate-700 text-[10px] text-slate-300 hover:text-white cursor-pointer"
+                            >
+                              Reiniciar prévia
+                            </button>
+                          </>
                         ) : (
                           <img src={mediaUrl} alt="Prévia do overlay" className="max-h-full max-w-full object-contain" />
                         )}
@@ -1578,18 +1727,69 @@ export default function OverlaysManager({ onRefresh }: OverlaysManagerProps) {
                 )}
 
                 {overlayType === "file" && (
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <label className="text-[10px] font-bold font-mono uppercase tracking-wider text-slate-400 block">
-                      Caminho Absoluto do arquivo HTML local (.html)
+                      Caminho Absoluto do arquivo HTML ou Vídeo local (.html, .webm, .mp4)
                     </label>
                     <input 
                       type="text"
                       required={overlayType === "file"}
                       value={htmlFilePath}
                       onChange={(e) => setHtmlFilePath(e.target.value)}
-                      placeholder="Ex: C:\FPlayout_Overlays\placar_futsal.html ou /home/relogio.html"
+                      placeholder="Ex: C:\FPlayout_Overlays\logo.webm ou /home/relogio.html"
                       className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-2 text-xs text-indigo-400 focus:outline-none focus:border-indigo-500 font-mono"
                     />
+                    {/\.(webm|mp4|mov)(\?.*)?$/i.test(htmlFilePath.trim()) && (
+                      <div className="bg-[#0D0F12] border border-[#252A33] rounded-lg p-2.5 space-y-1.5">
+                        <label className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 block">
+                          Reprodução do Vídeo
+                        </label>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFreezeOnLastFrame(false);
+                              setLottieLoop(true);
+                            }}
+                            className={`py-1.5 px-2 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                              !freezeOnLastFrame && lottieLoop
+                                ? "bg-indigo-600 text-white"
+                                : "bg-[#13161B] text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Repetir em loop
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFreezeOnLastFrame(true);
+                              setLottieLoop(false);
+                            }}
+                            className={`py-1.5 px-2 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                              freezeOnLastFrame
+                                ? "bg-amber-600 text-white"
+                                : "bg-[#13161B] text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Travar último frame
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFreezeOnLastFrame(false);
+                              setLottieLoop(false);
+                            }}
+                            className={`py-1.5 px-2 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                              !freezeOnLastFrame && !lottieLoop
+                                ? "bg-rose-600 text-white"
+                                : "bg-[#13161B] text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Tocar 1x e ocultar
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <div className="p-2 bg-indigo-950/20 border border-indigo-900/30 rounded text-[10px] text-slate-300 leading-normal font-sans">
                       💡 <strong>Sincronização ao Vivo:</strong> Com este método, o playout lerá este arquivo diretamente do seu computador em tempo real. Sempre que você editar e salvar o arquivo .html fora do painel, o sinal ao vivo se atualizará instantaneamente sem precisar reiniciar nada!
                     </div>

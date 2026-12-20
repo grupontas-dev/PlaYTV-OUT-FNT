@@ -65,6 +65,7 @@ interface BurnInOverlaySpec {
   scale: number;
   opacity: number;
   loop: boolean;
+  freezeOnLastFrame: boolean;
   zIndex: number;
 }
 
@@ -1064,8 +1065,14 @@ export class BroadcastEngine {
     if (!o || !o.active) return false;
     if ((this.manualTriggeredOverlayIds.get(o.id) || 0) > nowMs) return true;
 
-    const trigger = o.lottieTrigger || (o.overlayType === "lottie" ? "break_start" : "always");
     const isBreak = Boolean(np.isBreakActive);
+    if (o.programOnly) {
+      if (!np.isPlaying || isBreak || np.emergencyActive || !np.currentContent) {
+        return false;
+      }
+    }
+
+    const trigger = o.lottieTrigger || (o.overlayType === "lottie" ? "break_start" : "always");
     const breakElapsed = Number(np.breakElapsedSeconds || 0);
     const breakDur = Number(np.currentBreakAsset?.duration || 0);
     const calloutDur = Math.max(2, Math.min(60, Number(o.lottieDurationSeconds || 6)));
@@ -1111,6 +1118,9 @@ export class BroadcastEngine {
         if (isLottie && !o.bakedVideoPath) return false;
         const candidateUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl;
         if (!candidateUrl) return false;
+        if (o.programOnly && !isManual && (!np.isPlaying || np.isBreakActive || np.emergencyActive || !np.currentContent)) {
+          return false;
+        }
         if (np.isBreakActive && breakAssetOverlayIds.includes(o.id)) return true;
         return this.isOverlayTriggeredNow(o, np, nowMs);
       })
@@ -1126,7 +1136,7 @@ export class BroadcastEngine {
       const isGif = loc.ext === ".gif";
       const isLottie = o.overlayType === "lottie" || Boolean(o.bakedVideoPath);
       const trigger = o.lottieTrigger || (isLottie ? "break_start" : "always");
-      const isManual = (this.manualTriggeredOverlayIds.get(o.id) || 0) > nowMs;
+      const freezeOnLastFrame = Boolean(o.freezeOnLastFrame);
 
       resolved.push({
         id: o.id,
@@ -1140,13 +1150,14 @@ export class BroadcastEngine {
         position: o.position || "fullscreen",
         scale: Math.max(0.2, Math.min(1.5, Number(o.scale) || 1)),
         opacity: Math.max(0.1, Math.min(1, Number(o.opacity) || 1)),
-        loop: o.lottieLoop !== false || isManual || trigger === "always" || trigger === "break_all",
+        loop: freezeOnLastFrame ? false : o.lottieLoop !== false,
+        freezeOnLastFrame,
         zIndex: Number(o.zIndex) || 10,
       });
     }
 
     const signature = resolved
-      .map((r) => `${r.id}:${r.input}:${r.position}:${r.scale}:${r.opacity}:${r.loop ? 1 : 0}`)
+      .map((r) => `${r.id}:${r.input}:${r.position}:${r.scale}:${r.opacity}:${r.loop ? 1 : 0}:${r.freezeOnLastFrame ? 1 : 0}`)
       .join("|");
 
     return { overlays: resolved, signature };
@@ -1367,8 +1378,9 @@ export class BroadcastEngine {
           filterParts.push(`[${inputIdx}:v]${ovTransforms.join(",")}[${ovLabel}]`);
 
           const { x, y } = this.getFfmpegOverlayCoords(ov.position, width, height);
+          const eofAction = ov.freezeOnLastFrame ? "repeat" : "pass";
           filterParts.push(
-            `[${currentLabel}][${ovLabel}]overlay=${x}:${y}:eof_action=pass:shortest=0:format=auto[${nextLabel}]`
+            `[${currentLabel}][${ovLabel}]overlay=${x}:${y}:eof_action=${eofAction}:shortest=0:format=auto[${nextLabel}]`
           );
           currentLabel = nextLabel;
         });

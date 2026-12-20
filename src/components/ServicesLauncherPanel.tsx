@@ -129,7 +129,7 @@ export default function ServicesLauncherPanel() {
                 Central de Serviços, Analisadores & CMD
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Inicie automaticamente ou sob demanda o FFmpeg Ao Vivo, worker de análise, scripts Python e daemon VLC.
+                Inicie automaticamente ou sob demanda o FFmpeg Ao Vivo, worker de análise e scripts Python.
               </p>
             </div>
           </div>

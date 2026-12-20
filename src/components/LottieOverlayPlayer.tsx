@@ -261,6 +261,8 @@ export async function bakeLottieToWebm(
     durationSeconds?: number;
     fps?: number;
     maxWidth?: number;
+    loop?: boolean;
+    freezeOnLastFrame?: boolean;
     placeholders?: LottieOverlayPlaceholders;
   }
 ): Promise<Blob> {
@@ -296,10 +298,11 @@ export async function bakeLottieToWebm(
     throw new Error("Canvas 2D indisponível neste navegador.");
   }
 
+  const effectiveLoop = options?.freezeOnLastFrame ? false : options?.loop !== false;
   const anim = lottie.loadAnimation({
     container,
     renderer: "canvas",
-    loop: true,
+    loop: effectiveLoop,
     autoplay: false,
     animationData: parsed,
     rendererSettings: {
@@ -308,6 +311,15 @@ export async function bakeLottieToWebm(
       preserveAspectRatio: "xMidYMid meet"
     }
   });
+
+  if (options?.freezeOnLastFrame) {
+    anim.addEventListener("complete", () => {
+      try {
+        const lastFrame = Math.max(0, (anim.totalFrames || 1) - 1);
+        anim.goToAndStop(lastFrame, true);
+      } catch {}
+    });
+  }
 
   await new Promise<void>((resolve) => setTimeout(resolve, 80));
 
@@ -357,9 +369,11 @@ export async function bakeLottieToWebm(
 }
 
 interface LottieOverlayPlayerProps {
+  key?: React.Key;
   lottieJson?: string;
   lottieUrl?: string;
   loop?: boolean;
+  freezeOnLastFrame?: boolean;
   scale?: number;
   opacity?: number;
   position?: "fullscreen" | "top-left" | "top-right" | "bottom-left" | "bottom-right" | "center";
@@ -367,10 +381,13 @@ interface LottieOverlayPlayerProps {
   className?: string;
 }
 
+const PLACEHOLDER_REGEX = /\{(agora|now|aseguir|next|canal|hora)\}/i;
+
 export default function LottieOverlayPlayer({
   lottieJson,
   lottieUrl,
   loop = true,
+  freezeOnLastFrame = false,
   scale = 1,
   opacity = 1,
   position = "fullscreen",
@@ -379,60 +396,90 @@ export default function LottieOverlayPlayer({
 }: LottieOverlayPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const animRef = useRef<AnimationItem | null>(null);
+  const [rawTemplate, setRawTemplate] = useState<string | null>(null);
   const [loadedData, setLoadedData] = useState<any | null>(null);
+  const [completedHidden, setCompletedHidden] = useState(false);
 
+  // Load raw JSON template only when lottieJson or lottieUrl changes
   useEffect(() => {
     let cancelled = false;
-    async function load() {
+    async function loadSource() {
       if (lottieJson && lottieJson.trim()) {
-        const parsed = injectLottiePlaceholders(lottieJson, placeholders);
-        if (!cancelled) setLoadedData(parsed);
+        if (!cancelled) setRawTemplate(lottieJson);
         return;
       }
       if (lottieUrl && lottieUrl.trim()) {
         try {
           const res = await fetch(lottieUrl);
           if (res.ok) {
-            const json = await res.json();
-            const parsed = injectLottiePlaceholders(json, placeholders);
-            if (!cancelled) setLoadedData(parsed);
+            const text = await res.text();
+            if (!cancelled) setRawTemplate(text);
+          } else if (!cancelled) {
+            setRawTemplate(null);
           }
         } catch {
-          if (!cancelled) setLoadedData(null);
+          if (!cancelled) setRawTemplate(null);
         }
-      } else {
-        setLoadedData(null);
+      } else if (!cancelled) {
+        setRawTemplate(null);
       }
     }
-    load();
+    loadSource();
     return () => {
       cancelled = true;
     };
-  }, [
-    lottieJson,
-    lottieUrl,
-    placeholders?.agora,
-    placeholders?.aseguir,
-    placeholders?.canal
-  ]);
+  }, [lottieJson, lottieUrl]);
+
+  const hasDynamicPlaceholders = Boolean(rawTemplate && PLACEHOLDER_REGEX.test(rawTemplate));
+  const placeholderKey = hasDynamicPlaceholders
+    ? `${placeholders?.agora || ""}|${placeholders?.aseguir || ""}|${placeholders?.canal || ""}`
+    : "static";
+
+  // Parse/inject placeholders only when raw template changes or when dynamic placeholders are actually present
+  useEffect(() => {
+    if (!rawTemplate) {
+      setLoadedData(null);
+      return;
+    }
+    const parsed = injectLottiePlaceholders(rawTemplate, placeholders);
+    setLoadedData(parsed);
+  }, [rawTemplate, placeholderKey]);
+
+  const effectiveLoop = freezeOnLastFrame ? false : loop;
 
   useEffect(() => {
+    setCompletedHidden(false);
     if (!containerRef.current || !loadedData) return;
     if (animRef.current) {
       animRef.current.destroy();
       animRef.current = null;
     }
     try {
-      animRef.current = lottie.loadAnimation({
+      const anim = lottie.loadAnimation({
         container: containerRef.current,
         renderer: "svg",
-        loop,
+        loop: effectiveLoop,
         autoplay: true,
         animationData: loadedData,
         rendererSettings: {
           preserveAspectRatio: "xMidYMid meet"
         }
       });
+
+      if (!effectiveLoop) {
+        anim.addEventListener("complete", () => {
+          if (freezeOnLastFrame) {
+            try {
+              const lastFrame = Math.max(0, (anim.totalFrames || 1) - 1);
+              anim.goToAndStop(lastFrame, true);
+            } catch {}
+          } else {
+            setCompletedHidden(true);
+          }
+        });
+      }
+
+      animRef.current = anim;
     } catch {
       // ignore malformed json
     }
@@ -442,9 +489,9 @@ export default function LottieOverlayPlayer({
         animRef.current = null;
       }
     };
-  }, [loadedData, loop]);
+  }, [loadedData, effectiveLoop, freezeOnLastFrame]);
 
-  if (!loadedData) return null;
+  if (!loadedData || completedHidden) return null;
 
   return (
     <div

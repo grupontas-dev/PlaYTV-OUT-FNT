@@ -13,7 +13,7 @@ PORT="3000"
 
 echo "=============================================================================="
 echo "             FPLAYOUT MCR - INSTALADOR AUTOMÁTICO PARA LINUX"
-echo "  Dependências: Node.js 22 LTS, FFmpeg, Chromium, Python3, VLC & Systemd"
+echo "    Dependências: Node.js 22 LTS, FFmpeg, Chromium, Python3 & Systemd"
 echo "=============================================================================="
 echo ""
 
@@ -25,22 +25,22 @@ fi
 cd "$APP_DIR"
 
 # 1. Detecção de gerenciador de pacotes e instalação de pacotes base
-echo "[1/5] Instalando pacotes do sistema (FFmpeg, Chromium, Python3, VLC, Fontes)..."
+echo "[1/5] Instalando pacotes do sistema (FFmpeg, Chromium, Python3, Fontes)..."
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y curl ca-certificates gnupg git ffmpeg python3 python3-pip vlc fonts-dejavu-core fonts-liberation || true
+  apt-get install -y curl ca-certificates gnupg git ffmpeg python3 python3-pip fonts-dejavu-core fonts-liberation || true
   if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1; then
     apt-get install -y chromium || apt-get install -y chromium-browser || true
   fi
 elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y curl ca-certificates gnupg2 git ffmpeg python3 python3-pip vlc chromium dejavu-sans-fonts liberation-fonts || true
+  dnf install -y curl ca-certificates gnupg2 git ffmpeg python3 python3-pip chromium dejavu-sans-fonts liberation-fonts || true
 elif command -v yum >/dev/null 2>&1; then
-  yum install -y curl ca-certificates git ffmpeg python3 python3-pip vlc chromium || true
+  yum install -y curl ca-certificates git ffmpeg python3 python3-pip chromium || true
 elif command -v pacman >/dev/null 2>&1; then
-  pacman -Sy --noconfirm curl ca-certificates git ffmpeg python python-pip vlc chromium ttf-dejavu ttf-liberation || true
+  pacman -Sy --noconfirm curl ca-certificates git ffmpeg python python-pip chromium ttf-dejavu ttf-liberation || true
 else
-  echo "[!] Gerenciador de pacotes não reconhecido. Certifique-se de ter curl, ffmpeg, chromium, python3 e vlc."
+  echo "[!] Gerenciador de pacotes não reconhecido. Certifique-se de ter curl, ffmpeg, chromium e python3."
 fi
 echo "  [OK] Pacotes base verificados."
 echo ""
@@ -70,12 +70,12 @@ if [ "$NEED_NODE" -eq 1 ]; then
 fi
 echo ""
 
-# 3. Bibliotecas Python (python-vlc, scenedetect, yt-dlp, requests)
+# 3. Bibliotecas Python (scenedetect, yt-dlp, requests)
 echo "[3/5] Configurando bibliotecas Python auxiliares..."
 if command -v pip3 >/dev/null 2>&1 || python3 -m pip --version >/dev/null 2>&1; then
   python3 -m pip install --upgrade pip --break-system-packages >/dev/null 2>&1 || python3 -m pip install --upgrade pip >/dev/null 2>&1 || true
-  python3 -m pip install --break-system-packages python-vlc requests "scenedetect[opencv]" yt-dlp >/dev/null 2>&1 \
-    || python3 -m pip install python-vlc requests "scenedetect[opencv]" yt-dlp >/dev/null 2>&1 \
+  python3 -m pip install --break-system-packages requests "scenedetect[opencv]" yt-dlp >/dev/null 2>&1 \
+    || python3 -m pip install requests "scenedetect[opencv]" yt-dlp >/dev/null 2>&1 \
     || true
   echo "  [OK] Bibliotecas Python instaladas."
 else

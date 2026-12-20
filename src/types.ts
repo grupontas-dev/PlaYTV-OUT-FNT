@@ -103,6 +103,7 @@ export interface PlayoutConfig {
   autoWatermarkPosition?: "top-right" | "top-left" | "bottom-right" | "bottom-left";
   autoWatermarkColor?: string;
   autoWatermarkOpacity?: number;
+  autoWatermarkProgramOnly?: boolean;
   autoLowerThirdNowLabel?: string;
   autoLowerThirdNextLabel?: string;
   autoLowerThirdAccentColor?: string;
@@ -202,6 +203,8 @@ export interface CustomOverlay {
   lottieUrl?: string;
   lottieTrigger?: "always" | "break_all" | "break_start" | "break_end" | "manual";
   lottieLoop?: boolean;
+  freezeOnLastFrame?: boolean; // Freeze video or Lottie overlay on its final frame after playing once
+  programOnly?: boolean; // Display overlay only during main programs (hide during breaks/ads/promos)
   lottieDurationSeconds?: number;
   bakedVideoPath?: string; // /overlay-media/... transparent WebM baked from Lottie for FFmpeg burn-in
 }

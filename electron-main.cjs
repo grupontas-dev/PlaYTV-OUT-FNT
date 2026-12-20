@@ -5,29 +5,6 @@ const http = require('http');
 
 let mainWindow;
 let serverProcess;
-let vlcProcess;
-
-function startVlcPlayer() {
-  console.log('[Electron] Iniciando VLC Player...');
-  
-  const vlcPath = path.join(__dirname, 'vlc_player.py');
-  
-  const pythonCmd = process.platform === 'win32' ? 'python' : 'python3';
-  
-  vlcProcess = spawn(pythonCmd, [vlcPath], {
-    cwd: __dirname,
-    env: { ...process.env },
-    windowsHide: true
-  });
-
-  vlcProcess.stdout.on('data', (data) => {
-    console.log(`[VLC] ${data}`);
-  });
-
-  vlcProcess.stderr.on('data', (data) => {
-    console.error(`[VLC Error] ${data}`);
-  });
-}
 const PORT = 3000;
 const SERVER_URL = `http://localhost:${PORT}`;
 
@@ -119,7 +96,6 @@ function createWindow() {
 app.on('ready', () => {
   createWindow();
   startExpressServer();
-  startVlcPlayer();
   
   checkServerReady(() => {
     console.log('[Electron] Servidor pronto! Carregando interface...');
@@ -133,9 +109,6 @@ app.on('window-all-closed', () => {
   console.log('[Electron] Fechando aplicativo e encerrando servidor background...');
   if (serverProcess) {
     serverProcess.kill('SIGINT');
-  }
-  if (vlcProcess) {
-    vlcProcess.kill('SIGINT');
   }
   if (process.platform !== 'darwin') {
     app.quit();

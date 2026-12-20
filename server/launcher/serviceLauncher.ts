@@ -13,9 +13,7 @@ export type LauncherServiceId =
   | "ffmpeg_live"
   | "worker"
   | "video_analyzer"
-  | "chapter_detector"
-  | "vlc_player"
-  | "vlc_sync";
+  | "chapter_detector";
 
 export interface ServiceDefinition {
   id: LauncherServiceId;
@@ -111,24 +109,6 @@ const SERVICE_DEFS: ServiceDefinition[] = [
     requiresArg: true,
     argPlaceholder: "Caminho do vídeo para detectar cenas",
   },
-  {
-    id: "vlc_player",
-    name: "Player VLC Nativo (Python)",
-    description: "Abre o reprodutor nativo vlc_player.py sincronizado ao vivo com o servidor FPlayout.",
-    commandLabel: "python vlc_player.py",
-    scriptFile: "vlc_player.py",
-    kind: "python",
-    supportsAutoLaunch: true,
-  },
-  {
-    id: "vlc_sync",
-    name: "Daemon VLC Sync (HTTP)",
-    description: "Executa vlc-sync.js para comandar remotamente uma instância do VLC Media Player via HTTP.",
-    commandLabel: "node vlc-sync.js",
-    scriptFile: "vlc-sync.js",
-    kind: "node",
-    supportsAutoLaunch: true,
-  },
 ];
 
 function detectPythonBinary(): string | null {
@@ -198,8 +178,6 @@ export class ServiceLauncher {
     return {
       ffmpeg_live: true,
       worker: false,
-      vlc_player: false,
-      vlc_sync: false,
       ...(cfg.autoLaunchServices || {}),
     };
   }
@@ -261,10 +239,6 @@ export class ServiceLauncher {
         return { bin: tsxBin, args: [path.join(cwd, "data_worker.ts")] };
       }
       return { bin: process.platform === "win32" ? "npx.cmd" : "npx", args: ["tsx", "data_worker.ts"] };
-    }
-
-    if (def.id === "vlc_sync") {
-      return { bin: process.execPath, args: [path.join(cwd, "vlc-sync.js")] };
     }
 
     if (def.kind === "python" && def.scriptFile) {

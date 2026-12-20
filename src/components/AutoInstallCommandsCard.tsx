@@ -31,7 +31,7 @@ export default function AutoInstallCommandsCard({ compact = false }: AutoInstall
 
   const linuxLocalCmd = `chmod +x instalar_linux.sh && sudo bash instalar_linux.sh`;
   const linuxRemoteCmd = `curl -sSL "${originUrl}/api/system/installer/instalar_linux.sh" -o instalar_linux.sh && sudo bash instalar_linux.sh`;
-  const linuxOneLinerSystemd = `sudo bash -c 'apt-get update -y && apt-get install -y curl ffmpeg chromium python3 python3-pip vlc fonts-dejavu-core && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs && npm install && npm run build && cat > /etc/systemd/system/fplayout.service <<EOF
+  const linuxOneLinerSystemd = `sudo bash -c 'apt-get update -y && apt-get install -y curl ffmpeg chromium python3 python3-pip fonts-dejavu-core && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs && npm install && npm run build && cat > /etc/systemd/system/fplayout.service <<EOF
 [Unit]
 Description=FPlayout MCR 24/7
 After=network-online.target
@@ -128,7 +128,7 @@ schtasks /Delete /TN "FPlayoutMCR_AutoStart" /F`;
               </span>
             </h3>
             <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-              Instala Node.js 22 LTS, FFmpeg, Chromium, Python, VLC, compila o painel, libera a porta 3000 e configura inicialização automática após reiniciar o sistema.
+              Instala Node.js 22 LTS, FFmpeg, Chromium e Python, compila o painel, libera a porta 3000 e configura inicialização automática após reiniciar o sistema.
             </p>
           </div>
         </div>
@@ -241,7 +241,7 @@ schtasks /Delete /TN "FPlayoutMCR_AutoStart" /F`;
                 instalar_dependencias.bat (Duplo clique)
               </span>
               <span className="text-slate-400 text-[11px] leading-relaxed block">
-                Instala automaticamente Node.js LTS, FFmpeg, Python 3.12 (+ bibliotecas), VLC 64-bit, compila o sistema, libera a porta 3000 e registra o serviço no Agendador de Tarefas do Windows.
+                Instala automaticamente Node.js LTS, FFmpeg e Python 3.12 (+ bibliotecas), compila o sistema, libera a porta 3000 e registra o serviço no Agendador de Tarefas do Windows.
               </span>
             </div>
             <div className="bg-[#0A0A0A] p-3.5 rounded-xl border border-[#252A33]">
