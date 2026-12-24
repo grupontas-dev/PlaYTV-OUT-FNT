@@ -20,6 +20,7 @@ export interface CompositorStatus {
   available: boolean;
   active: boolean;
   mode: "chromium" | "fallback";
+  captureMode?: "screencast" | "screenshot";
   browserPath: string | null;
   width: number;
   height: number;
@@ -147,9 +148,14 @@ export class HtmlOverlayCompositor {
   private targetFps = 60;
   private pipeFps = 60;
   private idleMode = false;
+  private captureMode: "screencast" | "screenshot" = "screencast";
+  private screencastActive = false;
+  private screencastSawFrame = false;
+  private screencastWatchdog: NodeJS.Timeout | null = null;
   private actualFps = 0;
   private frameCounter = 0;
   private lastFpsTick = performance.now();
+  private lastFrameAt = 0;
   private latestPng: Buffer = TRANSPARENT_1X1_PNG;
   private lastError: string | null = null;
   private readonly PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -180,7 +186,7 @@ export class HtmlOverlayCompositor {
     if (this.idleMode === idle) return;
     this.idleMode = idle;
     if (this.isActive()) {
-      this.startCaptureLoop();
+      void this.applyCaptureMode();
     }
   }
 
@@ -189,6 +195,7 @@ export class HtmlOverlayCompositor {
       available: this.isAvailable(),
       active: this.isActive(),
       mode: this.isActive() ? "chromium" : "fallback",
+      captureMode: this.captureMode,
       browserPath: this.browserInfo?.path || null,
       width: this.width,
       height: this.height,
@@ -216,7 +223,7 @@ export class HtmlOverlayCompositor {
 
     if (this.isActive()) {
       await this.resize(this.width, this.height);
-      if (fpsChanged) this.startCaptureLoop();
+      if (fpsChanged) void this.applyCaptureMode();
       return true;
     }
 
@@ -224,9 +231,9 @@ export class HtmlOverlayCompositor {
     this.lastError = null;
     try {
       await this.launchBrowser();
-      this.startCaptureLoop();
+      await this.applyCaptureMode();
       console.log(
-        `[Overlay HTML -> FFmpeg] Ativo via CDP nativo (${path.basename(this.browserInfo.path)}) · ${this.width}x${this.height} @ ${this.targetFps}fps`
+        `[Overlay HTML -> FFmpeg] Ativo via CDP nativo (${path.basename(this.browserInfo.path)} · ${this.captureMode}) · ${this.width}x${this.height} @ ${this.targetFps}fps`
       );
       return true;
     } catch (err: any) {
@@ -254,7 +261,11 @@ export class HtmlOverlayCompositor {
           deviceScaleFactor: 1,
           mobile: false
         });
-        await this.captureOneFrame();
+        if (this.screencastActive) {
+          await this.restartScreencast();
+        } else {
+          await this.captureOneFrame();
+        }
       } catch (err: any) {
         this.lastError = err?.message || "Falha ao redimensionar viewport HTML.";
       }
@@ -350,10 +361,9 @@ export class HtmlOverlayCompositor {
 
   public async stop() {
     this.running = false;
-    if (this.loopTimer) {
-      clearTimeout(this.loopTimer);
-      this.loopTimer = null;
-    }
+    this.stopPollingLoop();
+    this.clearScreencastWatchdog();
+    this.screencastActive = false;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -369,7 +379,7 @@ export class HtmlOverlayCompositor {
       if (!this.running) return;
       try {
         await this.launchBrowser();
-        this.startCaptureLoop();
+        await this.applyCaptureMode();
       } catch (err: any) {
         this.lastError = err?.message || "Erro ao reiniciar compositor HTML.";
         this.scheduleRestart();
@@ -439,17 +449,25 @@ export class HtmlOverlayCompositor {
     const debugPort = await getFreePort();
     this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fplayout_cdp_"));
 
+    const rasterThreads = Math.max(2, Math.min(4, os.cpus().length || 2));
+    const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
+    const useSoftwareGpu = process.platform === "linux" && !forceLinuxGpu;
+
     const args = [
       this.browserInfo.isHeadlessShell ? "--headless" : "--headless=new",
       "--no-sandbox",
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
-      ...(process.platform === "linux" ? ["--disable-gpu", "--disable-gpu-sandbox"] : []),
+      ...(useSoftwareGpu
+        ? ["--disable-gpu", "--disable-gpu-sandbox"]
+        : ["--ignore-gpu-blocklist", "--enable-gpu-rasterization", "--enable-zero-copy"]),
+      `--num-raster-threads=${rasterThreads}`,
       "--disable-extensions",
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
       "--disable-backgrounding-occluded-windows",
-      ...(process.platform !== "linux" ? ["--disable-frame-rate-limit", "--disable-gpu-vsync"] : []),
+      "--disable-frame-rate-limit",
+      "--disable-gpu-vsync",
       "--disable-features=TranslateUI",
       "--mute-audio",
       "--autoplay-policy=no-user-gesture-required",
@@ -516,6 +534,10 @@ export class HtmlOverlayCompositor {
     this.ws!.on("message", (raw: WebSocket.RawData) => {
       try {
         const msg = JSON.parse(raw.toString());
+        if (msg.method === "Page.screencastFrame" && msg.params) {
+          this.handleScreencastFrame(msg.params);
+          return;
+        }
         if (msg.id && this.pending.has(msg.id)) {
           const p = this.pending.get(msg.id)!;
           this.pending.delete(msg.id);
@@ -530,6 +552,8 @@ export class HtmlOverlayCompositor {
     });
 
     this.ws!.on("close", () => {
+      this.screencastActive = false;
+      this.clearScreencastWatchdog();
       if (this.connected) {
         this.connected = false;
         if (this.running) {
@@ -573,21 +597,153 @@ export class HtmlOverlayCompositor {
     } catch {}
   }
 
-  private startCaptureLoop() {
+  private stopPollingLoop() {
     if (this.loopTimer) {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
+  }
+
+  private clearScreencastWatchdog() {
+    if (this.screencastWatchdog) {
+      clearTimeout(this.screencastWatchdog);
+      this.screencastWatchdog = null;
+    }
+  }
+
+  private recordAcceptedFrame(buf: Buffer) {
+    this.latestPng = buf;
+    this.lastError = null;
+    this.lastFrameAt = performance.now();
+    this.frameCounter++;
+    const now = this.lastFrameAt;
+    if (now - this.lastFpsTick >= 1000) {
+      this.actualFps = Number(((this.frameCounter * 1000) / (now - this.lastFpsTick)).toFixed(1));
+      this.frameCounter = 0;
+      this.lastFpsTick = now;
+    }
+  }
+
+  private getScreencastDimensions(): { maxWidth: number; maxHeight: number } {
+    // On CPU-only Linux hosts, cap screencast encode to 1280x720 (55% fewer pixels, much higher overlay FPS);
+    // FFmpeg scales the RGBA alpha canvas cleanly to output resolution. GPU hosts keep full native resolution.
+    const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
+    if (process.platform === "linux" && !forceLinuxGpu && this.width > 1280) {
+      const ratio = this.height / Math.max(1, this.width);
+      return {
+        maxWidth: 1280,
+        maxHeight: Math.max(180, Math.round(1280 * ratio))
+      };
+    }
+    return { maxWidth: this.width, maxHeight: this.height };
+  }
+
+  private handleScreencastFrame(params: { data?: string; sessionId?: number }) {
+    // ACK immediately BEFORE decoding base64 so Chromium renders the next frame in parallel
+    if (params.sessionId !== undefined && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        const ackId = this.msgSeq++;
+        this.ws.send(
+          JSON.stringify({
+            id: ackId,
+            method: "Page.screencastFrameAck",
+            params: { sessionId: params.sessionId }
+          })
+        );
+      } catch {}
+    }
+
+    if (!params.data) return;
+    this.screencastSawFrame = true;
+    this.clearScreencastWatchdog();
+    try {
+      const buf = Buffer.from(params.data, "base64");
+      if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
+        this.recordAcceptedFrame(buf);
+      }
+    } catch {}
+  }
+
+  private async stopScreencastQuietly() {
+    this.clearScreencastWatchdog();
+    if (!this.screencastActive) return;
+    this.screencastActive = false;
+    try {
+      if (this.isActive()) {
+        await this.sendCdp("Page.stopScreencast", {}, 2000);
+      }
+    } catch {}
+  }
+
+  private async restartScreencast() {
+    await this.stopScreencastQuietly();
+    await this.startScreencast();
+  }
+
+  private async startScreencast(): Promise<boolean> {
+    if (!this.isActive()) return false;
+    this.stopPollingLoop();
+    this.screencastSawFrame = false;
+    const { maxWidth, maxHeight } = this.getScreencastDimensions();
+    try {
+      await this.sendCdp(
+        "Page.startScreencast",
+        {
+          format: "png",
+          everyNthFrame: 1,
+          maxWidth,
+          maxHeight
+        },
+        3000
+      );
+      this.screencastActive = true;
+      this.captureMode = "screencast";
+      // Grab an immediate frame once so latestPng is fresh right after mode change
+      void this.captureOneFrame();
+      // Fallback to fast polling only if screencast fails to deliver its initial frame
+      this.clearScreencastWatchdog();
+      this.screencastWatchdog = setTimeout(() => {
+        if (this.running && !this.idleMode && this.screencastActive && !this.screencastSawFrame) {
+          this.captureMode = "screenshot";
+          void this.stopScreencastQuietly();
+          this.startCaptureLoop();
+        }
+      }, 3000);
+      this.screencastWatchdog.unref?.();
+      return true;
+    } catch {
+      this.screencastActive = false;
+      this.captureMode = "screenshot";
+      return false;
+    }
+  }
+
+  private async applyCaptureMode() {
+    if (!this.running || !this.isActive()) return;
+    if (this.idleMode) {
+      await this.stopScreencastQuietly();
+      this.captureMode = "screenshot";
+      this.startCaptureLoop();
+      return;
+    }
+    const ok = await this.startScreencast();
+    if (!ok) {
+      this.startCaptureLoop();
+    }
+  }
+
+  private startCaptureLoop() {
+    this.stopPollingLoop();
     let nextTickAt = performance.now();
     const tick = async () => {
-      if (!this.running) return;
+      if (!this.running || this.screencastActive) return;
       const effectiveFps = this.idleMode ? 1 : this.targetFps;
       const intervalMs = 1000 / Math.max(1, effectiveFps);
       nextTickAt += intervalMs;
 
       const t0 = performance.now();
       await this.captureOneFrame();
-      if (!this.running) return;
+      if (!this.running || this.screencastActive) return;
 
       const now = performance.now();
       const elapsed = Math.max(0, now - t0);
@@ -595,20 +751,15 @@ export class HtmlOverlayCompositor {
         nextTickAt = now;
       }
 
-      // Adaptive breather: lock straight onto 60fps when frames render quickly,
-      // and yield proportionally on CPU-only software renderers so FFmpeg/HTTP never starve.
+      // Give the overlay compositor maximum throughput with minimal cooperative yield
       let delay: number;
       if (this.idleMode) {
         delay = Math.max(500, Math.round(nextTickAt - now));
-      } else if (elapsed <= intervalMs * 0.75) {
-        delay = Math.max(2, Math.round(nextTickAt - now));
+      } else if (elapsed <= intervalMs * 0.85) {
+        delay = Math.max(1, Math.round(nextTickAt - now));
       } else {
-        const breather =
-          process.platform === "linux"
-            ? Math.max(18, Math.min(80, Math.round(elapsed * 0.45)))
-            : Math.max(4, Math.min(40, Math.round(elapsed * 0.2)));
-        delay = breather;
-        nextTickAt = now + breather;
+        delay = process.platform === "linux" ? 6 : 2;
+        nextTickAt = now + delay;
       }
 
       this.loopTimer = setTimeout(() => {
@@ -617,7 +768,7 @@ export class HtmlOverlayCompositor {
     };
     this.loopTimer = setTimeout(() => {
       void tick();
-    }, 50);
+    }, 20);
   }
 
   private async captureOneFrame() {
@@ -637,21 +788,14 @@ export class HtmlOverlayCompositor {
       if (shot?.data) {
         const buf = Buffer.from(shot.data, "base64");
         if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
-          this.latestPng = buf;
-          this.lastError = null;
-          this.frameCounter++;
-          const now = performance.now();
-          if (now - this.lastFpsTick >= 1000) {
-            this.actualFps = Number(((this.frameCounter * 1000) / (now - this.lastFpsTick)).toFixed(1));
-            this.frameCounter = 0;
-            this.lastFpsTick = now;
-          }
+          this.recordAcceptedFrame(buf);
         }
       }
     } catch (err: any) {
       const msg = String(err?.message || "");
       if (msg.includes("desconectado") || msg.includes("closed")) {
         this.connected = false;
+        this.screencastActive = false;
         if (this.running) this.scheduleRestart();
       } else {
         this.lastError = msg.slice(0, 140) || "Erro ao capturar frame HTML.";

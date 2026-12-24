@@ -1575,8 +1575,8 @@ export class BroadcastEngine {
   }
 
   private getFfmpegOverlayCoords(position: string, width: number, height: number): { x: string; y: string } {
-    const padX = Math.round(width * 0.03);
-    const padY = Math.round(height * 0.04);
+    const padX = Math.round(width * 0.045);
+    const padY = Math.round(height * 0.06);
     switch (position) {
       case "top-left":
         return { x: `${padX}`, y: `${padY}` };
@@ -1779,9 +1779,9 @@ export class BroadcastEngine {
         filterParts.push(`[0:v]setsar=1[base0]`);
       }
 
-      // Use fast_bilinear and align frame cadence to effectiveFps for smooth 60fps overlay compositing
+      // Align overlay cadence first so duplicate frames do not trigger extra RGBA conversion work
       filterParts.push(
-        `[${ovInputIdx}:v]scale=${width}:${height}:flags=fast_bilinear,fps=${effectiveFps},format=rgba[ovscaled]`
+        `[${ovInputIdx}:v]fps=${effectiveFps},scale=${width}:${height}:flags=fast_bilinear,format=rgba[ovscaled]`
       );
       filterParts.push(
         `[base0][ovscaled]overlay=0:0:eof_action=repeat:shortest=0:format=${useYuvOverlay ? "yuv420" : "auto"}${encoderSpec.postFilterSuffix}[vout]`

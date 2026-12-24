@@ -151,6 +151,37 @@ export interface PlayoutConfig {
   subtitlesCcInM3u8?: boolean;
   subtitlesPreferredLang?: string;
   subtitlesFontSize?: number;
+
+  // Consulta de Atualizações via GitHub
+  githubUpdateRepo?: string;
+  githubUpdateChannel?: "stable" | "prerelease";
+  githubUpdateAutoCheck?: boolean;
+}
+
+export interface GitHubReleaseInfo {
+  source: "release" | "tag";
+  tagName: string;
+  version: string;
+  name: string;
+  body: string;
+  publishedAt: string | null;
+  prerelease: boolean;
+  htmlUrl: string;
+  compareUrl: string | null;
+}
+
+export interface GitHubUpdateStatus {
+  currentVersion: string;
+  repo: string;
+  channel: "stable" | "prerelease";
+  autoCheck: boolean;
+  hasGithubToken: boolean;
+  checkedAt: number | null;
+  fromCache: boolean;
+  updateAvailable: boolean;
+  comparison: -1 | 0 | 1 | null;
+  latest: GitHubReleaseInfo | null;
+  error: string | null;
 }
 
 export interface NowPlayingState {

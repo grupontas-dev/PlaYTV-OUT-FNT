@@ -104,6 +104,7 @@ async function startServer() {
       req.method !== "HEAD" &&
       (p.startsWith("/api/controls/") ||
         p.startsWith("/api/breaks/batch/") ||
+        p.startsWith("/api/updates/") ||
         p === "/api/schedules/clear" ||
         p === "/api/schedules/fill-to-hour" ||
         p === "/api/tmdb/sync-ratings");
@@ -8667,7 +8668,10 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       subtitlesBurnAllDialogue,
       subtitlesCcInM3u8,
       subtitlesPreferredLang,
-      subtitlesFontSize
+      subtitlesFontSize,
+      githubUpdateRepo,
+      githubUpdateChannel,
+      githubUpdateAutoCheck
     } = req.body;
 
     const validCorners = ["top-right", "top-left", "bottom-right", "bottom-left"];
@@ -8749,11 +8753,339 @@ Retorne sua resposta estritamente no seguinte formato JSON.
         subtitlesFontSize !== undefined && Number.isFinite(Number(subtitlesFontSize))
           ? Math.max(12, Math.min(48, Math.round(Number(subtitlesFontSize))))
           : undefined,
+      githubUpdateRepo:
+        githubUpdateRepo !== undefined ? normalizeGithubRepo(String(githubUpdateRepo)) : undefined,
+      githubUpdateChannel:
+        githubUpdateChannel !== undefined && (githubUpdateChannel === "stable" || githubUpdateChannel === "prerelease")
+          ? githubUpdateChannel
+          : undefined,
+      githubUpdateAutoCheck:
+        githubUpdateAutoCheck !== undefined ? Boolean(githubUpdateAutoCheck) : undefined,
     });
 
     console.log("[Config] Configurações salvas com sucesso no banco de dados local.");
     res.json({ success: true, config: db.getConfig() });
   });
+
+  // ==========================================
+  // --- CONSULTA DE ATUALIZAÇÕES VIA GITHUB ---
+  // ==========================================
+  const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+  const UPDATE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+  function normalizeGithubRepo(raw: string): string {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    let candidate = trimmed;
+    if (/^https?:\/\//i.test(candidate)) {
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.hostname.toLowerCase() !== "github.com" && parsed.hostname.toLowerCase() !== "www.github.com") {
+          return "";
+        }
+        const parts = parsed.pathname.split("/").filter(Boolean);
+        if (parts.length < 2) return "";
+        candidate = `${parts[0]}/${parts[1]}`;
+      } catch {
+        return "";
+      }
+    }
+    candidate = candidate.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+    return GITHUB_REPO_RE.test(candidate) ? candidate : "";
+  }
+
+  function safeGithubUrl(raw: any): string {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    try {
+      const parsed = new URL(text);
+      if (parsed.protocol === "https:" && parsed.hostname.toLowerCase() === "github.com") {
+        return parsed.toString();
+      }
+    } catch {}
+    return "";
+  }
+
+  function getLocalAppVersion(): string {
+    try {
+      const pkgPath = path.resolve(process.cwd(), "package.json");
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {}
+    return "1.0.0";
+  }
+
+  function parseSemver(raw: string): { major: number; minor: number; patch: number; pre: string[] } | null {
+    const clean = String(raw || "").trim().replace(/^[vV]/, "");
+    const m = clean.match(/^(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+    if (!m) return null;
+    return {
+      major: Number(m[1]),
+      minor: Number(m[2]),
+      patch: m[3] ? Number(m[3]) : 0,
+      pre: m[4] ? m[4].split(".") : [],
+    };
+  }
+
+  function compareSemver(aRaw: string, bRaw: string): -1 | 0 | 1 | null {
+    const a = parseSemver(aRaw);
+    const b = parseSemver(bRaw);
+    if (!a || !b) return null;
+    if (a.major !== b.major) return a.major > b.major ? 1 : -1;
+    if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
+    if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
+    if (a.pre.length === 0 && b.pre.length === 0) return 0;
+    if (a.pre.length === 0) return 1;
+    if (b.pre.length === 0) return -1;
+    const len = Math.max(a.pre.length, b.pre.length);
+    for (let i = 0; i < len; i++) {
+      const ai = a.pre[i];
+      const bi = b.pre[i];
+      if (ai === undefined) return -1;
+      if (bi === undefined) return 1;
+      const aNum = /^\d+$/.test(ai);
+      const bNum = /^\d+$/.test(bi);
+      if (aNum && bNum) {
+        const diff = Number(ai) - Number(bi);
+        if (diff !== 0) return diff > 0 ? 1 : -1;
+      } else if (aNum !== bNum) {
+        return aNum ? -1 : 1;
+      } else if (ai !== bi) {
+        return ai > bi ? 1 : -1;
+      }
+    }
+    return 0;
+  }
+
+  function cleanVersionLabel(tag: string): string {
+    return String(tag || "").trim().replace(/^[vV]/, "") || "0.0.0";
+  }
+
+  const githubUpdateCache: {
+    key: string;
+    checkedAt: number;
+    latest: {
+      source: "release" | "tag";
+      tagName: string;
+      version: string;
+      name: string;
+      body: string;
+      publishedAt: string | null;
+      prerelease: boolean;
+      htmlUrl: string;
+      compareUrl: string | null;
+    } | null;
+    error: string | null;
+  } = {
+    key: "",
+    checkedAt: 0,
+    latest: null,
+    error: null,
+  };
+
+  function buildGithubUpdatePayload(repo: string, channel: "stable" | "prerelease", fromCache: boolean, errorOverride?: string | null) {
+    const cfg = db.getConfig();
+    const currentVersion = getLocalAppVersion();
+    const cacheMatches = githubUpdateCache.key === `${repo}|${channel}` && githubUpdateCache.checkedAt > 0;
+    const latest = cacheMatches ? githubUpdateCache.latest : null;
+    const err = errorOverride !== undefined ? errorOverride : cacheMatches ? githubUpdateCache.error : null;
+    const comparison = latest ? compareSemver(latest.version, currentVersion) : null;
+    const updateAvailable = comparison === 1;
+
+    return {
+      currentVersion,
+      repo,
+      channel,
+      autoCheck: Boolean(cfg.githubUpdateAutoCheck),
+      hasGithubToken: Boolean((process.env.GITHUB_TOKEN || "").trim()),
+      checkedAt: cacheMatches ? githubUpdateCache.checkedAt : null,
+      fromCache,
+      updateAvailable,
+      comparison,
+      latest,
+      error: err,
+    };
+  }
+
+  async function runGithubUpdateCheck(repoRaw: string, channelRaw: "stable" | "prerelease", force = false) {
+    const repo = normalizeGithubRepo(repoRaw);
+    const channel: "stable" | "prerelease" = channelRaw === "prerelease" ? "prerelease" : "stable";
+    if (!repo) {
+      return buildGithubUpdatePayload(
+        "",
+        channel,
+        false,
+        "Formato de repositório inválido. Use usuario/repositorio ou https://github.com/usuario/repositorio."
+      );
+    }
+
+    const cacheKey = `${repo}|${channel}`;
+    const now = Date.now();
+    if (!force && githubUpdateCache.key === cacheKey && now - githubUpdateCache.checkedAt < UPDATE_CACHE_TTL_MS) {
+      return buildGithubUpdatePayload(repo, channel, true);
+    }
+
+    const [owner, name] = repo.split("/");
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": `FPlayout/${getLocalAppVersion()}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+    const token = (process.env.GITHUB_TOKEN || "").trim();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const currentVersion = getLocalAppVersion();
+    const fetchJson = async (url: string) => {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 8000);
+      timer.unref?.();
+      try {
+        const res = await fetch(url, { headers, signal: ac.signal });
+        let data: any = null;
+        try {
+          data = await res.json();
+        } catch {}
+        return { ok: res.ok, status: res.status, data };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    try {
+      const relUrl =
+        channel === "stable"
+          ? `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/releases/latest`
+          : `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/releases?per_page=10`;
+
+      const relRes = await fetchJson(relUrl);
+
+      let latest: typeof githubUpdateCache.latest = null;
+      let errMsg: string | null = null;
+
+      if (relRes.ok) {
+        const releaseObj =
+          channel === "stable"
+            ? relRes.data
+            : Array.isArray(relRes.data)
+              ? relRes.data.find((r: any) => r && !r.draft)
+              : null;
+
+        if (releaseObj && releaseObj.tag_name) {
+          const tagName = String(releaseObj.tag_name).trim();
+          const ver = cleanVersionLabel(tagName);
+          const compareCandidate = `https://github.com/${owner}/${name}/compare/v${encodeURIComponent(currentVersion)}...${encodeURIComponent(tagName)}`;
+          latest = {
+            source: "release",
+            tagName,
+            version: ver,
+            name: String(releaseObj.name || tagName).trim().slice(0, 140),
+            body: String(releaseObj.body || "").trim().slice(0, 4000),
+            publishedAt: releaseObj.published_at ? String(releaseObj.published_at) : null,
+            prerelease: Boolean(releaseObj.prerelease),
+            htmlUrl: safeGithubUrl(releaseObj.html_url) || `https://github.com/${owner}/${name}/releases/tag/${encodeURIComponent(tagName)}`,
+            compareUrl: ver !== currentVersion ? safeGithubUrl(compareCandidate) : null,
+          };
+        }
+      } else if (relRes.status === 403 || relRes.status === 429) {
+        errMsg = token
+          ? "Limite da API do GitHub atingido ou token sem permissão para este repositório."
+          : "Limite de consultas gratuitas do GitHub atingido. Aguarde alguns minutos ou defina GITHUB_TOKEN.";
+      } else if (relRes.status === 401) {
+        errMsg = "GITHUB_TOKEN inválido ou expirado no servidor.";
+      }
+
+      // If no releases exist (404 or empty list), fall back to Git tags
+      if (!latest && !errMsg) {
+        const tagsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/tags?per_page=10`;
+        const tagsRes = await fetchJson(tagsUrl);
+        if (tagsRes.ok && Array.isArray(tagsRes.data) && tagsRes.data.length > 0) {
+          const firstTag = tagsRes.data[0];
+          const tagName = String(firstTag?.name || "").trim();
+          if (tagName) {
+            const ver = cleanVersionLabel(tagName);
+            const compareCandidate = `https://github.com/${owner}/${name}/compare/v${encodeURIComponent(currentVersion)}...${encodeURIComponent(tagName)}`;
+            latest = {
+              source: "tag",
+              tagName,
+              version: ver,
+              name: tagName,
+              body: "",
+              publishedAt: null,
+              prerelease: /-/.test(ver),
+              htmlUrl: `https://github.com/${owner}/${name}/releases/tag/${encodeURIComponent(tagName)}`,
+              compareUrl: ver !== currentVersion ? safeGithubUrl(compareCandidate) : null,
+            };
+          }
+        } else if (tagsRes.status === 404 && relRes.status === 404) {
+          errMsg = "Repositório não encontrado ou privado (configure GITHUB_TOKEN se for privado).";
+        } else if (tagsRes.status === 403 || tagsRes.status === 429) {
+          errMsg = "Limite de consultas da API do GitHub atingido.";
+        } else if (!errMsg) {
+          errMsg = "Nenhuma Release ou Tag encontrada neste repositório GitHub.";
+        }
+      }
+
+      githubUpdateCache.key = cacheKey;
+      githubUpdateCache.checkedAt = now;
+      githubUpdateCache.latest = latest;
+      githubUpdateCache.error = errMsg;
+
+      return buildGithubUpdatePayload(repo, channel, false);
+    } catch (err: any) {
+      const msg =
+        err?.name === "AbortError"
+          ? "Tempo esgotado ao consultar o GitHub."
+          : "Falha de conexão ao consultar a API do GitHub.";
+      githubUpdateCache.key = cacheKey;
+      githubUpdateCache.checkedAt = now;
+      githubUpdateCache.latest = null;
+      githubUpdateCache.error = msg;
+      return buildGithubUpdatePayload(repo, channel, false);
+    }
+  }
+
+  app.get("/api/updates/status", (req, res) => {
+    const cfg = db.getConfig();
+    const repo = normalizeGithubRepo(String(cfg.githubUpdateRepo || ""));
+    const channel: "stable" | "prerelease" =
+      cfg.githubUpdateChannel === "prerelease" ? "prerelease" : "stable";
+    res.json(buildGithubUpdatePayload(repo, channel, true));
+  });
+
+  app.post("/api/updates/check", async (req, res) => {
+    const cfg = db.getConfig();
+    const repoRaw =
+      req.body?.repo !== undefined ? String(req.body.repo) : String(cfg.githubUpdateRepo || "");
+    const channel: "stable" | "prerelease" =
+      req.body?.channel === "prerelease" || (req.body?.channel === undefined && cfg.githubUpdateChannel === "prerelease")
+        ? "prerelease"
+        : "stable";
+    const force = Boolean(req.body?.force);
+
+    const payload = await runGithubUpdateCheck(repoRaw, channel, force);
+    if (!payload.repo) {
+      res.status(400).json(payload);
+      return;
+    }
+    res.json(payload);
+  });
+
+  // Optional background check every 6h (only when user explicitly enables autoCheck & configures a repo)
+  const triggerAutoUpdateCheck = () => {
+    const cfg = db.getConfig();
+    if (!cfg.githubUpdateAutoCheck || !cfg.githubUpdateRepo) return;
+    const ch: "stable" | "prerelease" =
+      cfg.githubUpdateChannel === "prerelease" ? "prerelease" : "stable";
+    void runGithubUpdateCheck(cfg.githubUpdateRepo, ch, false);
+  };
+  const bootUpdateTimer = setTimeout(triggerAutoUpdateCheck, 20000);
+  bootUpdateTimer.unref?.();
+  const periodicUpdateTimer = setInterval(triggerAutoUpdateCheck, 6 * 60 * 60 * 1000);
+  periodicUpdateTimer.unref?.();
 
   // ==========================================
   // --- ENDPOINTS DE BACKUP, SNAPSHOTS E ARQUIVOS MÍDIA LOCAIS ---

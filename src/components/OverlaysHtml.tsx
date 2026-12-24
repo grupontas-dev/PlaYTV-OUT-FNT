@@ -112,14 +112,14 @@ const RATING_META: Record<string, { bg: string; label: string; desc: string }> =
 function getCornerClasses(position: CornerPosition = "top-right"): string {
   switch (position) {
     case "top-left":
-      return "top-10 left-14";
+      return "top-16 left-20";
     case "bottom-left":
-      return "bottom-12 left-14";
+      return "bottom-16 left-20";
     case "bottom-right":
-      return "bottom-12 right-14";
+      return "bottom-16 right-20";
     case "top-right":
     default:
-      return "top-10 right-14";
+      return "top-16 right-20";
   }
 }
 
@@ -335,6 +335,16 @@ function CustomOverlayLayer({
       overlay.position === "center"
         ? `translate(-50%, -50%) scale(${overlay.scale || 1})`
         : `scale(${overlay.scale || 1})`;
+    const transformOriginStyle =
+      overlay.position === "top-left"
+        ? "top left"
+        : overlay.position === "top-right"
+          ? "top right"
+          : overlay.position === "bottom-left"
+            ? "bottom left"
+            : overlay.position === "bottom-right"
+              ? "bottom right"
+              : "center center";
 
     return (
       <div
@@ -345,7 +355,8 @@ function CustomOverlayLayer({
           className={`absolute ${posClass}`}
           style={{
             opacity: Math.max(0.1, Math.min(1, overlay.opacity || 1)),
-            transform: transformStyle
+            transform: transformStyle,
+            transformOrigin: transformOriginStyle
           }}
         >
           {isVideoAsset ? (
@@ -593,7 +604,7 @@ export default function OverlaysHtml() {
     elapsed <= 15 ||
     (totalDur > 0 && totalDur - elapsed <= 20);
   const ltEnabled = data.showAutoLowerThird !== false && showProgramGraphics && ltInWindow;
-  const ltPos = data.autoLowerThirdPosition === "bottom-right" ? "bottom-12 right-14" : "bottom-12 left-14";
+  const ltPos = data.autoLowerThirdPosition === "bottom-right" ? "bottom-16 right-20" : "bottom-16 left-20";
   const ltAccent = data.autoLowerThirdAccentColor || "#6366f1";
   const ltNowLabel = (data.autoLowerThirdNowLabel || "NO AR").trim();
   const ltNextLabel = (data.autoLowerThirdNextLabel || "A SEGUIR").trim();

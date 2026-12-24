@@ -41,13 +41,13 @@ export function getOverlayPositionClasses(
 ): string {
   switch (position) {
     case "top-left":
-      return "top-6 left-6";
+      return "top-16 left-20";
     case "top-right":
-      return "top-6 right-6";
+      return "top-16 right-20";
     case "bottom-left":
-      return "bottom-12 left-6";
+      return "bottom-16 left-20";
     case "bottom-right":
-      return "bottom-12 right-6";
+      return "bottom-16 right-20";
     case "center":
       return "top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2";
     case "fullscreen":

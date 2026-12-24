@@ -143,6 +143,7 @@ export default function App() {
     logs: any[];
     cachedIds: string[];
   }>({ active: [], logs: [], cachedIds: [] });
+  const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState<string>(() =>
     typeof window !== "undefined"
       ? new Date().toLocaleTimeString("pt-BR", { hour12: false })
@@ -190,6 +191,30 @@ export default function App() {
       window.alert = originalAlert;
     };
   }, []);
+
+  // Read cached GitHub update status (never triggers external GitHub requests directly)
+  useEffect(() => {
+    if (isOverlayOnly) return;
+    let cancelled = false;
+    const checkCachedUpdate = async () => {
+      try {
+        const res = await fetch("/api/updates/status");
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled && data?.updateAvailable && data?.latest?.version) {
+          setAvailableUpdateVersion(String(data.latest.version));
+        } else if (!cancelled) {
+          setAvailableUpdateVersion(null);
+        }
+      } catch {}
+    };
+    checkCachedUpdate();
+    const timer = setInterval(checkCachedUpdate, 30 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isOverlayOnly]);
 
   const fetchHeavyData = useCallback(async () => {
     try {
@@ -522,9 +547,23 @@ export default function App() {
         {/* Footer Version Stamp */}
         <footer className="h-8 px-4 lg:px-6 bg-[#0B0D10] border-t border-[#252A33] flex items-center justify-between text-[11px] font-mono text-slate-500 shrink-0">
           <span>{stationName} • Sistema de Transmissão Linear MCR</span>
-          <span className="text-slate-400 tabular-nums">
-            Versão {typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "1.0.0 • dev"}
-          </span>
+          <div className="flex items-center gap-3 tabular-nums">
+            {availableUpdateVersion && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveSection("settings");
+                  setSettingsSubTab("general");
+                }}
+                className="text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+              >
+                Nova versão v{availableUpdateVersion} disponível
+              </button>
+            )}
+            <span className="text-slate-400">
+              Versão {typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "1.0.0 • dev"}
+            </span>
+          </div>
         </footer>
       </div>
 

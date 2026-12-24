@@ -32,13 +32,15 @@ import {
   Zap,
   Sliders,
   Cloud,
-  Subtitles
+  Subtitles,
+  GitBranch
 } from "lucide-react";
 import { PlayoutConfig } from "../types.js";
 import EncoderSettingsPanel from "./EncoderSettingsPanel.js";
 import ServicesLauncherPanel from "./ServicesLauncherPanel.js";
 import CloudSyncPanel from "./CloudSyncPanel.js";
 import OfflineSlateCard from "./OfflineSlateCard.js";
+import GitHubUpdatesPanel from "./GitHubUpdatesPanel.js";
 
 interface SystemSettingsProps {
   config: PlayoutConfig | null;
@@ -53,7 +55,7 @@ interface SnapshotItem {
   createdAt: number;
 }
 
-type SettingsTab = "credentials" | "encoder" | "services" | "cloud" | "automation" | "graphics" | "backups" | "diagnostics" | "vps";
+type SettingsTab = "credentials" | "encoder" | "services" | "cloud" | "automation" | "graphics" | "backups" | "diagnostics" | "updates" | "vps";
 
 export default function SystemSettings({ config, onRefresh }: SystemSettingsProps) {
   // Active Tab
@@ -500,6 +502,7 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           { id: "graphics", label: "Grafismos", icon: Palette },
           { id: "backups", label: "Backups", icon: Database },
           { id: "diagnostics", label: "Diagnóstico", icon: Activity },
+          { id: "updates", label: "Atualizações", icon: GitBranch },
           { id: "vps", label: "Desempenho", icon: Zap }
         ].map((tab) => {
           const Icon = tab.icon;
@@ -1585,6 +1588,10 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       )}
 
       {/* TAB CONTENT 6: OTIMIZAÇÃO VPS BÁSICA */}
+      {activeTab === "updates" && (
+        <GitHubUpdatesPanel onConfigSaved={onRefresh} />
+      )}
+
       {activeTab === "vps" && (
         <div className="space-y-6 animate-fadeIn" id="tab-vps-content">
           
