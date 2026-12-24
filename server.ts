@@ -15,6 +15,7 @@ import { createServer as createViteServer } from "vite";
 import { PlayoutDatabase } from "./src/serverDb.js";
 import { Content, Asset, PlaylistScheduleItem, NowPlayingState, ContentCategory, AssetType, PlayoutLog, Series, SeriesEpisode, PlayoutConfig, ProgramSchedule, Playlist } from "./src/types.js";
 import { BroadcastEngine } from "./server/encoder/broadcastEngine.js";
+import { OptimizedCacheManager } from "./server/cacheManager.js";
 import { ServiceLauncher } from "./server/launcher/serviceLauncher.js";
 import { registerGoogleAdsRoutes } from "./server/ads/googleAdsService.js";
 import { runFfmpegDetection, probeMediaInfo } from "./src/ffmpegDetector.js";
@@ -159,6 +160,22 @@ async function startServer() {
     logId: string;
   }
   const activeDownloads = new Map<string, CacheStatus>();
+  const cacheManager = new OptimizedCacheManager({
+    cacheDir: CACHE_DIR,
+    subsCacheDir: path.join(DATA_DIR, "subs_cache"),
+    getMaxCacheMB: () => db.getConfig().vpsMaxCacheMB || 3072,
+    getProtectedIds: () => {
+      const ps = db.getNowPlaying();
+      const ids = new Set<string>();
+      if (ps.currentContent?.id) ids.add(ps.currentContent.id);
+      if (ps.nextContent?.id) ids.add(ps.nextContent.id);
+      if (ps.currentBreakAsset?.id) ids.add(ps.currentBreakAsset.id);
+      for (const id of activeDownloads.keys()) ids.add(id);
+      return ids;
+    },
+  });
+  // Async startup sweep to remove orphaned temp files and enforce vpsMaxCacheMB
+  void cacheManager.sweepAsync(false);
 
   interface DownloadLog {
     id: string;
@@ -1378,6 +1395,7 @@ async function startServer() {
   }
 
   let onPlayoutTransitionCallback: (() => void) | null = null;
+  let onPlayoutSeekCallback: ((seconds?: number) => void) | null = null;
   let lastEarlyEofSourceKey = "";
   let lastEarlyEofAt = 0;
 
@@ -1390,8 +1408,23 @@ async function startServer() {
     const cacheFileName = `${targetContent.id}${extName}`;
     const finalCachedPath = path.join(CACHE_DIR, cacheFileName);
 
-    if (fs.existsSync(finalCachedPath) || activeDownloads.has(targetContent.id)) return;
+    if (fs.existsSync(finalCachedPath) || activeDownloads.has(targetContent.id)) {
+      cacheManager.touch(targetContent.id);
+      return;
+    }
 
+    // Enforce vpsMaxCacheMB cap with LRU eviction before downloading
+    void cacheManager.canAcceptPreventiveDownload(activeDownloads.size).then((check) => {
+      if (!check.allowed) {
+        if (check.reason) console.log(`[Cache Manager] ${check.reason}`);
+        return;
+      }
+      if (fs.existsSync(finalCachedPath) || activeDownloads.has(targetContent.id)) return;
+      startPreventiveDownload(targetContent, finalCachedPath);
+    });
+  }
+
+  function startPreventiveDownload(targetContent: Content, finalCachedPath: string) {
     console.log(`[Cache Manager] Pré-carregando próxima mídia "${targetContent.title}" para transição sem buffer...`);
     const logId = "dl-" + Math.random().toString(36).substring(2, 9);
     const newLog: DownloadLog = {
@@ -1604,63 +1637,18 @@ async function startServer() {
 
     console.log(`[Playout] Iniciou: ${content.title} ${scheduleItem.chapterName ? `(${scheduleItem.chapterName})` : ""} (${initialElapsed}s)`);
 
-    // Delete previous content cache immediately since its exhibition is finished
+    // Delete previous content cache asynchronously and enforce LRU budget
     if (previousContent && previousContent.id && previousContent.id !== content.id) {
-      try {
-        if (fs.existsSync(CACHE_DIR)) {
-          const files = fs.readdirSync(CACHE_DIR);
-          for (const file of files) {
-            const id = file.split(".")[0];
-            if (id === previousContent.id) {
-              const filePath = path.join(CACHE_DIR, file);
-              console.log(`[Cache Manager] Exibição concluída. Deletando arquivo de cache imediatamente: ${file}`);
-              fs.unlink(filePath, (err) => {
-                if (err) console.warn(`[Cache Manager] Falha ao deletar arquivo de cache pós-exibição ${filePath}:`, err.message);
-              });
-            }
-          }
-        }
-      } catch (err) {
-        console.error("[Cache Manager Error] Falha ao deletar cache pós-exibição:", err);
-      }
+      void cacheManager.deleteByContentId(previousContent.id);
     }
-    // Also run general cleanExpiredCache immediately to keep storage tidy
     cleanExpiredCache();
     triggerPreventiveCacheForContent(nextContent);
     onPlayoutTransitionCallback?.();
   }
 
-  // Limpeza de cache expirado para liberar espaço em disco
+  // Async LRU cache sweep enforcing vpsMaxCacheMB and purging temp orphans
   function cleanExpiredCache() {
-    const playoutState = db.getNowPlaying();
-    const keepIds = new Set<string>();
-    if (playoutState.currentContent?.id) keepIds.add(playoutState.currentContent.id);
-    if (playoutState.nextContent?.id) keepIds.add(playoutState.nextContent.id);
-    if (playoutState.currentBreakAsset?.id) keepIds.add(playoutState.currentBreakAsset.id);
-    
-    // Also keep downloaded assets that are currently downloading
-    for (const id of activeDownloads.keys()) {
-      keepIds.add(id);
-    }
-
-    try {
-      if (fs.existsSync(CACHE_DIR)) {
-        const files = fs.readdirSync(CACHE_DIR);
-        for (const file of files) {
-          // Os arquivos de cache são nomeados com o ID do conteúdo
-          const id = file.split(".")[0];
-          if (id && !keepIds.has(id)) {
-            const filePath = path.join(CACHE_DIR, file);
-            console.log(`[Cache Manager] Liberando espaço em disco. Removendo cache expirado: ${file}`);
-            fs.unlink(filePath, (err) => {
-              if (err) console.warn(`[Cache Manager] Falha ao deletar cache expirado ${filePath}:`, err.message);
-            });
-          }
-        }
-      }
-    } catch (err) {
-      console.error("[Cache Manager Error] Falha ao rodar limpeza de cache vencido:", err);
-    }
+    void cacheManager.sweepAsync(true);
   }
 
   /**
@@ -1946,6 +1934,7 @@ async function startServer() {
     },
   });
   onPlayoutTransitionCallback = () => broadcastEngine.notifyPlayoutTransition();
+  onPlayoutSeekCallback = (seconds?: number) => broadcastEngine.notifyPlayoutSeek(seconds);
   broadcastEngine.init();
 
   const serviceLauncher = new ServiceLauncher({
@@ -2866,18 +2855,7 @@ async function startServer() {
   });
 
   app.get("/api/status", (req, res) => {
-    let cacheCount = 0;
-    let cacheSize = 0;
-    if (fs.existsSync(CACHE_DIR)) {
-      try {
-        const files = fs.readdirSync(CACHE_DIR);
-        cacheCount = files.length;
-        for (const file of files) {
-          const stats = fs.statSync(path.join(CACHE_DIR, file));
-          cacheSize += stats.size;
-        }
-      } catch (_) {}
-    }
+    const cacheStats = cacheManager.getCachedStats();
 
     const mem = process.memoryUsage();
     const totalMem = os.totalmem();
@@ -2909,14 +2887,10 @@ async function startServer() {
         usedMemPercent: Math.round((usedMem / totalMem) * 100),
         vpsEcoMode: cfg.vpsEcoMode !== false,
         vpsPollIntervalMs: cfg.vpsPollIntervalMs || 2000,
-        vpsMaxCacheMB: cfg.vpsMaxCacheMB || 3072,
+        vpsMaxCacheMB: cacheStats.maxCacheMB,
         vpsHardwareProfile: cfg.vpsHardwareProfile || "vps_basic"
       },
-      cache: {
-        fileCount: cacheCount,
-        totalSizeBytes: cacheSize,
-        totalSizeMB: Math.round(cacheSize / 1024 / 1024)
-      }
+      cache: cacheStats
     });
   });
 
@@ -2938,36 +2912,18 @@ async function startServer() {
     });
   });
 
-  // Clean local VPS cache & trigger memory release
-  app.post("/api/vps/clean-cache", (req, res) => {
-    let deletedCount = 0;
-    let freedBytes = 0;
-    if (fs.existsSync(CACHE_DIR)) {
-      try {
-        const files = fs.readdirSync(CACHE_DIR);
-        for (const file of files) {
-          const filePath = path.join(CACHE_DIR, file);
-          try {
-            const stats = fs.statSync(filePath);
-            freedBytes += stats.size;
-            fs.unlinkSync(filePath);
-            deletedCount++;
-          } catch (_) {}
-        }
-      } catch (e: any) {
-        console.warn("[VPS Cache Cleaner] Erro ao listar/remover arquivos de cache:", e.message);
-      }
-    }
-
+  // Clean local VPS cache & trigger memory release asynchronously
+  app.post("/api/vps/clean-cache", async (_req, res) => {
+    const { deletedCount, freedBytes } = await cacheManager.purgeAllAsync();
     if ((global as any).gc) {
       try { (global as any).gc(); } catch (_) {}
     }
-
+    const freedMB = Math.round(freedBytes / 1024 / 1024);
     res.json({
       success: true,
       deletedCount,
-      freedMB: Math.round(freedBytes / 1024 / 1024),
-      message: `Cache limpo com sucesso! ${deletedCount} arquivos apagados (${Math.round(freedBytes / 1024 / 1024)} MB liberados).`
+      freedMB,
+      message: `Cache limpo com sucesso! ${deletedCount} arquivos apagados (${freedMB} MB liberados).`
     });
   });
 
@@ -8443,27 +8399,47 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   });
 
   app.post("/api/controls/seek", (req, res) => {
-    const { seconds } = req.body;
-    if (seconds === undefined) {
-      res.status(400).json({ error: "seconds é obrigatório" });
+    const { seconds, deltaSeconds, percent } = req.body || {};
+    if (seconds === undefined && deltaSeconds === undefined && percent === undefined) {
+      res.status(400).json({ error: "Informe seconds, deltaSeconds ou percent." });
       return;
     }
 
     const nowPlaying = db.getNowPlaying();
-    const targetSeconds = Math.max(0, Number(seconds));
+    const isBreak = Boolean(nowPlaying.isBreakActive && nowPlaying.currentBreakAsset);
+    const activeDuration = isBreak
+      ? Math.max(0, Number(nowPlaying.currentBreakAsset?.duration || 0))
+      : Math.max(0, Number(nowPlaying.currentContent?.duration || 0));
+    const currentElapsed = isBreak
+      ? Number(nowPlaying.breakElapsedSeconds || 0)
+      : Number(nowPlaying.elapsedSeconds || 0);
 
-    if (nowPlaying.isBreakActive) {
-      const duration = nowPlaying.currentBreakAsset?.duration || 0;
-      const finalSec = Math.min(targetSeconds, duration);
-      db.updateNowPlaying({ breakElapsedSeconds: finalSec }, true);
-      res.json({ success: true, breakElapsedSeconds: finalSec });
-    } else if (nowPlaying.currentContent) {
-      const duration = nowPlaying.currentContent.duration || 0;
-      const finalSec = Math.min(targetSeconds, duration);
-      db.updateNowPlaying({ elapsedSeconds: finalSec }, true);
-      res.json({ success: true, elapsedSeconds: finalSec });
-    } else {
+    if (!isBreak && !nowPlaying.currentContent) {
       res.status(400).json({ error: "Nenhum conteúdo tocando no momento para realizar seek" });
+      return;
+    }
+
+    let rawTarget = currentElapsed;
+    if (seconds !== undefined && Number.isFinite(Number(seconds))) {
+      rawTarget = Number(seconds);
+    } else if (deltaSeconds !== undefined && Number.isFinite(Number(deltaSeconds))) {
+      rawTarget = currentElapsed + Number(deltaSeconds);
+    } else if (percent !== undefined && Number.isFinite(Number(percent))) {
+      const clampedPct = Math.max(0, Math.min(100, Number(percent)));
+      rawTarget = activeDuration > 0 ? (activeDuration * clampedPct) / 100 : 0;
+    }
+
+    const maxSeek = activeDuration > 1 ? activeDuration - 1 : activeDuration;
+    const finalSec = Math.max(0, activeDuration > 0 ? Math.min(Math.round(rawTarget), Math.floor(maxSeek)) : Math.round(rawTarget));
+
+    if (isBreak) {
+      db.updateNowPlaying({ breakElapsedSeconds: finalSec }, true);
+      onPlayoutSeekCallback?.(finalSec);
+      res.json({ success: true, breakElapsedSeconds: finalSec, seekSeconds: finalSec });
+    } else {
+      db.updateNowPlaying({ elapsedSeconds: finalSec }, true);
+      onPlayoutSeekCallback?.(finalSec);
+      res.json({ success: true, elapsedSeconds: finalSec, seekSeconds: finalSec });
     }
   });
 

@@ -30,20 +30,62 @@ import {
   Series
 } from "./types.js";
 
-const Dashboard = lazy(() => import("./components/Dashboard.js"));
-const AssetsLibrary = lazy(() => import("./components/AssetsLibrary.js"));
-const SchedulesGrid = lazy(() => import("./components/SchedulesGrid.js"));
-const SystemSettings = lazy(() => import("./components/SystemSettings.js"));
-const OverlaysHtml = lazy(() => import("./components/OverlaysHtml.js"));
-const OverlaysManager = lazy(() => import("./components/OverlaysManager.js"));
-const FileExplorer = lazy(() => import("./components/FileExplorer.js"));
-const ProgramScheduler = lazy(() => import("./components/ProgramScheduler.js"));
-const PlaylistsManager = lazy(() => import("./components/PlaylistsManager.js"));
-const GoogleAdsTransparency = lazy(() => import("./components/GoogleAdsTransparency.js"));
-const VisualScheduleGrid = lazy(() => import("./components/VisualScheduleGrid.js"));
-const Documentation = lazy(() => import("./components/Documentation.js"));
-const AudienceStatsPanel = lazy(() => import("./components/AudienceStatsPanel.js"));
-const TmdbCatalog = lazy(() => import("./components/TmdbCatalog.js"));
+function isDynamicImportError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || "");
+  return /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk|ChunkLoadError/i.test(
+    msg
+  );
+}
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    const delays = [350, 800, 1400];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        return await importer();
+      } catch (err) {
+        lastError = err;
+        if (!isDynamicImportError(err) || attempt === delays.length) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+      }
+    }
+    if (isDynamicImportError(lastError) && typeof window !== "undefined") {
+      try {
+        const key = "playout_chunk_reload_at";
+        const lastReload = Number(window.sessionStorage.getItem(key) || "0");
+        const now = Date.now();
+        if (!lastReload || now - lastReload > 15000) {
+          window.sessionStorage.setItem(key, String(now));
+          window.location.reload();
+          return await new Promise<never>(() => {});
+        }
+      } catch {
+        // sessionStorage blocked; let ErrorBoundary handle cleanly
+      }
+    }
+    throw lastError;
+  });
+}
+
+const Dashboard = lazyWithRetry(() => import("./components/Dashboard.js"));
+const AssetsLibrary = lazyWithRetry(() => import("./components/AssetsLibrary.js"));
+const SchedulesGrid = lazyWithRetry(() => import("./components/SchedulesGrid.js"));
+const SystemSettings = lazyWithRetry(() => import("./components/SystemSettings.js"));
+const OverlaysHtml = lazyWithRetry(() => import("./components/OverlaysHtml.js"));
+const OverlaysManager = lazyWithRetry(() => import("./components/OverlaysManager.js"));
+const FileExplorer = lazyWithRetry(() => import("./components/FileExplorer.js"));
+const ProgramScheduler = lazyWithRetry(() => import("./components/ProgramScheduler.js"));
+const PlaylistsManager = lazyWithRetry(() => import("./components/PlaylistsManager.js"));
+const GoogleAdsTransparency = lazyWithRetry(() => import("./components/GoogleAdsTransparency.js"));
+const VisualScheduleGrid = lazyWithRetry(() => import("./components/VisualScheduleGrid.js"));
+const Documentation = lazyWithRetry(() => import("./components/Documentation.js"));
+const AudienceStatsPanel = lazyWithRetry(() => import("./components/AudienceStatsPanel.js"));
+const TmdbCatalog = lazyWithRetry(() => import("./components/TmdbCatalog.js"));
 
 type SectionId = "live" | "ibope" | "tmdb" | "files" | "schedule" | "ads" | "settings";
 type ScheduleSubTab = "queue" | "grid" | "playlists" | "rules";

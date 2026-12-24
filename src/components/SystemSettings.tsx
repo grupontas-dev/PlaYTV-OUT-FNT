@@ -1721,21 +1721,21 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
               <div className="flex items-center justify-between text-[11px] font-mono">
                 <span className="text-slate-400 uppercase font-bold flex items-center gap-1.5">
-                  <Database className="w-3.5 h-3.5 text-amber-400" /> Cache em Disco
+                  <Database className="w-3.5 h-3.5 text-amber-400" /> Cache LRU
                 </span>
                 <span className="font-bold text-amber-400">
-                  {systemStatus?.cache?.totalSizeMB || 0} MB
+                  {systemStatus?.cache?.totalSizeMB || 0} MB ({systemStatus?.cache?.usedPercent || 0}%)
                 </span>
               </div>
               <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
                 <div 
                   className="bg-amber-500 h-full transition-all duration-500" 
-                  style={{ width: `${Math.min(100, ((systemStatus?.cache?.totalSizeMB || 0) / vpsMaxCacheMB) * 100)}%` }}
+                  style={{ width: `${Math.min(100, systemStatus?.cache?.usedPercent ?? (((systemStatus?.cache?.totalSizeMB || 0) / vpsMaxCacheMB) * 100))}%` }}
                 />
               </div>
               <div className="flex justify-between text-[10px] font-mono text-slate-500">
-                <span>{systemStatus?.cache?.fileCount || 0} arquivos</span>
-                <span>Limite: {vpsMaxCacheMB} MB</span>
+                <span>{systemStatus?.cache?.fileCount || 0} arq. · {systemStatus?.cache?.evictedCount || 0} limpos</span>
+                <span>Teto: {systemStatus?.cache?.maxCacheMB || vpsMaxCacheMB} MB</span>
               </div>
             </div>
           </div>

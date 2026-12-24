@@ -138,19 +138,20 @@ interface LiveStatusResponse {
     lastError: string | null;
   };
   hlsDelaySeconds?: number;
-  renderBuffer?: {
-    enabled: boolean;
-    targetSeconds: number;
-    bufferedSeconds: number;
-    bufferedBytes: number;
-    queuedChunks: number;
-    underruns: number;
-  };
-  virtualWindow?: {
+  signalGenerator?: {
     active: boolean;
-    mode: string;
-    bufferSeconds: number;
+    width: number;
+    height: number;
+    fps: number;
+    activeLayer: "offline" | "media" | "obs_live";
+    clockTicks: number;
+    offlineCuts: number;
+    droppedTicks: number;
+    mediaBufferFrames: number;
+    mediaBufferCapacity: number;
     standbyReady: boolean;
+    masterCodec: string;
+    slateReady: boolean;
   };
   subtitles?: {
     burnLabel: string | null;
@@ -206,11 +207,15 @@ export default function Dashboard({
 
   // External RTMP relay form
   const [rtmpUrl, setRtmpUrl] = useState("");
-  const [rtmpPreset, setRtmpPreset] = useState<"480p" | "720p" | "1080p">("720p");
+  const [rtmpPreset, setRtmpPreset] = useState<"480p" | "720p" | "1080p">("1080p");
   const [rtmpError, setRtmpError] = useState<string | null>(null);
 
   // OBS RTMP Ingest UI state
   const [showStreamKey, setShowStreamKey] = useState(false);
+
+  // Precision seek controls
+  const [scrubValue, setScrubValue] = useState<number | null>(null);
+  const [jumpInput, setJumpInput] = useState("");
 
   // Alert banner form
   const [alertInput, setAlertInput] = useState("");
@@ -343,8 +348,56 @@ export default function Dashboard({
 
   const handleSeek = async (seconds: number) => {
     const clamped = Math.max(0, totalDuration > 0 ? Math.min(totalDuration - 1, seconds) : seconds);
-    await runControl("seek", "/api/controls/seek", { seconds: clamped });
+    await runControl("seek", "/api/controls/seek", { seconds: Math.round(clamped) });
   };
+
+  const handleSeekDelta = async (deltaSeconds: number) => {
+    await runControl("seek", "/api/controls/seek", { deltaSeconds });
+  };
+
+  const parseTimestampInput = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) return Math.max(0, parseInt(trimmed, 10));
+    const parts = trimmed.split(":").map((p) => Number(p));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) return Math.round(parts[0] * 60 + parts[1]);
+    if (parts.length === 3) return Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2]);
+    return null;
+  };
+
+  const handleJumpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = parseTimestampInput(jumpInput);
+    if (target === null) {
+      showNotice("Use o formato HH:MM:SS, MM:SS ou segundos.", "error");
+      return;
+    }
+    setJumpInput("");
+    await handleSeek(target);
+  };
+
+  const contentMarkers = (() => {
+    if (isBreakActive || !nowPlaying?.currentContent) return [];
+    const c = nowPlaying.currentContent;
+    const list: Array<{ label: string; seconds: number; kind: "start" | "intro" | "break" | "outro" }> = [];
+    if (totalDuration > 0) list.push({ label: "Início", seconds: 0, kind: "start" });
+    if (typeof c.introEnd === "number" && c.introEnd > 5 && c.introEnd < totalDuration) {
+      list.push({ label: "Fim abertura", seconds: Math.round(c.introEnd), kind: "intro" });
+    }
+    if (Array.isArray(c.breaks)) {
+      c.breaks
+        .filter((b) => Number.isFinite(b) && b > 0 && (totalDuration <= 0 || b < totalDuration))
+        .slice(0, 8)
+        .forEach((b, idx) => {
+          list.push({ label: `Int. ${idx + 1}`, seconds: Math.round(b), kind: "break" });
+        });
+    }
+    if (typeof c.outroStart === "number" && c.outroStart > 10 && c.outroStart < totalDuration) {
+      list.push({ label: "Créditos", seconds: Math.round(c.outroStart), kind: "outro" });
+    }
+    return list;
+  })();
 
   const handleStartExternalRtmp = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -500,27 +553,139 @@ export default function Dashboard({
               }
             />
 
-            <div className="h-1 bg-[#252A33] w-full">
-              <div
-                className="h-full bg-rose-600 transition-all duration-500"
-                style={{ width: `${progressPct}%` }}
-              />
+            {/* Interactive Timeline Scrubber */}
+            <div className="px-4 pt-3 pb-1 bg-[#0D0F12]/80 border-t border-[#252A33]/70 space-y-2">
+              <div className="flex items-center gap-3">
+                <span className="text-[11px] font-mono text-slate-300 tabular-nums w-16 shrink-0">
+                  {formatTime(scrubValue !== null ? scrubValue : elapsedSeconds)}
+                </span>
+                <div className="relative flex-1 flex items-center">
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(1, Math.floor(totalDuration || 1))}
+                    value={Math.min(
+                      Math.max(0, Math.floor(scrubValue !== null ? scrubValue : elapsedSeconds)),
+                      Math.max(1, Math.floor(totalDuration || 1))
+                    )}
+                    disabled={!activeItem || totalDuration <= 0 || isObsOnAir || busyAction === "seek"}
+                    onChange={(e) => setScrubValue(Number(e.target.value))}
+                    onMouseUp={() => {
+                      if (scrubValue !== null) {
+                        const target = scrubValue;
+                        setScrubValue(null);
+                        void handleSeek(target);
+                      }
+                    }}
+                    onTouchEnd={() => {
+                      if (scrubValue !== null) {
+                        const target = scrubValue;
+                        setScrubValue(null);
+                        void handleSeek(target);
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (scrubValue !== null) {
+                        const target = scrubValue;
+                        setScrubValue(null);
+                        void handleSeek(target);
+                      }
+                    }}
+                    aria-label="Posição da mídia"
+                    className="w-full h-1.5 bg-[#252A33] rounded-full appearance-none cursor-pointer accent-rose-500 disabled:opacity-40 disabled:cursor-not-allowed"
+                  />
+                </div>
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums w-16 text-right shrink-0">
+                  {formatTime(totalDuration)}
+                </span>
+              </div>
+
+              {/* Exact timestamp & quick relative jumps */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  {[
+                    { label: "-5m", delta: -300 },
+                    { label: "-1m", delta: -60 },
+                    { label: "-30s", delta: -30 },
+                    { label: "-10s", delta: -10 },
+                    { label: "+10s", delta: 10 },
+                    { label: "+30s", delta: 30 },
+                    { label: "+1m", delta: 60 },
+                    { label: "+5m", delta: 300 },
+                  ].map((btn) => (
+                    <button
+                      key={btn.label}
+                      type="button"
+                      disabled={busyAction !== null || !activeItem || isObsOnAir}
+                      onClick={() => handleSeekDelta(btn.delta)}
+                      className="px-2 py-1 rounded bg-[#1B1F26] hover:bg-[#252A33] text-slate-300 hover:text-white text-[11px] font-mono tabular-nums cursor-pointer disabled:opacity-40"
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
+
+                <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 shrink-0">
+                  <input
+                    type="text"
+                    value={jumpInput}
+                    onChange={(e) => setJumpInput(e.target.value)}
+                    disabled={!activeItem || isObsOnAir}
+                    placeholder="HH:MM:SS"
+                    className="w-24 px-2 py-1 rounded bg-[#13161B] border border-[#252A33] text-[11px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-rose-500 disabled:opacity-40"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!activeItem || isObsOnAir || !jumpInput.trim() || busyAction === "seek"}
+                    className="px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                  >
+                    Ir
+                  </button>
+                </form>
+              </div>
+
+              {contentMarkers.length > 0 && !isObsOnAir && (
+                <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                  {contentMarkers.map((mk) => (
+                    <button
+                      key={`${mk.kind}-${mk.seconds}`}
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => handleSeek(mk.seconds)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer disabled:opacity-40 ${
+                        mk.kind === "break"
+                          ? "bg-amber-950/30 border-amber-500/40 text-amber-300 hover:border-amber-400"
+                          : mk.kind === "intro" || mk.kind === "outro"
+                            ? "bg-sky-950/30 border-sky-500/40 text-sky-300 hover:border-sky-400"
+                            : "bg-[#1B1F26] border-[#252A33] text-slate-300 hover:border-slate-500"
+                      }`}
+                      title={`Pular para ${formatTime(mk.seconds)}`}
+                    >
+                      {mk.label} · {formatTime(mk.seconds)}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
-            <div className="p-4 space-y-3">
+            <div className="p-4 pt-3 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span className="font-medium text-slate-200">
                   {isObsOnAir
-                    ? "Entrada OBS Studio (RTMP) no ar"
-                    : isBreakActive
-                      ? "Intervalo comercial"
-                      : "Playout único sincronizado"}
-                  {!isObsOnAir && liveStatus?.overlaysBurnedIn ? " · Overlays integrados no vídeo" : ""}
+                    ? "Camada ativa: OBS Studio ao vivo"
+                    : liveStatus?.signalGenerator?.activeLayer === "offline"
+                      ? "Camada ativa: Fora do Ar (corte seco)"
+                      : isBreakActive
+                        ? "Camada ativa: Intervalo comercial"
+                        : "Camada ativa: Mídia contínua"}
+                  {liveStatus?.overlaysBurnedIn ? " · Overlay ao vivo" : ""}
                 </span>
-                <span className="font-mono tabular-nums">
+                <span className="font-mono tabular-nums text-[11px] text-slate-500">
                   {isObsOnAir
-                    ? `No ar há ${formatTime(liveStatus?.ingest?.uptimeSeconds || 0)}`
-                    : `${formatTime(elapsedSeconds)} / ${formatTime(totalDuration)}`}
+                    ? `OBS no ar há ${formatTime(liveStatus?.ingest?.uptimeSeconds || 0)}`
+                    : liveStatus?.signalGenerator?.active
+                      ? `Buffer ${liveStatus.signalGenerator.mediaBufferFrames}/${liveStatus.signalGenerator.mediaBufferCapacity}q${liveStatus.signalGenerator.standbyReady ? " · Próx. pronto" : ""}`
+                      : `${formatTime(elapsedSeconds)} / ${formatTime(totalDuration)}`}
                 </span>
               </div>
 
@@ -533,24 +698,6 @@ export default function Dashboard({
                 >
                   {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                   <span>{isPlaying ? "Pausar" : "Retomar"}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeek(elapsedSeconds - 10)}
-                  disabled={busyAction !== null || !activeItem}
-                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>-10s</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeek(elapsedSeconds + 10)}
-                  disabled={busyAction !== null || !activeItem}
-                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  <RotateCw className="w-3.5 h-3.5" />
-                  <span>+10s</span>
                 </button>
                 <button
                   type="button"
@@ -619,17 +766,9 @@ export default function Dashboard({
                   <span>{emergencyActive ? "Retornar ao ar" : "Fora do ar"}</span>
                 </button>
               </div>
-              {liveStatus?.virtualWindow?.active && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#252A33]/70 text-[11px] font-mono text-slate-500">
-                  <span>
-                    Janela virtual ativa · Buffer {liveStatus.virtualWindow.bufferSeconds.toFixed(1)}s
-                    {liveStatus.virtualWindow.standbyReady ? " · Próximo pré-carregado" : ""}
-                  </span>
-                  {liveStatus.subtitles?.burnLabel && (
-                    <span className="text-emerald-400 truncate max-w-[260px]">
-                      Legenda forçada: {liveStatus.subtitles.burnLabel}
-                    </span>
-                  )}
+              {liveStatus?.subtitles?.burnLabel && (
+                <div className="pt-2 border-t border-[#252A33]/70 text-[11px] font-mono text-emerald-400 truncate">
+                  Legenda forçada: {liveStatus.subtitles.burnLabel}
                 </div>
               )}
             </div>
@@ -726,57 +865,38 @@ export default function Dashboard({
             </form>
           </section>
 
-          {/* FFmpeg Burned-in & Dynamic Lottie Callouts */}
-          {(liveStatus?.calloutOverlays?.length || 0) > 0 || (liveStatus?.burnedOverlays?.length || 0) > 0 ? (
+          {/* Dynamic Callout Triggers */}
+          {(liveStatus?.calloutOverlays?.length || 0) > 0 ? (
             <section className="bg-[#13161B] border border-[#252A33] rounded-xl p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Zap className="w-4 h-4 text-rose-400" />
-                  <h2 className="text-sm font-semibold text-slate-100">Chamadas dinâmicas e overlays FFmpeg</h2>
+                  <h2 className="text-sm font-semibold text-slate-100">Chamadas dinâmicas ao vivo</h2>
                 </div>
-                <span className="text-xs text-slate-400 tabular-nums">
-                  {liveStatus?.burnedOverlays?.length || 0} queimado(s) no .m3u8
-                </span>
               </div>
-
-              {liveStatus?.burnedOverlays && liveStatus.burnedOverlays.length > 0 && (
-                <div className="text-xs text-slate-300 bg-[#0D0F12] border border-[#252A33] rounded-lg px-3 py-2">
-                  Ativos no vídeo agora:{" "}
-                  <span className="text-emerald-400 font-medium">
-                    {liveStatus.burnedOverlays.map((o) => o.name).join(" · ")}
-                  </span>
-                </div>
-              )}
-
-              {liveStatus?.calloutOverlays && liveStatus.calloutOverlays.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {liveStatus.calloutOverlays.map((ov) => (
-                    <button
-                      key={ov.id}
-                      type="button"
-                      disabled={busyAction === `trigger-${ov.id}`}
-                      onClick={() =>
-                        runControl(`trigger-${ov.id}`, `/api/custom-overlays/${ov.id}/trigger`, {
-                          durationSeconds: ov.durationSeconds || 8
-                        })
-                      }
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
-                        ov.triggered
-                          ? "bg-rose-600/20 border-rose-500 text-rose-300"
-                          : "bg-[#0D0F12] border-[#252A33] text-slate-200 hover:border-rose-500"
-                      }`}
-                      title={
-                        ov.baked
-                          ? "Dispara e queima esta chamada diretamente no sinal .m3u8"
-                          : "Dispara no overlay HTML (gere o vídeo .webm no menu de overlays para queimar no FFmpeg)"
-                      }
-                    >
-                      <Zap className="w-3.5 h-3.5" />
-                      <span>{ov.triggered ? `No ar: ${ov.name}` : `Disparar: ${ov.name}`}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
+              <div className="flex flex-wrap gap-2">
+                {(liveStatus?.calloutOverlays || []).map((ov) => (
+                  <button
+                    key={ov.id}
+                    type="button"
+                    disabled={busyAction === `trigger-${ov.id}`}
+                    onClick={() =>
+                      runControl(`trigger-${ov.id}`, `/api/custom-overlays/${ov.id}/trigger`, {
+                        durationSeconds: ov.durationSeconds || 8
+                      })
+                    }
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                      ov.triggered
+                        ? "bg-rose-600/20 border-rose-500 text-rose-300"
+                        : "bg-[#0D0F12] border-[#252A33] text-slate-200 hover:border-rose-500"
+                    }`}
+                    title="Dispara instantaneamente na camada de overlay sem interromper o sinal"
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    <span>{ov.triggered ? `No ar: ${ov.name}` : `Disparar: ${ov.name}`}</span>
+                  </button>
+                ))}
+              </div>
             </section>
           ) : null}
         </div>
@@ -788,22 +908,24 @@ export default function Dashboard({
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="text-sm font-semibold text-slate-100">
-                  Codificador FFmpeg e Sinal Web TV
+                  Gerador de Sinal HLS Contínuo
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5 tabular-nums truncate">
                   {liveStatus?.broadcast.active
-                    ? `${liveStatus.encoder?.width || 1280}x${liveStatus.encoder?.height || 720} · ${
+                    ? `${liveStatus.encoder?.width || 1920}x${liveStatus.encoder?.height || 1080} · ${
                         liveStatus.broadcast.fps
                       } fps · ${liveStatus.broadcast.bitrate} · ${
                         liveStatus.encoder?.activeCodec || "libx264"
                       } · ${liveStatus.audience?.liveViewers ?? 0} online`
-                    : "Codificador parado"}
+                    : "Sinal parado"}
                 </p>
                 {liveStatus?.broadcast.active && (
                   <p className="text-[11px] text-emerald-400 mt-0.5 tabular-nums">
-                    {liveStatus.compositor?.active
-                      ? `Overlays HTML/Lottie (${liveStatus.compositor.actualFps || liveStatus.fpsTarget || 60}/${liveStatus.fpsTarget || 60} fps · RenderBuf ${liveStatus.renderBuffer?.enabled ? `${liveStatus.renderBuffer.bufferedSeconds}/${liveStatus.renderBuffer.targetSeconds}s` : "Off"} · HLS ${liveStatus.hlsDelaySeconds ?? 5}s · #${streamGeneration})`
-                      : `Overlays integrados FFmpeg (${liveStatus.fpsTarget || 60} fps · RenderBuf ${liveStatus.renderBuffer?.enabled ? `${liveStatus.renderBuffer.bufferedSeconds}/${liveStatus.renderBuffer.targetSeconds}s` : "Off"} · HLS ${liveStatus.hlsDelaySeconds ?? 5}s · #${streamGeneration})`}
+                    {`HLS contínuo sem cortes · Delay ${liveStatus.hlsDelaySeconds ?? 4}s · Overlay ${
+                      liveStatus.compositor?.active
+                        ? `${liveStatus.compositor.actualFps || 0} fps`
+                        : "em espera"
+                    } · #${streamGeneration}`}
                   </p>
                 )}
               </div>
@@ -928,22 +1050,40 @@ export default function Dashboard({
                   )}
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={busyAction !== null}
-                onClick={() =>
-                  runControl("ingest-toggle", "/api/live/ingest/config", {
-                    enabled: !liveStatus?.ingest?.enabled
-                  })
-                }
-                className={`px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer border whitespace-nowrap ${
-                  liveStatus?.ingest?.enabled
-                    ? "bg-[#1B1F26] border-[#252A33] text-slate-200 hover:bg-[#252A33]"
-                    : "bg-sky-600 border-sky-500 text-white hover:bg-sky-500"
-                }`}
-              >
-                {liveStatus?.ingest?.enabled ? "Desativar" : "Ativar"}
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {liveStatus?.ingest?.enabled && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      runControl("ingest-restart", "/api/live/ingest/config", {
+                        enabled: true,
+                        forceRestart: true
+                      })
+                    }
+                    className="p-1.5 rounded-md bg-[#1B1F26] border border-[#252A33] text-slate-300 hover:text-white hover:bg-[#252A33] cursor-pointer disabled:opacity-50"
+                    title="Reiniciar escuta RTMP"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    runControl("ingest-toggle", "/api/live/ingest/config", {
+                      enabled: !liveStatus?.ingest?.enabled
+                    })
+                  }
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer border whitespace-nowrap ${
+                    liveStatus?.ingest?.enabled
+                      ? "bg-[#1B1F26] border-[#252A33] text-slate-200 hover:bg-[#252A33]"
+                      : "bg-sky-600 border-sky-500 text-white hover:bg-sky-500"
+                  }`}
+                >
+                  {liveStatus?.ingest?.enabled ? "Desativar" : "Ativar"}
+                </button>
+              </div>
             </div>
 
             {liveStatus?.ingest && (

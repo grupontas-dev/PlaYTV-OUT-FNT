@@ -391,6 +391,7 @@ function getProfileCandidates(
           },
         ];
       }
+      const isUltra = speedPreset === "ultrafast";
       return [
         {
           profile: "standard",
@@ -402,8 +403,9 @@ function getProfileCandidates(
             encodeArgs: [
               "-c:v", "libx264",
               "-preset", speedPreset,
+              ...(isUltra ? ["-tune", "zerolatency"] : []),
               "-bf", "0",
-              "-rc-lookahead", "10",
+              "-rc-lookahead", isUltra ? "0" : "10",
               "-threads", String(cpuThreads),
               "-b:v", vBitrate,
               "-maxrate", vMaxrate,
