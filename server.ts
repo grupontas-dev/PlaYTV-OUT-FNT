@@ -9050,6 +9050,152 @@ Retorne sua resposta estritamente no seguinte formato JSON.
     res.json(payload);
   });
 
+  app.post("/api/updates/apply", async (req, res) => {
+    const cwd = process.cwd();
+    const logs: string[] = [];
+    const pushLog = (msg: string) => {
+      const ts = new Date().toLocaleTimeString("pt-BR", { hour12: false });
+      logs.push(`[${ts}] ${msg}`);
+    };
+
+    if (!fs.existsSync(path.join(cwd, ".git"))) {
+      res.status(400).json({
+        success: false,
+        error: "Este diretório não possui repositório Git (.git). Atualize baixando os arquivos manualmente ou clonando via git.",
+        logs,
+      });
+      return;
+    }
+
+    const runGit = (args: string[], timeoutMs = 45000) => {
+      const r = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        timeout: timeoutMs,
+      });
+      const out = `${r.stdout || ""}\n${r.stderr || ""}`.trim();
+      return { ok: r.status === 0, status: r.status, out };
+    };
+
+    // Preserve local runtime JSON states before resolving tracked data/ conflicts
+    const protectedFiles = [
+      path.join(DATA_DIR, "database.json"),
+      path.join(DATA_DIR, "audience_stats.json"),
+    ];
+    const backups = new Map<string, Buffer>();
+    for (const filePath of protectedFiles) {
+      try {
+        if (fs.existsSync(filePath)) {
+          backups.set(filePath, fs.readFileSync(filePath));
+        }
+      } catch {}
+    }
+
+    try {
+      // Clear any tracked volatile runtime files in data/ that block git merge
+      const trackedData = runGit(["ls-files", "data"]);
+      if (trackedData.ok && trackedData.out) {
+        const trackedList = trackedData.out
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const volatileData = trackedList.filter(
+          (f) =>
+            f.startsWith("data/hls/") ||
+            f.startsWith("data/hls_text/") ||
+            f.startsWith("data/cache/") ||
+            f.startsWith("data/subs_cache/") ||
+            f === "data/audience_stats.json" ||
+            f === "data/database.json"
+        );
+        if (volatileData.length > 0) {
+          runGit(["checkout", "--", ...volatileData]);
+          // Prevent git from flagging active runtime edits on subsequent pulls
+          for (const vf of volatileData) {
+            runGit(["update-index", "--skip-worktree", vf]);
+          }
+          pushLog(`Protegidos ${volatileData.length} arquivo(s) de execução em data/ antes do merge.`);
+        }
+      }
+
+      const fetchRes = runGit(["fetch", "origin"], 45000);
+      if (fetchRes.out) pushLog(fetchRes.out);
+      if (!fetchRes.ok) {
+        res.status(500).json({
+          success: false,
+          error: "Falha ao buscar atualizações no repositório remoto (git fetch origin).",
+          logs,
+        });
+        return;
+      }
+
+      // Auto-stash any remaining tracked modifications and pull cleanly
+      const pullRes = runGit(["pull", "--autostash"], 60000);
+      if (pullRes.out) pushLog(pullRes.out);
+
+      // Restore local database.json & audience_stats.json so user's channel state is never overwritten
+      for (const [filePath, buf] of backups.entries()) {
+        try {
+          fs.writeFileSync(filePath, buf);
+        } catch {}
+      }
+
+      if (!pullRes.ok) {
+        res.status(500).json({
+          success: false,
+          error: "ERRO AO ATUALIZAR via git pull. Verifique os detalhes no log.",
+          logs,
+        });
+        return;
+      }
+
+      const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+      const installRes = spawnSync(npmBin, ["install", "--no-audit", "--no-fund"], {
+        cwd,
+        encoding: "utf8",
+        timeout: 180000,
+      });
+      const installOut = `${installRes.stdout || ""}\n${installRes.stderr || ""}`.trim();
+      if (installOut) pushLog(installOut.split(/\r?\n/).slice(-5).join(" | "));
+
+      const buildRes = spawnSync(npmBin, ["run", "build"], {
+        cwd,
+        encoding: "utf8",
+        timeout: 180000,
+      });
+      const buildOut = `${buildRes.stdout || ""}\n${buildRes.stderr || ""}`.trim();
+      if (buildOut) pushLog(buildOut.split(/\r?\n/).slice(-5).join(" | "));
+
+      if (buildRes.status !== 0) {
+        res.status(500).json({
+          success: false,
+          error: "Código atualizado, mas houve falha ao recompilar (npm run build).",
+          logs,
+        });
+        return;
+      }
+
+      githubUpdateCache.checkedAt = 0;
+      pushLog("Atualização aplicada e compilada com sucesso! Reinicie o servidor para carregar a nova versão.");
+      res.json({
+        success: true,
+        needsRestart: true,
+        logs,
+      });
+    } catch (err: any) {
+      for (const [filePath, buf] of backups.entries()) {
+        try {
+          fs.writeFileSync(filePath, buf);
+        } catch {}
+      }
+      res.status(500).json({
+        success: false,
+        error: err?.message || "Erro inesperado ao aplicar atualização.",
+        logs,
+      });
+    }
+  });
+
   // Optional background check every 6h (only when user explicitly enables autoCheck & configures a repo)
   const triggerAutoUpdateCheck = () => {
     const cfg = db.getConfig();

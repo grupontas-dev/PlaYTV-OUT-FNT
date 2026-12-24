@@ -6,3 +6,19 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Runtime playout data, HLS segments, caches and local databases
+data/database.json
+data/audience_stats.json
+data/hls/
+data/hls_text/
+data/cache/
+data/subs_cache/
+data/backups/
+data/logs/
+data/uploads/
+data/commercials/
+data/overlay_media/
+data/*.ts
+data/*.m3u8
+

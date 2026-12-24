@@ -49,6 +49,9 @@ export default function GitHubUpdatesPanel({ onConfigSaved }: GitHubUpdatesPanel
   const [status, setStatus] = useState<GitHubUpdateStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [checking, setChecking] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [applyLogs, setApplyLogs] = useState<string[]>([]);
+  const [applySuccessMsg, setApplySuccessMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -147,12 +150,36 @@ export default function GitHubUpdatesPanel({ onConfigSaved }: GitHubUpdatesPanel
     }
   };
 
+  const SAFE_UPDATE_CMD =
+    "git checkout -- data/ && git pull --autostash && npm install && npm run build";
+
   const handleCopyUpdateCmd = () => {
-    const cmd = "git pull && npm install && npm run build";
-    navigator.clipboard?.writeText(cmd).then(() => {
+    navigator.clipboard?.writeText(SAFE_UPDATE_CMD).then(() => {
       setCopiedCmd(true);
       setTimeout(() => setCopiedCmd(false), 2000);
     }).catch(() => {});
+  };
+
+  const handleApplyUpdate = async () => {
+    try {
+      setApplying(true);
+      setLocalError(null);
+      setApplySuccessMsg(null);
+      setApplyLogs([]);
+      const res = await fetch("/api/updates/apply", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data?.logs)) setApplyLogs(data.logs);
+      if (!res.ok || !data?.success) {
+        setLocalError(data?.error || "Erro ao aplicar atualização via Git.");
+        return;
+      }
+      setApplySuccessMsg("Atualização aplicada e compilada! Reinicie o servidor para entrar na nova versão.");
+      await loadStatus();
+    } catch {
+      setLocalError("Erro de rede ao executar atualização no servidor.");
+    } finally {
+      setApplying(false);
+    }
   };
 
   const latest = status?.latest || null;
@@ -382,23 +409,49 @@ export default function GitHubUpdatesPanel({ onConfigSaved }: GitHubUpdatesPanel
           )}
 
           {updateAvailable && (
-            <div className="border-t border-amber-800/40 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="text-xs text-slate-300">
-                <span className="text-slate-400 block text-[11px] mb-1">
-                  Para atualizar manualmente no servidor (sem interromper o painel por acidente):
-                </span>
-                <code className="text-[11px] font-mono bg-slate-950 border border-slate-800 px-2.5 py-1 rounded text-emerald-300 inline-block">
-                  git pull && npm install && npm run build
-                </code>
+            <div className="border-t border-amber-800/40 pt-3 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="text-xs text-slate-300">
+                  <span className="text-slate-400 block text-[11px] mb-1">
+                    Atualização segura (limpa bloqueios de arquivos em execução em <code className="font-mono text-amber-300">data/</code> antes do merge):
+                  </span>
+                  <code className="text-[11px] font-mono bg-slate-950 border border-slate-800 px-2.5 py-1 rounded text-emerald-300 inline-block break-all">
+                    {SAFE_UPDATE_CMD}
+                  </code>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
+                  <button
+                    type="button"
+                    onClick={handleApplyUpdate}
+                    disabled={applying}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${applying ? "animate-spin" : ""}`} />
+                    <span>{applying ? "Atualizando..." : "Atualizar agora"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyUpdateCmd}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 cursor-pointer"
+                  >
+                    {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedCmd ? "Copiado" : "Copiar comando"}</span>
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={handleCopyUpdateCmd}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 cursor-pointer shrink-0 self-start sm:self-center"
-              >
-                {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedCmd ? "Copiado" : "Copiar comando"}</span>
-              </button>
+
+              {applySuccessMsg && (
+                <div className="flex items-center gap-2 rounded-lg border border-emerald-700/50 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{applySuccessMsg}</span>
+                </div>
+              )}
+
+              {applyLogs.length > 0 && (
+                <pre className="text-[11px] font-mono bg-slate-950 border border-slate-800 rounded-lg p-3 text-slate-300 max-h-40 overflow-y-auto whitespace-pre-wrap">
+                  {applyLogs.join("\n")}
+                </pre>
+              )}
             </div>
           )}
         </div>
