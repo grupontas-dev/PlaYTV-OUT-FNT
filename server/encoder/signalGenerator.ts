@@ -633,7 +633,7 @@ export class MasterSignalGenerator {
       "-hls_delete_threshold",
       "3",
       "-hls_flags",
-      "delete_segments+independent_segments+program_date_time+omit_endlist+split_by_time",
+      "delete_segments+independent_segments+program_date_time+omit_endlist",
       "-hls_segment_filename",
       opts.hlsSegmentPattern,
       opts.hlsPlaylistPath

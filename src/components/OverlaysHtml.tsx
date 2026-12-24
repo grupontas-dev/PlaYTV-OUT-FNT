@@ -707,32 +707,22 @@ export default function OverlaysHtml() {
           )}
         </AnimatePresence>
 
-        {/* AUTOMATIC RATING BADGE (CLASSIND) */}
+        {/* AUTOMATIC RATING BADGE (CLASSIND) - SQUARE SEAL */}
         <AnimatePresence>
           {ratingEnabled && (
             <motion.div
               key="auto-rating-badge"
-              initial={{ opacity: 0, scale: 0.9 }}
+              initial={{ opacity: 0, scale: 0.85 }}
               animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.9 }}
-              transition={{ duration: 0.4 }}
-              className={`absolute ${ratingPos} z-[68] flex items-center gap-4 bg-slate-950/92 border border-white/15 rounded-xl px-5 py-3.5 shadow-[0_12px_32px_rgba(0,0,0,0.55)] pointer-events-none`}
+              exit={{ opacity: 0, scale: 0.85 }}
+              transition={{ duration: 0.3 }}
+              className={`absolute ${ratingPos} z-[68] flex items-center justify-center w-16 h-16 rounded-lg shadow-[0_8px_24px_rgba(0,0,0,0.6)] border-2 border-white/30 pointer-events-none select-none`}
+              style={{ backgroundColor: ratingMeta.bg }}
               id="auto-rating-badge-layer"
             >
-              <div
-                className="w-14 h-14 rounded-lg flex items-center justify-center text-3xl font-black text-white shrink-0 border border-white/20"
-                style={{ backgroundColor: ratingMeta.bg }}
-              >
+              <span className="text-2xl font-black text-white font-sans tracking-tight drop-shadow-md">
                 {ratingMeta.label}
-              </div>
-              <div className="flex flex-col max-w-[300px]">
-                <span className="text-xs font-bold tracking-[0.14em] uppercase text-slate-400 font-mono">
-                  Classificação Indicativa
-                </span>
-                <span className="text-sm font-bold text-white leading-snug">
-                  {ratingMeta.desc}
-                </span>
-              </div>
+              </span>
             </motion.div>
           )}
         </AnimatePresence>
