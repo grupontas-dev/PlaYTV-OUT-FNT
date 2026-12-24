@@ -39,7 +39,6 @@ import EncoderSettingsPanel from "./EncoderSettingsPanel.js";
 import ServicesLauncherPanel from "./ServicesLauncherPanel.js";
 import CloudSyncPanel from "./CloudSyncPanel.js";
 import OfflineSlateCard from "./OfflineSlateCard.js";
-import PretranscodePanel from "./PretranscodePanel.js";
 
 interface SystemSettingsProps {
   config: PlayoutConfig | null;
@@ -108,18 +107,14 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
   const [autoRatingPosition, setAutoRatingPosition] = useState<"top-left" | "top-right" | "bottom-left" | "bottom-right">("bottom-right");
   const [autoRatingDurationSeconds, setAutoRatingDurationSeconds] = useState(15);
   const [autoRatingDefault, setAutoRatingDefault] = useState("L");
+  const [syncingRatings, setSyncingRatings] = useState(false);
+  const [syncRatingsMessage, setSyncRatingsMessage] = useState<string | null>(null);
 
   // Form states - VPS & Low-Resource Optimization
   const [vpsEcoMode, setVpsEcoMode] = useState(true);
   const [vpsPollIntervalMs, setVpsPollIntervalMs] = useState(2000);
   const [vpsMaxCacheMB, setVpsMaxCacheMB] = useState(3072);
   const [vpsHardwareProfile, setVpsHardwareProfile] = useState<"vps_basic" | "vps_standard" | "dedicated">("vps_basic");
-  const [vpsAutoCleanEnabled, setVpsAutoCleanEnabled] = useState(true);
-  const [vpsMaxCacheAgeHours, setVpsMaxCacheAgeHours] = useState(48);
-  const [vpsMaxSubsCacheMB, setVpsMaxSubsCacheMB] = useState(256);
-  const [vpsMaxPretranscodeMB, setVpsMaxPretranscodeMB] = useState(4096);
-  const [vpsMinFreeRamMB, setVpsMinFreeRamMB] = useState(384);
-  const [pretranscodeThreads, setPretranscodeThreads] = useState(1);
   const [vpsCleaningCache, setVpsCleaningCache] = useState(false);
   const [vpsCleanMessage, setVpsCleanMessage] = useState<string | null>(null);
 
@@ -177,12 +172,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
       setVpsPollIntervalMs(config.vpsPollIntervalMs || 2000);
       setVpsMaxCacheMB(config.vpsMaxCacheMB || 3072);
       setVpsHardwareProfile(config.vpsHardwareProfile || "vps_basic");
-      setVpsAutoCleanEnabled(config.vpsAutoCleanEnabled !== false);
-      setVpsMaxCacheAgeHours(config.vpsMaxCacheAgeHours || 48);
-      setVpsMaxSubsCacheMB(config.vpsMaxSubsCacheMB || 256);
-      setVpsMaxPretranscodeMB(config.vpsMaxPretranscodeMB || 4096);
-      setVpsMinFreeRamMB(config.vpsMinFreeRamMB || 384);
-      setPretranscodeThreads(config.pretranscodeThreads || 1);
       setSubtitlesBurnForced(config.subtitlesBurnForced !== false);
       setSubtitlesBurnAllDialogue(Boolean(config.subtitlesBurnAllDialogue));
       setSubtitlesCcInM3u8(config.subtitlesCcInM3u8 !== false);
@@ -282,12 +271,6 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
           vpsPollIntervalMs: vpsPollIntervalMs,
           vpsMaxCacheMB: vpsMaxCacheMB,
           vpsHardwareProfile: vpsHardwareProfile,
-          vpsAutoCleanEnabled,
-          vpsMaxCacheAgeHours,
-          vpsMaxSubsCacheMB,
-          vpsMaxPretranscodeMB,
-          vpsMinFreeRamMB,
-          pretranscodeThreads,
           subtitlesBurnForced,
           subtitlesBurnAllDialogue,
           subtitlesCcInM3u8,
@@ -1352,6 +1335,34 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                       : "INF. ESQ."}
                   </span>
                 </div>
+
+                <button
+                  type="button"
+                  disabled={syncingRatings}
+                  onClick={async () => {
+                    setSyncingRatings(true);
+                    setSyncRatingsMessage(null);
+                    try {
+                      const res = await fetch("/api/tmdb/sync-ratings", { method: "POST" });
+                      const data = await res.json().catch(() => ({}));
+                      if (res.ok) {
+                        setSyncRatingsMessage(`Atualizados ${data.updatedCount || 0} de ${data.checkedCount || 0} títulos.`);
+                      } else {
+                        setSyncRatingsMessage(data.error || "Falha ao sincronizar ClassInd.");
+                      }
+                    } catch {
+                      setSyncRatingsMessage("Erro ao consultar o servidor.");
+                    } finally {
+                      setSyncingRatings(false);
+                    }
+                  }}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[10.5px] font-mono text-indigo-300 cursor-pointer disabled:opacity-50"
+                >
+                  {syncingRatings ? "Sincronizando TMDB..." : "Sincronizar ClassInd Oficial (TMDB)"}
+                </button>
+                {syncRatingsMessage && (
+                  <p className="text-[10px] font-mono text-emerald-400">{syncRatingsMessage}</p>
+                )}
               </div>
 
             </div>
@@ -1883,76 +1894,8 @@ export default function SystemSettings({ config, onRefresh }: SystemSettingsProp
                   Evita que a VPS fique sem espaço em disco caso você utilize discos SSD pequenos (ex: 20GB ou 40GB).
                 </p>
               </div>
-
-              <div className="flex items-start justify-between space-x-4 bg-slate-950/50 p-4 rounded-xl border border-slate-800/80">
-                <div className="space-y-1">
-                  <label htmlFor="vps-autoclean-toggle" className="text-xs font-bold text-slate-200 cursor-pointer">
-                    Guardião Automático de Disco e RAM
-                  </label>
-                  <p className="text-[11px] text-slate-400">
-                    Remove cache expirado e segmentos antigos preservando o programa no ar e o próximo da fila.
-                  </p>
-                </div>
-                <input
-                  id="vps-autoclean-toggle"
-                  type="checkbox"
-                  checked={vpsAutoCleanEnabled}
-                  onChange={(e) => setVpsAutoCleanEnabled(e.target.checked)}
-                  className="w-5 h-5 accent-emerald-500 rounded cursor-pointer shrink-0 mt-1"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3 bg-slate-950/50 p-4 rounded-xl border border-slate-800/80">
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Idade máx. cache (h)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={720}
-                    value={vpsMaxCacheAgeHours}
-                    onChange={(e) => setVpsMaxCacheAgeHours(Number(e.target.value) || 48)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">RAM livre mínima (MB)</label>
-                  <input
-                    type="number"
-                    min={128}
-                    max={4096}
-                    step={64}
-                    value={vpsMinFreeRamMB}
-                    onChange={(e) => setVpsMinFreeRamMB(Number(e.target.value) || 384)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Teto legendas (MB)</label>
-                  <input
-                    type="number"
-                    min={16}
-                    max={4096}
-                    value={vpsMaxSubsCacheMB}
-                    onChange={(e) => setVpsMaxSubsCacheMB(Number(e.target.value) || 256)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Threads pré-transcode</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={4}
-                    value={pretranscodeThreads}
-                    onChange={(e) => setPretranscodeThreads(Number(e.target.value) || 1)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 font-mono"
-                  />
-                </div>
-              </div>
             </div>
           </div>
-
-          <PretranscodePanel />
 
         </div>
       )}

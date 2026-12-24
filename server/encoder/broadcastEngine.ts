@@ -18,19 +18,16 @@ import type {
 } from "../../src/types.js";
 import { HtmlOverlayCompositor } from "../../src/htmlOverlayCompositor.js";
 import {
-  buildAudioFilterChain,
   buildVideoEncoderSpec,
   detectEncoderHardware,
-  getAbrLadderSpecs,
   makeEvenDimension,
   markHardwareCodecFailed,
   resolveDimensions,
-  type AudioNormMode,
   type EncoderSpeedPreset,
-  type HlsAbrProfile,
   type ResolutionPresetId,
 } from "./hardware.js";
 import { AudienceTracker, type AudienceContext } from "./audienceTracker.js";
+import { RenderDelayBuffer } from "./renderBuffer.js";
 import type { AudienceSourceKind } from "../../src/types.js";
 import {
   buildSegmentWebVtt,
@@ -65,7 +62,6 @@ export interface BroadcastEngineDeps {
   overlayMediaDir: string;
   injectCachedUrls: (state: any) => any;
   onProducerEarlyEof?: (sourceKey: string) => boolean;
-  getPretranscodedPath?: (contentId: string | undefined, sourcePath: string) => string | null;
 }
 
 interface BurnInOverlaySpec {
@@ -95,6 +91,8 @@ export class BroadcastEngine {
 
   private overlayCompositor = new HtmlOverlayCompositor();
   private overlayPipeTimer: { stop: () => void } | null = null;
+  private renderBuffer: RenderDelayBuffer;
+  private lastCleanupAt = Date.now();
   private manualTriggeredOverlayIds = new Map<string, number>();
   private webmDecoderCache = new Map<string, "libvpx-vp9" | "libvpx" | null>();
   private subsCacheDir: string;
@@ -167,11 +165,7 @@ export class BroadcastEngine {
     hardware: "auto" as EncoderHardwareId,
     activeCodec: "libx264",
     speedPreset: "ultrafast" as EncoderSpeedPreset,
-    audioNormMode: "dynaudnorm" as AudioNormMode,
-    hlsAbrEnabled: false,
-    hlsAbrProfile: "720_480" as HlsAbrProfile,
-    abrFallbackActive: false,
-    abrSlowTicks: 0,
+    renderBufferSeconds: 4,
     startedAt: null as number | null,
     currentSourceKey: "",
     currentOverlaySignature: "",
@@ -229,6 +223,11 @@ export class BroadcastEngine {
     this.hlsTextDir = path.join(deps.dataDir, "hls_text");
     this.subsCacheDir = path.join(deps.dataDir, "subs_cache");
     this.audienceTracker = new AudienceTracker(path.join(deps.dataDir, "audience_stats.json"));
+    this.renderBuffer = new RenderDelayBuffer({
+      targetSeconds: 4,
+      maxBytes: 32 * 1024 * 1024,
+      onRelease: (chunk) => this.publishProgramChunk(chunk),
+    });
     this.initFonts();
     this.loadConfigIntoState();
   }
@@ -315,36 +314,19 @@ export class BroadcastEngine {
         : 2;
     this.broadcastState.hardware = updated.encoderHardware || "auto";
     this.broadcastState.speedPreset = updated.encoderPreset || "ultrafast";
-    this.broadcastState.audioNormMode =
-      updated.audioNormMode === "off" ||
-      updated.audioNormMode === "dynaudnorm" ||
-      updated.audioNormMode === "loudnorm_tv" ||
-      updated.audioNormMode === "loudnorm_loud"
-        ? updated.audioNormMode
-        : "dynaudnorm";
-    this.broadcastState.hlsAbrEnabled = Boolean(updated.hlsAbrEnabled);
-    this.broadcastState.hlsAbrProfile =
-      updated.hlsAbrProfile === "1080_720_480" ? "1080_720_480" : "720_480";
-    this.broadcastState.abrFallbackActive = false;
-    this.broadcastState.abrSlowTicks = 0;
+    const rawBufSec = Number(updated.renderBufferSeconds);
+    const bufSec = Number.isFinite(rawBufSec) ? Math.max(0, Math.min(15, Math.round(rawBufSec))) : 4;
+    this.broadcastState.renderBufferSeconds = bufSec;
+    this.renderBuffer.setTargetSeconds(bufSec);
+    if (updated.renderBufferSeconds === undefined) {
+      this.deps.db.updateConfig({ renderBufferSeconds: bufSec });
+    }
     this.rtmpState.preset = (updated.rtmpPushPreset || "720p") as "480p" | "720p" | "1080p";
 
     this.obsIngestState.enabled = updated.rtmpIngestEnabled !== false;
     this.obsIngestState.port = Math.max(1024, Math.min(65535, Math.round(Number(updated.rtmpIngestPort) || 1935)));
     this.obsIngestState.streamKey = (updated.rtmpIngestKey || crypto.randomBytes(12).toString("hex")).trim();
     this.obsIngestState.autoTakeover = updated.rtmpAutoTakeover !== false;
-  }
-
-  public getHlsDir(): string {
-    return this.hlsDir;
-  }
-
-  public getCurrentGeneration(): number {
-    return this.generation;
-  }
-
-  public getSubsCacheDir(): string {
-    return this.subsCacheDir;
   }
 
   public init() {
@@ -447,6 +429,7 @@ export class BroadcastEngine {
   public shutdown() {
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals = [];
+    this.renderBuffer.clear();
     this.audienceTracker.flush();
     void this.overlayCompositor.stop();
     this.killObsIngestProcess();
@@ -558,22 +541,39 @@ export class BroadcastEngine {
     try {
       if (!fs.existsSync(this.hlsDir)) fs.mkdirSync(this.hlsDir, { recursive: true });
       const keepPrefix = preserveGeneration ? `seg_${preserveGeneration}_` : null;
-      const keepAbrPrefix = preserveGeneration ? `abr_${preserveGeneration}_` : null;
       const keepPlaylist = preserveGeneration ? `stream_gen_${preserveGeneration}.m3u8` : null;
       for (const file of fs.readdirSync(this.hlsDir)) {
         if (file.endsWith(".ts") || file.endsWith(".m3u8") || file.endsWith(".tmp")) {
-          if (
-            keepPrefix &&
-            (file.startsWith(keepPrefix) ||
-              (keepAbrPrefix && file.startsWith(keepAbrPrefix)) ||
-              file === keepPlaylist)
-          ) {
-            continue;
-          }
+          if (keepPrefix && (file.startsWith(keepPrefix) || file === keepPlaylist)) continue;
           try {
             fs.unlinkSync(path.join(this.hlsDir, file));
           } catch {}
         }
+      }
+    } catch {}
+  }
+
+  private pruneStaleArtifacts() {
+    this.clearHlsDirectory(this.generation);
+    try {
+      if (!fs.existsSync(this.subsCacheDir)) return;
+      const entries = fs
+        .readdirSync(this.subsCacheDir)
+        .map((name) => {
+          const full = path.join(this.subsCacheDir, name);
+          try {
+            const st = fs.statSync(full);
+            return st.isFile() ? { full, mtimeMs: st.mtimeMs } : null;
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is { full: string; mtimeMs: number } => Boolean(x))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (let i = 40; i < entries.length; i++) {
+        try {
+          fs.unlinkSync(entries[i].full);
+        } catch {}
       }
     } catch {}
   }
@@ -658,23 +658,11 @@ export class BroadcastEngine {
     this.writeOverlayTextFile("slate_sub.txt", slateSubText);
   }
 
-  private getAbrVariantPlaylistPath(variantIdx: number, gen = this.generation): string {
-    return path.join(this.hlsDir, `abr_${gen}_v${variantIdx}.m3u8`);
-  }
-
-  private isAbrCurrentlyActive(): boolean {
-    return this.broadcastState.hlsAbrEnabled && !this.broadcastState.abrFallbackActive;
-  }
-
-  private getPlayableHlsSegments(playlistPathOverride?: string): {
+  private getPlayableHlsSegments(): {
     headerLines: string[];
     playableEntries: Array<{ meta: string[]; file: string; duration: number; programDateMs: number | null }>;
   } | null {
-    const playlistPath =
-      playlistPathOverride ||
-      (this.isAbrCurrentlyActive()
-        ? this.getAbrVariantPlaylistPath(0, this.generation)
-        : this.getCurrentHlsPlaylistPath(this.generation));
+    const playlistPath = this.getCurrentHlsPlaylistPath(this.generation);
     if (!fs.existsSync(playlistPath)) return null;
     const raw = fs.readFileSync(playlistPath, "utf8");
     if (!raw.includes(".ts")) return null;
@@ -740,8 +728,8 @@ export class BroadcastEngine {
     return { headerLines, playableEntries };
   }
 
-  private buildAnnotatedHlsPlaylist(playlistPathOverride?: string): string | null {
-    const parsed = this.getPlayableHlsSegments(playlistPathOverride);
+  private buildAnnotatedHlsPlaylist(): string | null {
+    const parsed = this.getPlayableHlsSegments();
     if (!parsed) return null;
     const { headerLines, playableEntries } = parsed;
 
@@ -793,44 +781,15 @@ export class BroadcastEngine {
   }
 
   private buildHlsMasterPlaylist(querySuffix: string): string | null {
-    const cfg = this.deps.db.getConfig();
-    const q = querySuffix || "";
-    const includeCc = cfg.subtitlesCcInM3u8 !== false;
-
-    if (this.isAbrCurrentlyActive()) {
-      const ladder = getAbrLadderSpecs(this.broadcastState.hlsAbrProfile);
-      const readyVariants = ladder.filter((v) =>
-        Boolean(this.getPlayableHlsSegments(this.getAbrVariantPlaylistPath(v.index, this.generation)))
-      );
-      if (readyVariants.length > 0) {
-        const lines: string[] = [
-          "#EXTM3U",
-          "#EXT-X-VERSION:3",
-          "#EXT-X-INDEPENDENT-SEGMENTS",
-        ];
-        if (includeCc) {
-          lines.push(
-            `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="cc",NAME="Closed Captions (CC)",DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,LANGUAGE="pt",URI="/live/hls/cc.m3u8${q}"`
-          );
-        }
-        const ccAttr = includeCc ? `,SUBTITLES="cc"` : "";
-        for (const v of readyVariants) {
-          const bw = Math.round((v.bitrateKbps + v.audioKbps) * 1000 * 1.15);
-          lines.push(
-            `#EXT-X-STREAM-INF:BANDWIDTH=${bw},RESOLUTION=${v.width}x${v.height},FRAME-RATE=${this.broadcastState.targetFps}.000,NAME="${v.id}"${ccAttr}`
-          );
-          lines.push(`/live/hls/abr_v${v.index}.m3u8${q}`);
-        }
-        lines.push("");
-        return lines.join("\n");
-      }
-      return null;
-    }
-
     const mediaPlaylist = this.buildAnnotatedHlsPlaylist();
     if (!mediaPlaylist) return null;
 
-    if (!includeCc) {
+    const cfg = this.deps.db.getConfig();
+    const recentHasCc =
+      this.activeSubtitleMeta.hasCc ||
+      this.timelineHistory.slice(-3).some((seg) => seg.cues && seg.cues.length > 0);
+
+    if (cfg.subtitlesCcInM3u8 === false || !recentHasCc) {
       return mediaPlaylist;
     }
 
@@ -839,12 +798,16 @@ export class BroadcastEngine {
       Math.round((this.broadcastState.bitrateKbps + this.broadcastState.audioKbps) * 1000 * 1.15)
     );
     const resolution = `${this.broadcastState.width}x${this.broadcastState.height}`;
+    const q = querySuffix || "";
+    const ccName = (this.activeSubtitleMeta.ccLabel || "Closed Captions (CC)")
+      .replace(/"/g, "'")
+      .slice(0, 60);
 
     return [
       "#EXTM3U",
       "#EXT-X-VERSION:3",
       "#EXT-X-INDEPENDENT-SEGMENTS",
-      `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="cc",NAME="Closed Captions (CC)",DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,LANGUAGE="pt",URI="/live/hls/cc.m3u8${q}"`,
+      `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="cc",NAME="${ccName}",DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,LANGUAGE="pt",URI="/live/hls/cc.m3u8${q}"`,
       `#EXT-X-STREAM-INF:BANDWIDTH=${bandwidthBps},RESOLUTION=${resolution},FRAME-RATE=${this.broadcastState.targetFps}.000,SUBTITLES="cc"`,
       `/live/hls/video.m3u8${q}`,
       "",
@@ -1051,14 +1014,12 @@ export class BroadcastEngine {
     }
 
     if (localPath) {
-      const pretranscoded = this.deps.getPretranscodedPath?.(activeItem.id, localPath);
-      const effectivePath = pretranscoded && fs.existsSync(pretranscoded) ? pretranscoded : localPath;
       return {
-        input: effectivePath,
+        input: localPath,
         isLocal: true,
         seekSeconds: Math.max(0, Math.floor(seekSeconds)),
         title: activeItem.title || "Sem título",
-        sourceKey: `local:${activeItem.id || "item"}:${effectivePath}`,
+        sourceKey: `local:${activeItem.id || "item"}:${localPath}`,
         isEmergency: false,
         subtitleUrl: activeItem.subtitleUrl,
         subtitleCcUrl: activeItem.subtitleCcUrl,
@@ -1318,34 +1279,8 @@ export class BroadcastEngine {
 
   private resolveOverlayLocalPath(rawUrl?: string): { input: string; isLocal: boolean; ext: string } | null {
     if (!rawUrl || typeof rawUrl !== "string") return null;
-    let trimmed = rawUrl.trim();
-    if (!trimmed || trimmed.includes("\0")) return null;
-
-    const ALLOWED_MEDIA_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".webm", ".mp4", ".mov"]);
-
-    if (trimmed.includes("/api/media/stream-local?path=")) {
-      try {
-        const parsed = new URL(trimmed, `http://127.0.0.1:${this.deps.port}`);
-        const localParam = parsed.searchParams.get("path") || "";
-        if (localParam && !localParam.includes("\0")) {
-          const ext = path.extname(localParam).toLowerCase();
-          if (ALLOWED_MEDIA_EXTS.has(ext) && fs.existsSync(localParam) && fs.statSync(localParam).isFile()) {
-            return { input: localParam, isLocal: true, ext };
-          }
-        }
-      } catch {}
-      return null;
-    }
-
-    if (/^file:\/\//i.test(trimmed)) {
-      try {
-        const u = new URL(trimmed);
-        trimmed = decodeURIComponent(u.pathname);
-        if (/^\/[a-zA-Z]:/.test(trimmed)) trimmed = trimmed.slice(1);
-      } catch {
-        trimmed = trimmed.replace(/^file:\/\/+/i, "");
-      }
-    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
 
     const cleanRelative = trimmed.replace(/^http:\/\/(localhost|127\.0\.0\.1):\d+/i, "");
     if (cleanRelative.startsWith("/overlay-media/")) {
@@ -1382,26 +1317,6 @@ export class BroadcastEngine {
         ext = path.extname(new URL(trimmed).pathname).toLowerCase();
       } catch {}
       return { input: trimmed, isLocal: false, ext };
-    }
-
-    // Direct local filesystem path (e.g., C:\Overlays\logo.mov or /home/user/overlay.mov)
-    const ext = path.extname(trimmed).toLowerCase();
-    if (ALLOWED_MEDIA_EXTS.has(ext)) {
-      const baseName = path.basename(trimmed);
-      const candidates = [
-        trimmed,
-        path.resolve(trimmed),
-        path.join(this.deps.overlayMediaDir, baseName),
-        path.join(this.deps.uploadsDir, baseName),
-        path.join(this.deps.dataDir, baseName),
-      ];
-      for (const candidate of candidates) {
-        try {
-          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-            return { input: candidate, isLocal: true, ext };
-          }
-        } catch {}
-      }
     }
 
     return null;
@@ -1483,9 +1398,6 @@ export class BroadcastEngine {
       }
     }
 
-    const isMediaPath = (p?: string) =>
-      Boolean(p && /\.(mov|webm|mp4|png|webp|gif|jpe?g)(\?.*)?$/i.test(p.trim()));
-
     const candidates = this.deps.db
       .getCustomOverlays()
       .filter((o) => {
@@ -1493,15 +1405,10 @@ export class BroadcastEngine {
         const isManual = (this.manualTriggeredOverlayIds.get(o.id) || 0) > nowMs;
         if (!np.isPlaying && !isManual) return false;
         const isLottie = o.overlayType === "lottie";
-        const isFileMedia = o.overlayType === "file" && isMediaPath(o.htmlFilePath);
-        const isMedia =
-          o.overlayType === "media" ||
-          Boolean(o.mediaUrl) ||
-          Boolean(o.isVideo && o.videoUrl) ||
-          isFileMedia;
+        const isMedia = o.overlayType === "media" || Boolean(o.mediaUrl) || Boolean(o.isVideo && o.videoUrl);
         if (!isLottie && !isMedia) return false;
         if (isLottie && !o.bakedVideoPath) return false;
-        const candidateUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl || (isFileMedia ? o.htmlFilePath : "");
+        const candidateUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl;
         if (!candidateUrl) return false;
         if (o.programOnly && !isManual && (!np.isPlaying || np.isBreakActive || np.emergencyActive || !np.currentContent)) {
           return false;
@@ -1514,8 +1421,7 @@ export class BroadcastEngine {
     const resolved: BurnInOverlaySpec[] = [];
     for (const o of candidates) {
       if (resolved.length >= 3) break;
-      const isFileMedia = o.overlayType === "file" && isMediaPath(o.htmlFilePath);
-      const rawUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl || (isFileMedia ? o.htmlFilePath : "");
+      const rawUrl = o.bakedVideoPath || o.mediaUrl || o.videoUrl;
       const loc = this.resolveOverlayLocalPath(rawUrl);
       if (!loc || loc.ext === ".json") continue;
       const isStaticImage = [".png", ".jpg", ".jpeg", ".webp"].includes(loc.ext);
@@ -1844,13 +1750,11 @@ export class BroadcastEngine {
 
     const audioKbps = isSlate ? "128k" : `${this.broadcastState.audioKbps}k`;
 
-    const audioFilter = buildAudioFilterChain(this.broadcastState.audioNormMode, true);
-
     args.push(
       "-vsync",
       "cfr",
       ...encoderSpec.encodeArgs,
-      ...(source.input ? ["-af", audioFilter] : []),
+      ...(source.input ? ["-af", "aresample=async=1000:first_pts=0"] : []),
       "-c:a",
       "aac",
       "-b:a",
@@ -2034,7 +1938,7 @@ export class BroadcastEngine {
       "-ac",
       "2",
       "-af",
-      buildAudioFilterChain(this.broadcastState.audioNormMode, true),
+      "aresample=async=1:first_pts=0",
       "-f",
       "mpegts",
       "-mpegts_flags",
@@ -2070,7 +1974,7 @@ export class BroadcastEngine {
         }
 
         if (this.broadcastState.active && this.activeSource === "obs_live") {
-          this.writeAlignedMpegTs(chunk, this.obsIngestState.tsState);
+          this.writeAlignedMpegTs(chunk, this.obsIngestState.tsState, true);
         }
       });
 
@@ -2128,12 +2032,17 @@ export class BroadcastEngine {
     }
   }
 
-  private writeAlignedMpegTs(chunk: Buffer, state: { tsRemainder: Buffer }) {
+  private writeAlignedMpegTs(chunk: Buffer, state: { tsRemainder: Buffer }, bypassBuffer = false) {
     if (!chunk || chunk.length === 0) return;
     const combined = state.tsRemainder.length > 0 ? Buffer.concat([state.tsRemainder, chunk]) : chunk;
     const alignedLen = Math.floor(combined.length / 188) * 188;
     if (alignedLen > 0) {
-      this.publishProgramChunk(combined.subarray(0, alignedLen));
+      const aligned = combined.subarray(0, alignedLen);
+      if (bypassBuffer || this.renderBuffer.getTargetSeconds() <= 0) {
+        this.publishProgramChunk(aligned);
+      } else {
+        this.renderBuffer.push(aligned);
+      }
     }
     state.tsRemainder = alignedLen < combined.length ? Buffer.from(combined.subarray(alignedLen)) : Buffer.alloc(0);
   }
@@ -2145,10 +2054,16 @@ export class BroadcastEngine {
     if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return null;
     proc.stdin.on("error", () => {});
     const pipeFps = Math.max(2, this.overlayCompositor.getTargetFps());
-    const frameIntervalMs = 1000 / pipeFps;
-    let nextTickAt = performance.now() + frameIntervalMs;
+    const activeFrameIntervalMs = 1000 / pipeFps;
+    const idleFrameIntervalMs = 500; // 2fps idle slate saves CPU while keeping continuous virtual window alive
+    let nextTickAt = performance.now() + activeFrameIntervalMs;
     let stopped = false;
     let timer: NodeJS.Timeout | null = null;
+
+    const getIntervalMs = () =>
+      this.broadcastState.currentSourceKey === "idle"
+        ? idleFrameIntervalMs
+        : activeFrameIntervalMs;
 
     const pushOne = () => {
       if (stopped || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return false;
@@ -2164,7 +2079,7 @@ export class BroadcastEngine {
     const scheduleNext = () => {
       if (stopped) return;
       const now = performance.now();
-      const delay = Math.max(1, Math.round(nextTickAt - now));
+      const delay = Math.max(2, Math.round(nextTickAt - now));
       timer = setTimeout(() => {
         if (stopped) return;
         const tickNow = performance.now();
@@ -2172,15 +2087,14 @@ export class BroadcastEngine {
           stopped = true;
           return;
         }
+        const intervalMs = getIntervalMs();
         if (pushOne()) {
-          nextTickAt += frameIntervalMs;
-          // Avoid bursting stale frames after an event-loop stall
-          if (nextTickAt < tickNow - frameIntervalMs) {
-            nextTickAt = tickNow + frameIntervalMs;
+          nextTickAt += intervalMs;
+          if (nextTickAt < tickNow - intervalMs) {
+            nextTickAt = tickNow + intervalMs;
           }
         } else {
-          // Backpressured: yield briefly and keep steady cadence
-          nextTickAt = tickNow + frameIntervalMs;
+          nextTickAt = tickNow + intervalMs;
         }
         scheduleNext();
       }, delay);
@@ -2228,112 +2142,42 @@ export class BroadcastEngine {
 
     const gen = this.generation;
     this.hlsPlaylistPath = this.getCurrentHlsPlaylistPath(gen);
+    const segPattern = path.join(this.hlsDir, `seg_${gen}_%05d.ts`);
     const segTime = Math.max(1, Math.min(4, this.broadcastState.keyintSeconds));
     const listSize = this.getHlsListSize();
 
-    let args: string[];
-    const abrActive = this.isAbrCurrentlyActive();
-
-    if (abrActive) {
-      const ladder = getAbrLadderSpecs(this.broadcastState.hlsAbrProfile);
-      const fps = this.broadcastState.targetFps;
-      const gop = Math.max(fps, Math.round(fps * segTime));
-      const splitLabels = ladder.map((v) => `[s${v.index}]`).join("");
-      const scaleFilters = ladder
-        .map((v) => `[s${v.index}]scale=${v.width}:${v.height}:flags=fast_bilinear,format=yuv420p[v${v.index}]`)
-        .join(";");
-      const filterComplex = `[0:v]split=${ladder.length}${splitLabels};${scaleFilters}`;
-
-      args = [
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-stats",
-        "-thread_queue_size",
-        "512",
-        "-fflags",
-        "+genpts+discardcorrupt+nobuffer",
-        "-probesize",
-        "131072",
-        "-analyzeduration",
-        "500000",
-        "-f",
-        "mpegts",
-        "-i",
-        "pipe:0",
-        "-filter_complex",
-        filterComplex,
-      ];
-
-      const varStreamEntries: string[] = [];
-      for (const v of ladder) {
-        args.push(
-          "-map", `[v${v.index}]`,
-          "-map", "0:a:0?",
-          `-c:v:${v.index}`, "libx264",
-          `-preset:v:${v.index}`, "ultrafast",
-          `-bf:v:${v.index}`, "0",
-          `-b:v:${v.index}`, `${v.bitrateKbps}k`,
-          `-maxrate:v:${v.index}`, `${Math.round(v.bitrateKbps * 1.15)}k`,
-          `-bufsize:v:${v.index}`, `${Math.round(v.bitrateKbps * 2)}k`,
-          `-g:v:${v.index}`, String(gop),
-          `-keyint_min:v:${v.index}`, String(gop),
-          `-sc_threshold:v:${v.index}`, "0",
-          `-r:v:${v.index}`, String(fps),
-          `-c:a:${v.index}`, "aac",
-          `-b:a:${v.index}`, `${v.audioKbps}k`,
-          `-ar:a:${v.index}`, "44100",
-          `-ac:a:${v.index}`, "2"
-        );
-        varStreamEntries.push(`v:${v.index},a:${v.index}`);
-      }
-
-      args.push(
-        "-f", "hls",
-        "-hls_time", String(segTime),
-        "-hls_list_size", String(listSize),
-        "-hls_delete_threshold", "2",
-        "-hls_flags", "delete_segments+independent_segments+program_date_time+discont_start+omit_endlist",
-        "-var_stream_map", varStreamEntries.join(" "),
-        "-hls_segment_filename", path.join(this.hlsDir, `abr_${gen}_v%v_%05d.ts`),
-        path.join(this.hlsDir, `abr_${gen}_v%v.m3u8`)
-      );
-      this.pushEngineLog(`[ABR HLS] Multi-qualidade ativo (${ladder.map((v) => v.id).join(" / ")}).`);
-    } else {
-      const segPattern = path.join(this.hlsDir, `seg_${gen}_%05d.ts`);
-      args = [
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-thread_queue_size",
-        "512",
-        "-fflags",
-        "+genpts+discardcorrupt+nobuffer",
-        "-probesize",
-        "131072",
-        "-analyzeduration",
-        "500000",
-        "-f",
-        "mpegts",
-        "-i",
-        "pipe:0",
-        "-c",
-        "copy",
-        "-f",
-        "hls",
-        "-hls_time",
-        String(segTime),
-        "-hls_list_size",
-        String(listSize),
-        "-hls_delete_threshold",
-        "2",
-        "-hls_flags",
-        "delete_segments+independent_segments+program_date_time+discont_start+omit_endlist",
-        "-hls_segment_filename",
-        segPattern,
-        this.hlsPlaylistPath,
-      ];
-    }
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-thread_queue_size",
+      "1024",
+      "-fflags",
+      "+genpts+discardcorrupt",
+      "-probesize",
+      "262144",
+      "-analyzeduration",
+      "600000",
+      "-f",
+      "mpegts",
+      "-i",
+      "pipe:0",
+      "-c",
+      "copy",
+      "-f",
+      "hls",
+      "-hls_time",
+      String(segTime),
+      "-hls_list_size",
+      String(listSize),
+      "-hls_delete_threshold",
+      "4",
+      "-hls_flags",
+      "delete_segments+independent_segments+program_date_time+discont_start+omit_endlist",
+      "-hls_segment_filename",
+      segPattern,
+      this.hlsPlaylistPath,
+    ];
 
     try {
       const proc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
@@ -2341,25 +2185,6 @@ export class BroadcastEngine {
       proc.stdin?.on("error", () => {});
       proc.stderr?.on("data", (chunk: Buffer) => {
         const text = chunk.toString("utf8").trim();
-        if (abrActive) {
-          const spMatch = text.match(/speed=\s*([\d.]+)x/i);
-          if (spMatch) {
-            const speedVal = parseFloat(spMatch[1]);
-            if (Number.isFinite(speedVal) && speedVal > 0 && speedVal < 0.92) {
-              this.broadcastState.abrSlowTicks += 1;
-              if (this.broadcastState.abrSlowTicks >= 6 && !this.broadcastState.abrFallbackActive) {
-                this.broadcastState.abrFallbackActive = true;
-                this.broadcastState.abrSlowTicks = 0;
-                this.pushEngineLog("[ABR HLS] CPU sobrecarregada (<0.92x sustentado). Recuando para qualidade única.");
-                setTimeout(() => {
-                  if (this.broadcastState.active) this.startHlsMuxer(false);
-                }, 250);
-              }
-            } else if (speedVal >= 0.98) {
-              this.broadcastState.abrSlowTicks = Math.max(0, this.broadcastState.abrSlowTicks - 1);
-            }
-          }
-        }
         if (/error|invalid|cannot/i.test(text)) {
           this.broadcastState.lastError = text.split(/\r?\n/).pop()?.slice(0, 160) || text.slice(0, 160);
         }
@@ -2518,7 +2343,7 @@ export class BroadcastEngine {
       return;
     }
 
-    if (remainingSeconds !== null && remainingSeconds <= 30) {
+    if (remainingSeconds !== null && remainingSeconds <= 45) {
       this.warmSourceInBackground(upcoming);
     }
 
@@ -2530,7 +2355,7 @@ export class BroadcastEngine {
     const { overlays: burnOverlays, signature: overlaySig } = this.getActiveFfmpegBurnOverlays();
     const expectedSig = useChromiumPipe ? "chromium" : overlaySig;
 
-    if (remainingSeconds !== null && remainingSeconds <= 5 && remainingSeconds > 0) {
+    if (remainingSeconds !== null && remainingSeconds <= 15 && remainingSeconds > 0) {
       const existing = this.standbyProducer;
       const matches =
         existing &&
@@ -2573,13 +2398,14 @@ export class BroadcastEngine {
             };
             this.standbyProducer = standby;
             if (useChromiumPipe) {
-              standby.pipeTimer = this.attachChromiumPipe(proc, 512 * 1024);
+              standby.pipeTimer = this.attachChromiumPipe(proc, 1024 * 1024);
             }
             proc.stdout?.on("data", (chunk: Buffer) => {
               if (this.standbyProducer !== standby) return;
               standby.chunks.push(chunk);
               standby.queuedBytes += chunk.length;
-              if (standby.queuedBytes >= 192 * 1024 && !standby.ready) {
+              // Buffer ~2 MB GOP in RAM so movie-to-movie transitions in virtual window never stall
+              if (standby.queuedBytes >= 2048 * 1024 && !standby.ready) {
                 standby.ready = true;
                 proc.stdout?.pause();
               }
@@ -2726,7 +2552,11 @@ export class BroadcastEngine {
           this.standbyProducer &&
           this.standbyProducer.ready &&
           code === 0;
-        const delay = hasStandbyMatch || immediateFallback ? 10 : code === 0 ? 50 : 1200;
+        if (hasStandbyMatch) {
+          this.spawnPlayoutProducer();
+          return;
+        }
+        const delay = immediateFallback ? 10 : code === 0 ? 15 : 1200;
         this.broadcastState.restartTimer = setTimeout(() => {
           if (this.broadcastState.active && !this.broadcastState.playoutProc) {
             this.spawnPlayoutProducer();
@@ -2885,6 +2715,7 @@ export class BroadcastEngine {
       if (prevSource !== "obs_live" || forceRestart) {
         console.log("[Web TV] Alternando transmissão ao vivo para OBS Studio (RTMP).");
         this.pushEngineLog("[No ar] OBS Studio ao vivo assumiu a transmissão.");
+        this.renderBuffer.clear();
         this.killStandbyProducer();
         this.killPlayoutProducer(true);
         this.broadcastState.currentSourceKey = "obs_live";
@@ -2926,9 +2757,7 @@ export class BroadcastEngine {
     keyintSeconds?: 1 | 2 | 3 | 4;
     hardware?: EncoderHardwareId;
     speedPreset?: EncoderSpeedPreset;
-    audioNormMode?: AudioNormMode;
-    hlsAbrEnabled?: boolean;
-    hlsAbrProfile?: HlsAbrProfile;
+    renderBufferSeconds?: number;
     active?: boolean;
   }): { restartedInMs: number; generation: number; encoder: EncoderConfigSnapshot } {
     const t0 = Date.now();
@@ -2985,20 +2814,10 @@ export class BroadcastEngine {
     const nextSpeed: EncoderSpeedPreset =
       input.speedPreset && validSpeedSet.includes(input.speedPreset) ? input.speedPreset : this.broadcastState.speedPreset;
 
-    const validAudioNormModes: AudioNormMode[] = ["off", "dynaudnorm", "loudnorm_tv", "loudnorm_loud"];
-    const nextAudioNorm: AudioNormMode =
-      input.audioNormMode && validAudioNormModes.includes(input.audioNormMode)
-        ? input.audioNormMode
-        : this.broadcastState.audioNormMode;
-
-    const nextAbrEnabled =
-      input.hlsAbrEnabled !== undefined ? Boolean(input.hlsAbrEnabled) : this.broadcastState.hlsAbrEnabled;
-    const nextAbrProfile: HlsAbrProfile =
-      input.hlsAbrProfile === "1080_720_480"
-        ? "1080_720_480"
-        : input.hlsAbrProfile === "720_480"
-          ? "720_480"
-          : this.broadcastState.hlsAbrProfile;
+    const nextRenderBufferSeconds =
+      input.renderBufferSeconds !== undefined && Number.isFinite(Number(input.renderBufferSeconds))
+        ? Math.max(0, Math.min(15, Math.round(Number(input.renderBufferSeconds))))
+        : this.broadcastState.renderBufferSeconds;
 
     this.broadcastState.preset = nextPreset;
     this.broadcastState.width = dims.width;
@@ -3009,11 +2828,8 @@ export class BroadcastEngine {
     this.broadcastState.keyintSeconds = nextKeyint;
     this.broadcastState.hardware = nextHw;
     this.broadcastState.speedPreset = nextSpeed;
-    this.broadcastState.audioNormMode = nextAudioNorm;
-    this.broadcastState.hlsAbrEnabled = nextAbrEnabled;
-    this.broadcastState.hlsAbrProfile = nextAbrProfile;
-    this.broadcastState.abrFallbackActive = false;
-    this.broadcastState.abrSlowTicks = 0;
+    this.broadcastState.renderBufferSeconds = nextRenderBufferSeconds;
+    this.renderBuffer.setTargetSeconds(nextRenderBufferSeconds);
     this.broadcastState.active = input.active !== undefined ? Boolean(input.active) : true;
     this.broadcastState.startedAt = Date.now();
     this.broadcastState.fps = "0";
@@ -3034,12 +2850,11 @@ export class BroadcastEngine {
       webTvKeyintSeconds: nextKeyint,
       encoderHardware: nextHw,
       encoderPreset: nextSpeed,
-      audioNormMode: nextAudioNorm,
-      hlsAbrEnabled: nextAbrEnabled,
-      hlsAbrProfile: nextAbrProfile,
+      renderBufferSeconds: nextRenderBufferSeconds,
     });
 
-    // Kill standby, producer & HLS muxer immediately with SIGKILL and isolate the new generation playlist
+    // Clear render buffer, standby, producer & HLS muxer immediately and isolate the new generation playlist
+    this.renderBuffer.clear();
     this.killStandbyProducer();
     this.killPlayoutProducer(true);
     this.killHlsMuxer(true);
@@ -3093,10 +2908,7 @@ export class BroadcastEngine {
       hardware: this.broadcastState.hardware,
       activeCodec: this.broadcastState.activeCodec,
       speedPreset: this.broadcastState.speedPreset,
-      audioNormMode: this.broadcastState.audioNormMode,
-      hlsAbrEnabled: this.broadcastState.hlsAbrEnabled,
-      hlsAbrProfile: this.broadcastState.hlsAbrProfile,
-      abrFallbackActive: this.broadcastState.abrFallbackActive,
+      renderBufferSeconds: this.broadcastState.renderBufferSeconds,
     };
   }
 
@@ -3123,6 +2935,10 @@ export class BroadcastEngine {
         }
 
         this.audienceTracker.sample(this.getAudienceContext());
+        if (Date.now() - this.lastCleanupAt >= 10 * 60 * 1000) {
+          this.lastCleanupAt = Date.now();
+          this.pruneStaleArtifacts();
+        }
       }, 2000)
     );
 
@@ -3166,7 +2982,7 @@ export class BroadcastEngine {
           this.spawnPlayoutProducer();
         }
         this.prepareStandbyProducerIfNeeded();
-      }, 400)
+      }, 350)
     );
   }
 
@@ -3225,22 +3041,6 @@ export class BroadcastEngine {
     app.get("/live/hls/stream.m3u8", serveMasterM3u8);
     app.get("/api/live/stream.m3u8", serveMasterM3u8);
     app.get("/live/hls/video.m3u8", serveVideoM3u8);
-    app.get("/live/hls/abr_v:idx.m3u8", (req, res) => {
-      const idx = Math.max(0, Math.min(4, Math.floor(Number(req.params.idx) || 0)));
-      const playlist = this.buildAnnotatedHlsPlaylist(this.getAbrVariantPlaylistPath(idx, this.generation));
-      if (!playlist) {
-        res.status(503).send("#EXTM3U\n#EXT-X-VERSION:3\n");
-        return;
-      }
-      const byteLen = Buffer.byteLength(playlist, "utf8");
-      this.audienceTracker.recordHlsHit(req, "manifest", byteLen, this.getAudienceContext());
-      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-      res.setHeader("Pragma", "no-cache");
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("X-Broadcast-Generation", String(this.generation));
-      res.send(playlist);
-    });
     app.get("/live/hls/cc.m3u8", serveCcM3u8);
     app.get("/live/hls/cc_seg_:segName", (req, res) => {
       const vtt = this.buildCcSegmentPayload(req.params.segName || "");
@@ -3355,9 +3155,7 @@ export class BroadcastEngine {
         keyintSeconds: body.keyintSeconds,
         hardware: body.hardware,
         speedPreset: body.speedPreset,
-        audioNormMode: body.audioNormMode,
-        hlsAbrEnabled: body.hlsAbrEnabled,
-        hlsAbrProfile: body.hlsAbrProfile,
+        renderBufferSeconds: body.renderBufferSeconds,
         active: body.active !== undefined ? Boolean(body.active) : true,
       });
 
@@ -3546,6 +3344,13 @@ export class BroadcastEngine {
         },
         liveAlertText: this.activeLiveAlertText,
         hlsDelaySeconds: this.getHlsDelaySeconds(),
+        renderBuffer: this.renderBuffer.getStatus(),
+        virtualWindow: {
+          active: this.broadcastState.active && Boolean(this.broadcastState.hlsMuxerProc),
+          mode: "continuous_ts_bridge",
+          bufferSeconds: this.renderBuffer.getStatus().bufferedSeconds,
+          standbyReady: Boolean(this.standbyProducer?.ready),
+        },
         isPlaying: np.isPlaying,
         emergencyActive: np.emergencyActive,
         isBreakActive: np.isBreakActive,
@@ -3591,8 +3396,6 @@ export class BroadcastEngine {
         urls: {
           hlsUrl: `${origin}/live/hls/stream.m3u8`,
           livePage: `${origin}/live`,
-          m3uUrl: `${origin}/api/playlist.m3u`,
-          epgUrl: `${origin}/api/epg.xml`,
         },
       });
     });

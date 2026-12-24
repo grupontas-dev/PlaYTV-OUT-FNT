@@ -38,15 +38,7 @@ export default function ProgramScheduler({ onCompiled }: ProgramSchedulerProps) 
     return `${yyyy}-${mm}-${dd}`;
   });
   const [compiling, setCompiling] = useState<boolean>(false);
-  const [fillToBoundary, setFillToBoundary] = useState<"off" | "hour" | "half_hour">("hour");
-  const [copiedFeed, setCopiedFeed] = useState<string | null>(null);
-  const [compileReport, setCompileReport] = useState<{
-    success: boolean;
-    compiledCount: number;
-    rulesApplied?: any[];
-    gapFillReport?: { mode: string; blocksClosed: number; insertedCount: number; filledSeconds: number; remainingGapSeconds: number } | null;
-    message?: string;
-  } | null>(null);
+  const [compileReport, setCompileReport] = useState<{ success: boolean; compiledCount: number; rulesApplied?: any[]; message?: string } | null>(null);
 
   // Folder Explorer Picker Dialog inside Scheduler
   const [showFolderPicker, setShowFolderPicker] = useState<boolean>(false);
@@ -227,18 +219,17 @@ export default function ProgramScheduler({ onCompiled }: ProgramSchedulerProps) 
 
   const triggerCompile = async () => {
     if (!targetCompileDate) {
-      setError("Escolha uma data de destino antes de compilar.");
+      alert("Ecolha uma data de destino!");
       return;
     }
 
     setCompiling(true);
-    setError(null);
     setCompileReport(null);
     try {
       const res = await fetch("/api/program-schedules/compile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetDate: targetCompileDate, fillToBoundary })
+        body: JSON.stringify({ targetDate: targetCompileDate })
       });
 
       if (res.ok) {
@@ -248,22 +239,14 @@ export default function ProgramScheduler({ onCompiled }: ProgramSchedulerProps) 
           onCompiled();
         }
       } else {
-        const err = await res.json().catch(() => ({}));
-        setError(err.error || "Erro ao compilar timeline automaticamente.");
+        const err = await res.json();
+        alert(err.error || "Erro ao compilar timeline automaticamente.");
       }
-    } catch {
-      setError("Erro ao conectar com o compilador.");
+    } catch (err) {
+      alert("Erro ao conectar com o compilador.");
     } finally {
       setCompiling(false);
     }
-  };
-
-  const copyFeedLink = (key: string, pathSuffix: string) => {
-    const fullUrl = `${window.location.origin}${pathSuffix}`;
-    navigator.clipboard?.writeText(fullUrl).then(() => {
-      setCopiedFeed(key);
-      setTimeout(() => setCopiedFeed(null), 1800);
-    });
   };
 
   return (
@@ -290,37 +273,6 @@ export default function ProgramScheduler({ onCompiled }: ProgramSchedulerProps) 
             <p className="text-[10px] text-slate-400 leading-relaxed font-mono">
               O motor de playout lerá todas as regras agendadas para este dia (recorrentes ou eventos específicos) e construirá a timeline ordenada.
             </p>
-            <div className="pt-2 border-t border-slate-800 space-y-1.5">
-              <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-widest font-bold">
-                Fechar Bloco na Hora Cheia
-              </label>
-              <select
-                value={fillToBoundary}
-                onChange={(e) => setFillToBoundary(e.target.value as "off" | "hour" | "half_hour")}
-                className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-2.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
-              >
-                <option value="hour">Hora cheia (:00) com calhaus/comerciais</option>
-                <option value="half_hour">Meia hora (:30) com calhaus/comerciais</option>
-                <option value="off">Desligado (sem preenchimento)</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => copyFeedLink("m3u", "/api/playlist.m3u")}
-              className="px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-[11px] font-mono text-slate-300 cursor-pointer"
-            >
-              {copiedFeed === "m3u" ? "✓ IPTV .M3U copiado" : "Copiar IPTV .M3U"}
-            </button>
-            <button
-              type="button"
-              onClick={() => copyFeedLink("epg", "/api/epg.xml")}
-              className="px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-[11px] font-mono text-slate-300 cursor-pointer"
-            >
-              {copiedFeed === "epg" ? "✓ EPG .XML copiado" : "Copiar EPG XMLTV"}
-            </button>
           </div>
 
           <button
@@ -354,11 +306,6 @@ export default function ProgramScheduler({ onCompiled }: ProgramSchedulerProps) 
                 <p className="text-[11px]">
                   ✓ <strong className="text-indigo-400">{compileReport.compiledCount}</strong> mídias agendadas da árvore de arquivos e inseridas na timeline ativa!
                 </p>
-                {compileReport.gapFillReport && compileReport.gapFillReport.mode !== "off" && (
-                  <p className="text-[10px] text-emerald-300 bg-emerald-950/30 border border-emerald-800/40 px-2.5 py-1.5 rounded-lg">
-                    Hora cheia: {compileReport.gapFillReport.insertedCount} calhau/comercial inserido(s) ({Math.round(compileReport.gapFillReport.filledSeconds)}s preenchidos · sobra {compileReport.gapFillReport.remainingGapSeconds}s).
-                  </p>
-                )}
                 {compileReport.rulesApplied && compileReport.rulesApplied.length > 0 && (
                   <div className="text-[10px] text-slate-400 space-y-1 mt-2.5">
                     <span className="block text-[9px] uppercase tracking-wider text-slate-500">Regras Correspondidas:</span>

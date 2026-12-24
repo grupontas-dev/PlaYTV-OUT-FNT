@@ -48,6 +48,9 @@ export default function SchedulesGrid({ scheduleItems, contents, onRefresh, nowP
 
   // Custom overlays reactive list
   const [customOverlays, setCustomOverlays] = useState<any[]>([]);
+  const [intervalMinutes, setIntervalMinutes] = useState<number>(2);
+  const [intervalPosition, setIntervalPosition] = useState<"after_current" | "end">("after_current");
+  const [intervalNotice, setIntervalNotice] = useState<string | null>(null);
 
   const fetchCustomOverlays = async () => {
     try {
@@ -211,38 +214,68 @@ export default function SchedulesGrid({ scheduleItems, contents, onRefresh, nowP
     }
   };
 
-  // Add customized interval comercial break item
+  // Insert customized commercial block directly into queue without prompt/alert
   const handleAddIntervalClick = async () => {
-    const minsStr = prompt("Quantos minutos terá este intervalo comercial?", "2");
-    if (minsStr === null) return; // User cancelled
-    const mins = parseFloat(minsStr);
-    if (isNaN(mins) || mins <= 0) {
-      alert("Por favor, digite um tempo válido maior que 0.");
+    const mins = Number(intervalMinutes);
+    if (!Number.isFinite(mins) || mins <= 0) {
+      setIntervalNotice("Informe uma duração maior que 0 min.");
       return;
     }
     const secs = Math.round(mins * 60);
 
     try {
       setLoading(true);
-      const res = await fetch("/api/schedules", {
+      setIntervalNotice(null);
+      const res = await fetch("/api/controls/queue-break", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          isBreakItem: true,
-          breakDuration: secs,
-          chapterName: `Intervalo (${mins} min)`
+          durationSeconds: secs,
+          position: intervalPosition,
+          label: `Intervalo (${mins} min)`
         })
       });
 
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
+        setIntervalNotice(data.message || "Bloco inserido na fila.");
         onRefresh();
       } else {
-        const errData = await res.json();
-        alert(errData.error || "Falha ao adicionar intervalo.");
+        setIntervalNotice(data.error || "Falha ao adicionar intervalo.");
       }
     } catch (e: any) {
       console.error(e);
-      alert("Erro ao adicionar intervalo: " + e.message);
+      setIntervalNotice("Erro ao adicionar intervalo: " + e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleScheduleIntervalAtEnd = async () => {
+    const mins = Number(intervalMinutes);
+    if (!Number.isFinite(mins) || mins <= 0) {
+      setIntervalNotice("Informe uma duração maior que 0 min.");
+      return;
+    }
+    try {
+      setLoading(true);
+      setIntervalNotice(null);
+      const res = await fetch("/api/controls/schedule-break-end", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          durationSeconds: Math.round(mins * 60),
+          label: `Intervalo (${mins} min)`
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setIntervalNotice(`Agendado (${mins} min) para o fim do arquivo em exibição.`);
+      } else {
+        setIntervalNotice(data.error || "Falha ao agendar bloco.");
+      }
+    } catch (e: any) {
+      setIntervalNotice("Erro ao agendar: " + e.message);
     } finally {
       setLoading(false);
     }
@@ -716,15 +749,46 @@ export default function SchedulesGrid({ scheduleItems, contents, onRefresh, nowP
               <div className="pl-4 border-l border-slate-800/80 ml-4 space-y-2 pt-1 pb-1">
                 <div className="bg-slate-950 p-2 rounded border border-slate-800/60 space-y-2">
                   <span className="text-[10px] text-slate-400 font-mono block leading-relaxed">
-                    Insere um intervalo comercial de preenchimento inteligente na grade de programação.
+                    Insira um bloco comercial manualmente na fila ou agende para o fim do arquivo atual.
                   </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={60}
+                      step={0.5}
+                      value={intervalMinutes}
+                      onChange={e => setIntervalMinutes(Math.max(0.5, Number(e.target.value) || 2))}
+                      className="w-16 bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[10px] text-slate-100 font-mono"
+                    />
+                    <span className="text-[10px] text-slate-500 font-mono">min</span>
+                    <select
+                      value={intervalPosition}
+                      onChange={e => setIntervalPosition(e.target.value as "after_current" | "end")}
+                      className="flex-1 bg-slate-900 border border-slate-800 rounded px-1.5 py-1 text-[10px] text-slate-200 font-mono"
+                    >
+                      <option value="after_current">Após atual</option>
+                      <option value="end">Fim da fila</option>
+                    </select>
+                  </div>
                   <button
                     onClick={() => handleAddIntervalClick()}
-                    className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-1.5 px-2 rounded text-[10px] transition duration-150 flex items-center justify-center gap-1.5"
+                    className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-1.5 px-2 rounded text-[10px] transition duration-150 flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <Plus className="w-3 h-3" />
-                    Adicionar Intervalo
+                    Inserir Bloco na Fila
                   </button>
+                  <button
+                    onClick={() => handleScheduleIntervalAtEnd()}
+                    className="w-full bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 font-bold py-1.5 px-2 rounded text-[10px] transition duration-150 cursor-pointer"
+                  >
+                    Agendar no Fim do Arquivo Atual
+                  </button>
+                  {intervalNotice && (
+                    <span className="block text-[9.5px] text-emerald-300 font-mono leading-snug">
+                      {intervalNotice}
+                    </span>
+                  )}
                 </div>
               </div>
             )}

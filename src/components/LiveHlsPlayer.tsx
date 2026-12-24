@@ -32,6 +32,8 @@ export interface LiveHlsPlayerProps {
   hideControls?: boolean;
   className?: string;
   aspectVideo?: boolean;
+  hasCc?: boolean;
+  ccLabel?: string | null;
 }
 
 const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
@@ -49,6 +51,8 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       hideControls = false,
       className = "",
       aspectVideo = true,
+      hasCc = false,
+      ccLabel = null,
     },
     ref
   ) {
@@ -205,19 +209,20 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           lowLatencyMode: false,
           startPosition: -1,
           liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 8,
-          maxBufferLength: 36,
-          maxBufferHole: 1.5,
+          liveMaxLatencyDurationCount: 10,
+          maxBufferLength: 40,
+          maxBufferHole: 2.0,
+          maxFragLookUpTolerance: 0.25,
           nudgeOffset: 0.2,
-          nudgeMaxRetry: 8,
+          nudgeMaxRetry: 10,
           highBufferWatchdogPeriod: 2,
-          backBufferLength: 30,
-          manifestLoadingMaxRetry: 8,
-          manifestLoadingRetryDelay: 800,
-          levelLoadingMaxRetry: 8,
-          levelLoadingRetryDelay: 800,
-          fragLoadingMaxRetry: 6,
-          fragLoadingRetryDelay: 600,
+          backBufferLength: 24,
+          manifestLoadingMaxRetry: 10,
+          manifestLoadingRetryDelay: 600,
+          levelLoadingMaxRetry: 10,
+          levelLoadingRetryDelay: 600,
+          fragLoadingMaxRetry: 8,
+          fragLoadingRetryDelay: 450,
         });
         hlsRef.current = hls;
         hls.loadSource(hlsUrl);
@@ -409,14 +414,18 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
                 </button>
               )}
 
-              {ccAvailable && (
+              {(ccAvailable || hasCc) && (
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     applyCcState(!ccEnabled);
                   }}
-                  title={ccEnabled ? "Desativar Closed Captions (CC)" : "Ativar Closed Captions (CC) do .m3u8"}
+                  title={
+                    ccEnabled
+                      ? `Desativar ${ccLabel || "Closed Captions (CC)"}`
+                      : `Ativar ${ccLabel || "Closed Captions (CC)"} do .m3u8`
+                  }
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap border transition ${
                     ccEnabled
                       ? "bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-400"

@@ -73,6 +73,7 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   webTvAudioKbps: 192,
   webTvKeyintSeconds: 2,
   hlsDelaySeconds: 5,
+  renderBufferSeconds: 4,
   encoderHardware: "auto",
   encoderPreset: "ultrafast",
   rtmpPushUrl: "",
@@ -86,23 +87,7 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   subtitlesBurnAllDialogue: false,
   subtitlesCcInM3u8: true,
   subtitlesPreferredLang: "por,pt,pob,pt-br",
-  subtitlesFontSize: 22,
-  audioNormMode: "dynaudnorm",
-  hlsAbrEnabled: false,
-  hlsAbrProfile: "720_480",
-  vpsAutoCleanEnabled: true,
-  vpsMaxCacheAgeHours: 48,
-  vpsMaxSubsCacheMB: 256,
-  vpsMaxPretranscodeMB: 4096,
-  vpsMinFreeRamMB: 384,
-  pretranscodeThreads: 1,
-  pretranscodeTargetPreset: "720p",
-  pretranscodeAutoOnUpload: false,
-  epgDaysAhead: 3,
-  iptvChannelNumber: 1,
-  iptvGroupTitle: "TV ao Vivo",
-  gapFillMode: "hour",
-  gapFillToleranceSeconds: 15
+  subtitlesFontSize: 22
 };
 
 const DEFAULT_NOW_PLAYING: NowPlayingState = {

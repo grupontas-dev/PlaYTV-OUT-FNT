@@ -511,7 +511,10 @@ export default function OverlaysHtml() {
     };
 
     fetchOverlays();
-    const interval = setInterval(fetchOverlays, isCompositorMode ? 500 : 1000);
+    const interval = setInterval(() => {
+      if (!isCompositorMode && typeof document !== "undefined" && document.hidden) return;
+      fetchOverlays();
+    }, isCompositorMode ? 750 : 1500);
     return () => clearInterval(interval);
   }, [isLiveViewer, isCompositorMode]);
 
@@ -535,7 +538,10 @@ export default function OverlaysHtml() {
       }
     };
     fetchLiveStatus();
-    const timer = setInterval(fetchLiveStatus, 2000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchLiveStatus();
+    }, 2500);
     return () => clearInterval(timer);
   }, [isLiveViewer]);
 

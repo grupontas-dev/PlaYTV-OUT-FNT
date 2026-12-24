@@ -605,8 +605,19 @@ export default function EpisodeBreaksEditor({ series, episode, onClose, onSaveSu
                   return (
                     <div key={ep.id} className="bg-slate-900/40 p-2.5 rounded border border-slate-800 flex items-center justify-between gap-4 font-mono text-[10.5px]">
                       <div className="min-w-0 flex-1">
-                        <p className="text-slate-300 font-bold truncate">{idx + 1}. {ep.title}</p>
-                        <p className="text-[10px] text-slate-500 mt-0.5">Duração Física: {formatTime(ep.duration)} ({ep.duration}s)</p>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {ep.episodeTag && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[9px] font-bold text-indigo-300 shrink-0">
+                              {ep.episodeTag}
+                            </span>
+                          )}
+                          <p className="text-slate-300 font-bold truncate">
+                            {ep.episodeTitle || ep.title}
+                          </p>
+                        </div>
+                        <p className="text-[10px] text-slate-500 mt-0.5">
+                          Organização interna (oculto no XML/API) · Duração: {formatTime(ep.duration)}
+                        </p>
                       </div>
 
                       <div className="grid grid-cols-2 gap-4 shrink-0 text-slate-400 whitespace-nowrap">

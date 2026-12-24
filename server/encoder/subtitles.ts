@@ -92,6 +92,17 @@ function classifyTrackRole(
   const codecLower = (codec || "").toLowerCase();
   const textHint = `${title || ""} ${sidecarSuffix || ""}`.toLowerCase();
 
+  const forcedByDisposition = Number(disposition?.forced || 0) === 1;
+  const forcedByHint =
+    /(^|[\s._(\[-])(forced|forçad[ao]s?|forcad[ao]s?|songs?|músicas?|musicas?|signs?|placas?|letras|karaoke|kanji|opening|ending|op\/ed|inserts?|músicas?\s*e\s*placas|songs?\s*&\s*signs?)([\s._)\]-]|$)/i.test(
+      textHint
+    );
+
+  // Check forced/songs BEFORE CC so music/forced tracks labeled with SDH/CC flags still burn on screen
+  if (forcedByDisposition || forcedByHint) {
+    return { role: "forced_signs", isForced: true, isCc: false };
+  }
+
   const isCc =
     CC_ONLY_CODECS.has(codecLower) ||
     Number(disposition?.hearing_impaired || 0) === 1 ||
@@ -102,16 +113,6 @@ function classifyTrackRole(
 
   if (isCc) {
     return { role: "cc", isForced: false, isCc: true };
-  }
-
-  const isForced =
-    Number(disposition?.forced || 0) === 1 ||
-    /(^|[\s._(\[-])(forced|forçad[ao]s?|forcad[ao]s?|songs?|músicas?|musicas?|signs?|placas?|letras|karaoke|kanji|opening|ending|op\/ed|inserts?)([\s._)\]-]|$)/i.test(
-      textHint
-    );
-
-  if (isForced) {
-    return { role: "forced_signs", isForced: true, isCc: false };
   }
 
   return { role: "dialogue", isForced: false, isCc: false };

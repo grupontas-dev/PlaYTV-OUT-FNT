@@ -73,12 +73,7 @@ export default function EncoderSettingsPanel({
   const [hardware, setHardware] = useState<EncoderHardwareId>("auto");
   const [speedPreset, setSpeedPreset] =
     useState<EncoderConfigSnapshot["speedPreset"]>("ultrafast");
-  const [audioNormMode, setAudioNormMode] =
-    useState<NonNullable<EncoderConfigSnapshot["audioNormMode"]>>("dynaudnorm");
-  const [hlsAbrEnabled, setHlsAbrEnabled] = useState<boolean>(false);
-  const [hlsAbrProfile, setHlsAbrProfile] =
-    useState<NonNullable<EncoderConfigSnapshot["hlsAbrProfile"]>>("720_480");
-  const [abrFallbackActive, setAbrFallbackActive] = useState<boolean>(false);
+  const [renderBufferSeconds, setRenderBufferSeconds] = useState<number>(4);
 
   const [loading, setLoading] = useState(true);
   const [detecting, setDetecting] = useState(false);
@@ -105,10 +100,9 @@ export default function EncoderSettingsPanel({
       setHardware(data.current.hardware);
       setActiveCodec(data.current.activeCodec);
       setSpeedPreset(data.current.speedPreset);
-      if (data.current.audioNormMode) setAudioNormMode(data.current.audioNormMode);
-      if (data.current.hlsAbrEnabled !== undefined) setHlsAbrEnabled(Boolean(data.current.hlsAbrEnabled));
-      if (data.current.hlsAbrProfile) setHlsAbrProfile(data.current.hlsAbrProfile);
-      setAbrFallbackActive(Boolean(data.current.abrFallbackActive));
+      if (typeof data.current.renderBufferSeconds === "number") {
+        setRenderBufferSeconds(data.current.renderBufferSeconds);
+      }
     }
   };
 
@@ -173,9 +167,7 @@ export default function EncoderSettingsPanel({
           keyintSeconds,
           hardware,
           speedPreset,
-          audioNormMode,
-          hlsAbrEnabled,
-          hlsAbrProfile,
+          renderBufferSeconds,
           active: true,
         }),
       });
@@ -199,10 +191,9 @@ export default function EncoderSettingsPanel({
         setHardware(json.encoder.hardware);
         setActiveCodec(json.encoder.activeCodec);
         setSpeedPreset(json.encoder.speedPreset);
-        if (json.encoder.audioNormMode) setAudioNormMode(json.encoder.audioNormMode);
-        if (json.encoder.hlsAbrEnabled !== undefined) setHlsAbrEnabled(Boolean(json.encoder.hlsAbrEnabled));
-        if (json.encoder.hlsAbrProfile) setHlsAbrProfile(json.encoder.hlsAbrProfile);
-        setAbrFallbackActive(Boolean(json.encoder.abrFallbackActive));
+        if (typeof json.encoder.renderBufferSeconds === "number") {
+          setRenderBufferSeconds(json.encoder.renderBufferSeconds);
+        }
       }
       if (typeof json.generation === "number") {
         setGeneration(json.generation);
@@ -489,6 +480,34 @@ export default function EncoderSettingsPanel({
         </div>
       </div>
 
+      {/* Render -> Transmission Buffer */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <label className="text-xs font-medium text-slate-300">
+            Buffer entre Render e Transmissão
+          </label>
+          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+            {renderBufferSeconds === 0 ? "Desativado (tempo real)" : `${renderBufferSeconds}s de folga`}
+          </span>
+        </div>
+        <div className="grid grid-cols-6 gap-1.5">
+          {[0, 2, 4, 6, 8, 12].map((sec) => (
+            <button
+              key={sec}
+              type="button"
+              onClick={() => setRenderBufferSeconds(sec)}
+              className={`px-2 py-1.5 rounded-lg text-xs font-mono tabular-nums border cursor-pointer ${
+                renderBufferSeconds === sec
+                  ? "bg-[#1B1F26] border-rose-500 text-slate-100"
+                  : "bg-[#0D0F12] border-[#252A33] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              {sec === 0 ? "Off" : `${sec}s`}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* Hardware GPU Selector + Speed Preset */}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -545,90 +564,6 @@ export default function EncoderSettingsPanel({
               </button>
             );
           })}
-        </div>
-      </div>
-
-      {/* Broadcast Audio Normalization (LUFS) & ABR Multi-Quality HLS */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#252A33]">
-        <div className="space-y-2">
-          <label className="block text-xs font-medium text-slate-300">
-            Normalização de Áudio TV (LUFS)
-          </label>
-          <select
-            value={audioNormMode}
-            onChange={(e) =>
-              setAudioNormMode(
-                e.target.value as NonNullable<EncoderConfigSnapshot["audioNormMode"]>
-              )
-            }
-            className="w-full px-3 py-2 rounded-lg bg-[#0D0F12] border border-[#252A33] text-xs text-slate-100 focus:outline-none focus:border-rose-500"
-          >
-            <option value="dynaudnorm">Modo Leve VPS (Dinâmico · &lt;3% CPU)</option>
-            <option value="loudnorm_tv">Padrão TV Broadcast (-16 LUFS · -1.5 dBTP)</option>
-            <option value="loudnorm_loud">Alto Impacto Web (-14 LUFS · -1.5 dBTP)</option>
-            <option value="off">Desligado (Áudio Original)</option>
-          </select>
-          <p className="text-[11px] text-slate-500">
-            Evita saltos bruscos de volume entre filmes, séries e comerciais.
-          </p>
-        </div>
-
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <label
-              htmlFor="hls-abr-toggle"
-              className="text-xs font-medium text-slate-300 cursor-pointer"
-            >
-              HLS Adaptativo Multi-Qualidade (ABR)
-            </label>
-            <input
-              id="hls-abr-toggle"
-              type="checkbox"
-              checked={hlsAbrEnabled}
-              onChange={(e) => setHlsAbrEnabled(e.target.checked)}
-              className="w-4 h-4 accent-rose-500 rounded cursor-pointer"
-            />
-          </div>
-
-          {hlsAbrEnabled ? (
-            <div className="space-y-1.5">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setHlsAbrProfile("720_480")}
-                  className={`px-2.5 py-2 rounded-lg border text-left text-xs cursor-pointer ${
-                    hlsAbrProfile === "720_480"
-                      ? "bg-[#1B1F26] border-rose-500 text-slate-100"
-                      : "bg-[#0D0F12] border-[#252A33] text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <div className="font-semibold font-mono">720p + 480p</div>
-                  <div className="text-[11px] text-slate-500 tabular-nums">~4.3 Mbps total</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHlsAbrProfile("1080_720_480")}
-                  className={`px-2.5 py-2 rounded-lg border text-left text-xs cursor-pointer ${
-                    hlsAbrProfile === "1080_720_480"
-                      ? "bg-[#1B1F26] border-rose-500 text-slate-100"
-                      : "bg-[#0D0F12] border-[#252A33] text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <div className="font-semibold font-mono">1080p + 720p + 480p</div>
-                  <div className="text-[11px] text-slate-500 tabular-nums">~9.0 Mbps total</div>
-                </button>
-              </div>
-              {abrFallbackActive && (
-                <p className="text-[11px] text-amber-400">
-                  Recuo automático ativo: CPU abaixo de 0.92x, servindo qualidade única para evitar travamentos.
-                </p>
-              )}
-            </div>
-          ) : (
-            <p className="text-[11px] text-slate-500">
-              Desativado (qualidade única). Ative apenas em VPS com folga de CPU/GPU; legendas CC permanecem em todas as qualidades.
-            </p>
-          )}
         </div>
       </div>
 

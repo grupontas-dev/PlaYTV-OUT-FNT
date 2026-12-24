@@ -138,12 +138,29 @@ interface LiveStatusResponse {
     lastError: string | null;
   };
   hlsDelaySeconds?: number;
+  renderBuffer?: {
+    enabled: boolean;
+    targetSeconds: number;
+    bufferedSeconds: number;
+    bufferedBytes: number;
+    queuedChunks: number;
+    underruns: number;
+  };
+  virtualWindow?: {
+    active: boolean;
+    mode: string;
+    bufferSeconds: number;
+    standbyReady: boolean;
+  };
+  subtitles?: {
+    burnLabel: string | null;
+    ccLabel: string | null;
+    hasCc: boolean;
+  };
   liveAlertText: string;
   urls: {
     hlsUrl: string;
     livePage: string;
-    m3uUrl?: string;
-    epgUrl?: string;
   };
 }
 
@@ -198,6 +215,15 @@ export default function Dashboard({
   // Alert banner form
   const [alertInput, setAlertInput] = useState("");
 
+  // Armed end-of-file commercial block
+  const [scheduledBreak, setScheduledBreak] = useState<{
+    id: string;
+    label: string;
+    durationSeconds: number;
+    scheduledAt: number;
+  } | null>(null);
+  const [showEndBreakMenu, setShowEndBreakMenu] = useState(false);
+
   const showNotice = (text: string, type: "success" | "error" = "success") => {
     setActionNotice({ text, type });
     setTimeout(() => setActionNotice(null), 4000);
@@ -205,13 +231,61 @@ export default function Dashboard({
 
   const fetchLiveStatus = async () => {
     try {
-      const res = await fetch("/api/live/status");
+      const [res, brkRes] = await Promise.all([
+        fetch("/api/live/status"),
+        fetch("/api/controls/scheduled-break")
+      ]);
       if (res.ok) {
         const data: LiveStatusResponse = await res.json();
         setLiveStatus(data);
       }
+      if (brkRes.ok) {
+        const bData = await brkRes.json();
+        setScheduledBreak(bData.scheduledBreak || null);
+      }
     } catch {
       // ignore transient errors
+    }
+  };
+
+  const handleScheduleEndBreak = async (mins: number) => {
+    setBusyAction("endbreak");
+    try {
+      const res = await fetch("/api/controls/schedule-break-end", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          durationSeconds: Math.round(mins * 60),
+          label: `Intervalo (${mins} min)`
+        })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setScheduledBreak(json.scheduledBreak || null);
+        setShowEndBreakMenu(false);
+        showNotice(`Bloco de ${mins} min agendado para entrar ao fim do arquivo atual.`);
+      } else {
+        showNotice(json.error || "Não foi possível agendar o intervalo.", "error");
+      }
+    } catch {
+      showNotice("Erro ao agendar intervalo no fim do arquivo.", "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCancelEndBreak = async () => {
+    setBusyAction("endbreak");
+    try {
+      const res = await fetch("/api/controls/schedule-break-end", { method: "DELETE" });
+      if (res.ok) {
+        setScheduledBreak(null);
+        showNotice("Agendamento de intervalo no fim cancelado.");
+      }
+    } catch {
+      showNotice("Erro ao cancelar agendamento.", "error");
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -220,7 +294,7 @@ export default function Dashboard({
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       fetchLiveStatus();
-    }, 2000);
+    }, 2500);
     return () => clearInterval(timer);
   }, []);
 
@@ -342,9 +416,7 @@ export default function Dashboard({
   const fallbackOrigin = typeof window !== "undefined" ? window.location.origin : "";
   const urls = liveStatus?.urls || {
     hlsUrl: `${fallbackOrigin}/live/hls/stream.m3u8`,
-    livePage: `${fallbackOrigin}/live`,
-    m3uUrl: `${fallbackOrigin}/api/playlist.m3u`,
-    epgUrl: `${fallbackOrigin}/api/epg.xml`
+    livePage: `${fallbackOrigin}/live`
   };
 
   const upcomingRows = useMemo(() => {
@@ -414,6 +486,8 @@ export default function Dashboard({
               broadcastActive={broadcastActive}
               muted={isMuted}
               onMutedChange={setIsMuted}
+              hasCc={Boolean(liveStatus?.subtitles?.hasCc)}
+              ccLabel={liveStatus?.subtitles?.ccLabel || null}
               lastError={liveStatus?.broadcast.lastError}
               streamInfoText={
                 hlsAvailable
@@ -496,6 +570,41 @@ export default function Dashboard({
                   <Zap className="w-3.5 h-3.5" />
                   <span>Intervalo</span>
                 </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      scheduledBreak ? handleCancelEndBreak() : setShowEndBreakMenu((v) => !v)
+                    }
+                    disabled={busyAction !== null}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                      scheduledBreak
+                        ? "bg-amber-600/20 border border-amber-500/60 text-amber-200 hover:bg-amber-600/30"
+                        : "bg-[#1B1F26] hover:bg-[#252A33] text-amber-300"
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span>
+                      {scheduledBreak
+                        ? `Fim: ${Math.round(scheduledBreak.durationSeconds / 60 * 10) / 10}m (Cancelar)`
+                        : "Agendar no fim"}
+                    </span>
+                  </button>
+                  {showEndBreakMenu && !scheduledBreak && (
+                    <div className="absolute left-0 bottom-full mb-2 z-30 bg-[#13161B] border border-[#252A33] rounded-lg shadow-xl p-2 flex items-center gap-1.5 whitespace-nowrap">
+                      {[1, 2, 3, 5].map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => handleScheduleEndBreak(m)}
+                          className="px-2.5 py-1 rounded bg-[#1B1F26] hover:bg-amber-600 text-slate-100 text-[11px] font-mono cursor-pointer"
+                        >
+                          {m} min
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => runControl("emergency", "/api/controls/toggle-emergency")}
@@ -510,6 +619,19 @@ export default function Dashboard({
                   <span>{emergencyActive ? "Retornar ao ar" : "Fora do ar"}</span>
                 </button>
               </div>
+              {liveStatus?.virtualWindow?.active && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#252A33]/70 text-[11px] font-mono text-slate-500">
+                  <span>
+                    Janela virtual ativa · Buffer {liveStatus.virtualWindow.bufferSeconds.toFixed(1)}s
+                    {liveStatus.virtualWindow.standbyReady ? " · Próximo pré-carregado" : ""}
+                  </span>
+                  {liveStatus.subtitles?.burnLabel && (
+                    <span className="text-emerald-400 truncate max-w-[260px]">
+                      Legenda forçada: {liveStatus.subtitles.burnLabel}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </section>
 
@@ -680,8 +802,8 @@ export default function Dashboard({
                 {liveStatus?.broadcast.active && (
                   <p className="text-[11px] text-emerald-400 mt-0.5 tabular-nums">
                     {liveStatus.compositor?.active
-                      ? `Overlays HTML/Lottie no .m3u8 (${liveStatus.fpsTarget || 60} fps · Buffer ${liveStatus.hlsDelaySeconds ?? 5}s · Geração #${streamGeneration})`
-                      : `Overlays integrados FFmpeg (${liveStatus.fpsTarget || 60} fps · Buffer ${liveStatus.hlsDelaySeconds ?? 5}s · Geração #${streamGeneration})`}
+                      ? `Overlays HTML/Lottie (${liveStatus.compositor.actualFps || liveStatus.fpsTarget || 60}/${liveStatus.fpsTarget || 60} fps · RenderBuf ${liveStatus.renderBuffer?.enabled ? `${liveStatus.renderBuffer.bufferedSeconds}/${liveStatus.renderBuffer.targetSeconds}s` : "Off"} · HLS ${liveStatus.hlsDelaySeconds ?? 5}s · #${streamGeneration})`
+                      : `Overlays integrados FFmpeg (${liveStatus.fpsTarget || 60} fps · RenderBuf ${liveStatus.renderBuffer?.enabled ? `${liveStatus.renderBuffer.bufferedSeconds}/${liveStatus.renderBuffer.targetSeconds}s` : "Off"} · HLS ${liveStatus.hlsDelaySeconds ?? 5}s · #${streamGeneration})`}
                   </p>
                 )}
               </div>
@@ -738,9 +860,7 @@ export default function Dashboard({
 
             <div className="space-y-2 pt-2 border-t border-[#252A33]">
               {[
-                { key: "hls", label: "Sinal mestre HLS (.m3u8 com overlays e CC)", url: urls.hlsUrl, open: false },
-                { key: "m3u", label: "Lista IPTV pronta (.m3u)", url: urls.m3uUrl || `${fallbackOrigin}/api/playlist.m3u`, open: true },
-                { key: "epg", label: "Guia EPG XMLTV (.xml)", url: urls.epgUrl || `${fallbackOrigin}/api/epg.xml`, open: true },
+                { key: "hls", label: "Sinal único HLS (.m3u8 com overlays)", url: urls.hlsUrl, open: false },
                 { key: "live", label: "Player ao vivo (/live)", url: urls.livePage, open: true }
               ].map((link) => (
                 <div

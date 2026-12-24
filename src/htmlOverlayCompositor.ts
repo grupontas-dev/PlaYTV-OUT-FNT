@@ -449,9 +449,7 @@ export class HtmlOverlayCompositor {
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
       "--disable-backgrounding-occluded-windows",
-      "--disable-frame-rate-limit",
-      "--disable-gpu-vsync",
-      "--run-all-compositor-stages-before-draw",
+      ...(process.platform !== "linux" ? ["--disable-frame-rate-limit", "--disable-gpu-vsync"] : []),
       "--disable-features=TranslateUI",
       "--mute-audio",
       "--autoplay-policy=no-user-gesture-required",
@@ -583,28 +581,43 @@ export class HtmlOverlayCompositor {
     let nextTickAt = performance.now();
     const tick = async () => {
       if (!this.running) return;
-      const effectiveFps = this.idleMode ? 2 : this.targetFps;
+      const effectiveFps = this.idleMode ? 1 : this.targetFps;
       const intervalMs = 1000 / Math.max(1, effectiveFps);
       nextTickAt += intervalMs;
 
+      const t0 = performance.now();
       await this.captureOneFrame();
       if (!this.running) return;
 
       const now = performance.now();
-      // Keep pacing drift-free without piling up stale ticks if a single frame took longer
+      const elapsed = Math.max(0, now - t0);
       if (nextTickAt < now - intervalMs) {
         nextTickAt = now;
       }
-      const delay = this.idleMode
-        ? Math.max(250, Math.round(nextTickAt - now))
-        : Math.max(1, Math.round(nextTickAt - now));
+
+      // Adaptive breather: lock straight onto 60fps when frames render quickly,
+      // and yield proportionally on CPU-only software renderers so FFmpeg/HTTP never starve.
+      let delay: number;
+      if (this.idleMode) {
+        delay = Math.max(500, Math.round(nextTickAt - now));
+      } else if (elapsed <= intervalMs * 0.75) {
+        delay = Math.max(2, Math.round(nextTickAt - now));
+      } else {
+        const breather =
+          process.platform === "linux"
+            ? Math.max(18, Math.min(80, Math.round(elapsed * 0.45)))
+            : Math.max(4, Math.min(40, Math.round(elapsed * 0.2)));
+        delay = breather;
+        nextTickAt = now + breather;
+      }
+
       this.loopTimer = setTimeout(() => {
         void tick();
       }, delay);
     };
     this.loopTimer = setTimeout(() => {
       void tick();
-    }, 16);
+    }, 50);
   }
 
   private async captureOneFrame() {

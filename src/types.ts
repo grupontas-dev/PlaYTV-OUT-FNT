@@ -132,6 +132,7 @@ export interface PlayoutConfig {
   webTvAudioKbps?: 128 | 192 | 256;
   webTvKeyintSeconds?: 1 | 2 | 3 | 4;
   hlsDelaySeconds?: number;
+  renderBufferSeconds?: number;
   encoderHardware?: "auto" | "cpu" | "nvenc" | "qsv" | "amf" | "vaapi" | "videotoolbox";
   encoderPreset?: "ultrafast" | "veryfast" | "fast" | "medium";
   rtmpPushUrl?: string;
@@ -150,28 +151,6 @@ export interface PlayoutConfig {
   subtitlesCcInM3u8?: boolean;
   subtitlesPreferredLang?: string;
   subtitlesFontSize?: number;
-
-  // Normalização de Áudio Broadcast (LUFS) & HLS Adaptativo (ABR)
-  audioNormMode?: "off" | "dynaudnorm" | "loudnorm_tv" | "loudnorm_loud";
-  hlsAbrEnabled?: boolean;
-  hlsAbrProfile?: "720_480" | "1080_720_480";
-
-  // Guardião Automático de Disco/RAM & Pré-Transcodificação VPS
-  vpsAutoCleanEnabled?: boolean;
-  vpsMaxCacheAgeHours?: number;
-  vpsMaxSubsCacheMB?: number;
-  vpsMaxPretranscodeMB?: number;
-  vpsMinFreeRamMB?: number;
-  pretranscodeThreads?: number;
-  pretranscodeTargetPreset?: "480p" | "720p" | "1080p";
-  pretranscodeAutoOnUpload?: boolean;
-
-  // EPG XMLTV, IPTV M3U & Preenchimento até Hora Cheia
-  epgDaysAhead?: number;
-  iptvChannelNumber?: number;
-  iptvGroupTitle?: string;
-  gapFillMode?: "off" | "hour" | "half_hour";
-  gapFillToleranceSeconds?: number;
 }
 
 export interface NowPlayingState {
@@ -252,6 +231,10 @@ export interface SeriesEpisode {
   outroStart?: number; // in seconds
   outroEnd?: number;   // in seconds
   breaks?: number[];   // commercial break points in seconds
+  seasonNumber?: number;  // internal organization only (hidden from XML EPG & public API)
+  episodeNumber?: number; // internal organization only (hidden from XML EPG & public API)
+  episodeTitle?: string;  // internal episode name (hidden from XML EPG & public API)
+  episodeTag?: string;    // e.g. "T01 • E03" (internal organization only)
 }
 
 export interface Series {
@@ -350,60 +333,7 @@ export interface EncoderConfigSnapshot {
   hardware: EncoderHardwareId;
   activeCodec: string;
   speedPreset: "ultrafast" | "veryfast" | "fast" | "medium";
-  audioNormMode?: "off" | "dynaudnorm" | "loudnorm_tv" | "loudnorm_loud";
-  hlsAbrEnabled?: boolean;
-  hlsAbrProfile?: "720_480" | "1080_720_480";
-  abrFallbackActive?: boolean;
-}
-
-export interface PretranscodeJob {
-  id: string;
-  contentId: string;
-  title: string;
-  sourcePath: string;
-  outputPath?: string;
-  preset: "480p" | "720p" | "1080p";
-  audioNormMode: "off" | "dynaudnorm" | "loudnorm_tv" | "loudnorm_loud";
-  status: "queued" | "running" | "done" | "error" | "cancelled";
-  progress: number; // 0..100
-  speed?: string;
-  fps?: string;
-  etaSeconds?: number | null;
-  originalBytes?: number;
-  outputBytes?: number;
-  error?: string;
-  createdAt: number;
-  startedAt?: number;
-  finishedAt?: number;
-}
-
-export interface CacheAreaStats {
-  label: string;
-  fileCount: number;
-  sizeBytes: number;
-  sizeMB: number;
-}
-
-export interface CacheGuardianStatus {
-  autoCleanEnabled: boolean;
-  lastCleanAt: number | null;
-  lastReason: string | null;
-  lastDeletedCount: number;
-  lastFreedMB: number;
-  totalCacheMB: number;
-  areas: {
-    videoCache: CacheAreaStats;
-    subsCache: CacheAreaStats;
-    pretranscoded: CacheAreaStats;
-    hlsLive: CacheAreaStats;
-  };
-  limits: {
-    vpsMaxCacheMB: number;
-    vpsMaxSubsCacheMB: number;
-    vpsMaxPretranscodeMB: number;
-    vpsMaxCacheAgeHours: number;
-    vpsMinFreeRamMB: number;
-  };
+  renderBufferSeconds?: number;
 }
 
 export type AudienceSourceKind = "playout" | "obs_live" | "break" | "offline";

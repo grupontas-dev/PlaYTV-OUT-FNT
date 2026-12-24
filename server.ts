@@ -17,8 +17,6 @@ import { Content, Asset, PlaylistScheduleItem, NowPlayingState, ContentCategory,
 import { BroadcastEngine } from "./server/encoder/broadcastEngine.js";
 import { ServiceLauncher } from "./server/launcher/serviceLauncher.js";
 import { registerGoogleAdsRoutes } from "./server/ads/googleAdsService.js";
-import { VpsOptimizerService } from "./server/encoder/vpsOptimizer.js";
-import { applyGapFillerToSchedule, registerEpgAndIptvRoutes } from "./server/encoder/epgAndFiller.js";
 import { runFfmpegDetection, probeMediaInfo } from "./src/ffmpegDetector.js";
 import { GoogleGenAI, Type } from "@google/genai";
 
@@ -197,41 +195,198 @@ async function startServer() {
     }
   }
 
-  // Fetch movie/tv certificate ratings from TMDB (e.g. L, 10, 12, 14, 16, 18 for BR, or PG/R for US fallback)
+  // Normalize Brazilian ClassInd & international ratings strictly into official BR values: L, 10, 12, 14, 16, 18
+  function normalizeClassInd(raw: string | undefined | null, country?: string): string {
+    if (!raw) return "";
+    const cleaned = String(raw).trim().toUpperCase().replace(/\s+/g, " ");
+    if (!cleaned || cleaned === "NR" || cleaned === "UNRATED" || cleaned === "NOT RATED" || cleaned === "N/A") {
+      return "";
+    }
+    const c = (country || "").toUpperCase();
+    // Direct Brazilian ClassInd matches (including TMDB variants like AL, ER, A10, Livre)
+    if (c === "BR" || /^(L|LIVRE|AL|ER|A?10|A?12|A?14|A?16|A?18|0)$/.test(cleaned)) {
+      if (cleaned === "L" || cleaned === "LIVRE" || cleaned === "AL" || cleaned === "ER" || cleaned === "0") return "L";
+      if (cleaned === "10" || cleaned === "A10") return "10";
+      if (cleaned === "12" || cleaned === "A12") return "12";
+      if (cleaned === "14" || cleaned === "A14") return "14";
+      if (cleaned === "16" || cleaned === "A16") return "16";
+      if (cleaned === "18" || cleaned === "A18") return "18";
+    }
+    // Map international/US fallbacks to closest official BR ClassInd
+    if (/^(G|TV-G|TV-Y|U|ALL|0\+)$/.test(cleaned)) return "L";
+    if (/^(PG|TV-PG|TV-Y7|TV-Y7-FV|6|7|8|9|10\+)$/.test(cleaned)) return "10";
+    if (/^(12A|12\+|PG-12|TV-12|11|12)$/.test(cleaned)) return "12";
+    if (/^(PG-13|TV-14|13|13\+|14\+|15|15\+|M)$/.test(cleaned)) return "14";
+    if (/^(R|16\+|TV-16|MA15\+|TV-MA-16)$/.test(cleaned)) return "16";
+    if (/^(NC-17|TV-MA|X|18\+|R18|AO)$/.test(cleaned)) return "18";
+    // Numeric fallback
+    const numMatch = cleaned.match(/\b(10|12|14|16|18)\b/);
+    if (numMatch) return numMatch[1];
+    return "";
+  }
+
+  // Parse internal Season/Episode metadata from episode title or filename (hidden from XML/public API)
+  function parseEpisodeMeta(
+    rawTitle: string,
+    filename?: string
+  ): { seasonNumber?: number; episodeNumber?: number; episodeTitle: string; episodeTag?: string } {
+    const source = `${rawTitle || ""} ${filename || ""}`;
+    let seasonNumber: number | undefined;
+    let episodeNumber: number | undefined;
+
+    const seMatch =
+      source.match(/(?:^|[\s._(\[-])[ST](\d{1,2})[\s._-]*E(\d{1,3})(?:$|[\s._)\]-])/i) ||
+      source.match(/(?:^|[\s._(\[-])(\d{1,2})x(\d{1,3})(?:$|[\s._)\]-])/i) ||
+      source.match(/temporada[\s._-]*(\d{1,2})[\s._\-–•]+(?:ep(?:is[oó]dio)?)[\s._-]*(\d{1,3})/i);
+
+    if (seMatch) {
+      seasonNumber = parseInt(seMatch[1], 10);
+      episodeNumber = parseInt(seMatch[2], 10);
+    } else {
+      const sOnly = source.match(/(?:temporada|season)[\s._-]*(\d{1,2})/i);
+      if (sOnly) seasonNumber = parseInt(sOnly[1], 10);
+      const eOnly = source.match(/(?:^|[\s._(\[-])(?:ep(?:is[oó]dio)?|e)[\s._-]*(\d{1,3})(?:$|[\s._)\]-])/i);
+      if (eOnly) episodeNumber = parseInt(eOnly[1], 10);
+    }
+
+    let episodeTag: string | undefined;
+    if (seasonNumber !== undefined && episodeNumber !== undefined) {
+      episodeTag = `T${String(seasonNumber).padStart(2, "0")} • E${String(episodeNumber).padStart(2, "0")}`;
+    } else if (episodeNumber !== undefined) {
+      episodeTag = `E${String(episodeNumber).padStart(2, "0")}`;
+    } else if (seasonNumber !== undefined) {
+      episodeTag = `T${String(seasonNumber).padStart(2, "0")}`;
+    }
+
+    // Clean episode display name (strip leading folder/tag clutter)
+    let cleanName = String(rawTitle || filename || "Episódio")
+      .replace(/\.[^/.]+$/, "")
+      .replace(/[ST]\d{1,2}[\s._-]*E\d{1,3}/gi, "")
+      .replace(/\b\d{1,2}x\d{1,3}\b/gi, "")
+      .replace(/temporada[\s._-]*\d{1,2}/gi, "")
+      .replace(/ep(?:is[oó]dio)?[\s._-]*\d{1,3}/gi, "")
+      .replace(/^[\s._\-–•:]+|[\s._\-–•:]+$/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+
+    if (!cleanName) {
+      cleanName = episodeNumber !== undefined ? `Episódio ${episodeNumber}` : (rawTitle || "Episódio").trim();
+    }
+
+    return { seasonNumber, episodeNumber, episodeTitle: cleanName, episodeTag };
+  }
+
+  // Strip internal series episode names & Season/Episode tags from XML EPG and public APIs
+  function sanitizePublicMediaTitle(title: string | undefined | null, contentId?: string): string {
+    const raw = String(title || "").trim();
+    if (!raw) return "";
+    const isSeriesEp = Boolean(contentId && contentId.includes("_ep-"));
+    let out = raw;
+    if (isSeriesEp && out.includes(":")) {
+      out = out.split(":")[0].trim();
+    }
+    out = out
+      .replace(/\s*[-–•:|]*\s*\b[ST]\d{1,2}[\s._•\-]*E\d{1,3}\b.*$/i, "")
+      .replace(/\s*[-–•:|]*\s*\b\d{1,2}x\d{1,3}\b.*$/i, "")
+      .replace(/\s*[-–•:|]*\s*\b(?:temporada|season)\s*\d{1,2}\b.*$/i, "")
+      .replace(/\s*[-–•:|]*\s*\b(?:epis[oó]dio|ep\.?)\s*\d{1,3}\b.*$/i, "")
+      .replace(/\s*[-–•:|]+$/g, "")
+      .trim();
+    return out || raw;
+  }
+
+  function sanitizePublicContent(content: Content | null | undefined): Content | null {
+    if (!content) return null;
+    const cleanedTitle = sanitizePublicMediaTitle(content.title, content.id);
+    const {
+      seasonNumber: _s,
+      episodeNumber: _e,
+      episodeTitle: _et,
+      episodeTag: _etag,
+      ...rest
+    } = content as Content & {
+      seasonNumber?: number;
+      episodeNumber?: number;
+      episodeTitle?: string;
+      episodeTag?: string;
+    };
+    return { ...rest, title: cleanedTitle };
+  }
+
+  function escapeXml(value: string): string {
+    return String(value || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&apos;");
+  }
+
+  function formatXmltvDate(tsMs: number): string {
+    const d = new Date(tsMs);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())} +0000`;
+  }
+
+  // Fetch official movie/tv ClassInd certification from TMDB (BR priority, normalized to L/10/12/14/16/18)
   async function fetchCertification(mediaType: "movie" | "tv", id: string, apiKey: string): Promise<string> {
+    if (!id || !apiKey) return "";
     try {
       if (mediaType === "movie") {
-        const url = `https://api.themoviedb.org/3/movie/${id}/release_dates?api_key=${apiKey}`;
+        const url = `https://api.themoviedb.org/3/movie/${encodeURIComponent(id)}/release_dates?api_key=${encodeURIComponent(apiKey)}`;
         const data = await fetchAndSafeParseJson(url, `TMDB Movie Certification Lookup for ${id}`);
-        if (data && data.results) {
-          // Try BR (Brazil) first, then US, then fallback
+        if (data && Array.isArray(data.results)) {
           const brResult = data.results.find((r: any) => r.iso_3166_1 === "BR");
-          if (brResult && brResult.release_dates && brResult.release_dates.length > 0) {
-            const cert = brResult.release_dates.find((d: any) => d.certification);
-            if (cert && cert.certification) return cert.certification;
+          if (brResult && Array.isArray(brResult.release_dates)) {
+            const withCert = brResult.release_dates.filter(
+              (d: any) => typeof d?.certification === "string" && d.certification.trim().length > 0
+            );
+            // Prefer theatrical (3), digital/physical (4/5), premiere (1)
+            const preferredOrder = [3, 4, 5, 1, 2, 6];
+            withCert.sort((a: any, b: any) => {
+              const ia = preferredOrder.indexOf(Number(a.type));
+              const ib = preferredOrder.indexOf(Number(b.type));
+              return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+            });
+            for (const item of withCert) {
+              const norm = normalizeClassInd(item.certification, "BR");
+              if (norm) return norm;
+            }
           }
           const usResult = data.results.find((r: any) => r.iso_3166_1 === "US");
-          if (usResult && usResult.release_dates && usResult.release_dates.length > 0) {
-            const cert = usResult.release_dates.find((d: any) => d.certification);
-            if (cert && cert.certification) return cert.certification;
+          if (usResult && Array.isArray(usResult.release_dates)) {
+            for (const item of usResult.release_dates) {
+              const norm = normalizeClassInd(item?.certification, "US");
+              if (norm) return norm;
+            }
           }
           for (const res of data.results) {
-            if (res.release_dates) {
-              const cert = res.release_dates.find((d: any) => d.certification);
-              if (cert && cert.certification) return cert.certification;
+            if (!Array.isArray(res?.release_dates)) continue;
+            for (const item of res.release_dates) {
+              const norm = normalizeClassInd(item?.certification, res.iso_3166_1);
+              if (norm) return norm;
             }
           }
         }
       } else {
-        const url = `https://api.themoviedb.org/3/tv/${id}/content_ratings?api_key=${apiKey}`;
+        const url = `https://api.themoviedb.org/3/tv/${encodeURIComponent(id)}/content_ratings?api_key=${encodeURIComponent(apiKey)}`;
         const data = await fetchAndSafeParseJson(url, `TMDB TV Certification Lookup for ${id}`);
-        if (data && data.results) {
+        if (data && Array.isArray(data.results)) {
           const brResult = data.results.find((r: any) => r.iso_3166_1 === "BR");
-          if (brResult && brResult.rating) return brResult.rating;
+          if (brResult?.rating) {
+            const norm = normalizeClassInd(brResult.rating, "BR");
+            if (norm) return norm;
+          }
           const usResult = data.results.find((r: any) => r.iso_3166_1 === "US");
-          if (usResult && usResult.rating) return usResult.rating;
+          if (usResult?.rating) {
+            const norm = normalizeClassInd(usResult.rating, "US");
+            if (norm) return norm;
+          }
           for (const res of data.results) {
-            if (res.rating) return res.rating;
+            if (res?.rating) {
+              const norm = normalizeClassInd(res.rating, res.iso_3166_1);
+              if (norm) return norm;
+            }
           }
         }
       }
@@ -551,6 +706,52 @@ async function startServer() {
 
   // Active playing indexes and states in memory
   let currentScheduleIndex = 0;
+
+  // Pending commercial block armed to run automatically right at the end of the currently playing media file
+  let pendingEndBreak: {
+    id: string;
+    label: string;
+    durationSeconds: number;
+    assetIds?: string[];
+    scheduledAt: number;
+  } | null = null;
+  let endBreakRunning = false;
+
+  function buildBreakAssetsForRequest(durationSeconds: number, assetIds?: string[]): Asset[] {
+    if (Array.isArray(assetIds) && assetIds.length > 0) {
+      const allAssets = db.getAssets();
+      const picked = assetIds
+        .map((id) => allAssets.find((a) => a.id === id))
+        .filter((a): a is Asset => Boolean(a));
+      if (picked.length > 0) return picked;
+    }
+    return generateBreakForDuration(Math.max(15, durationSeconds || 120));
+  }
+
+  function startPendingEndBreakIfArmed(reason: string): boolean {
+    if (!pendingEndBreak) return false;
+    const job = pendingEndBreak;
+    pendingEndBreak = null;
+    const assets = buildBreakAssetsForRequest(job.durationSeconds, job.assetIds);
+    if (assets.length === 0) {
+      console.warn(`[End Break] Bloco agendado (${job.label}) sem assets elegíveis. Avançando grade...`);
+      return false;
+    }
+    const firstAsset = assets[0];
+    const remainingAssets = assets.slice(1);
+    endBreakRunning = true;
+    db.updateNowPlaying({
+      isBreakActive: true,
+      currentBreakAsset: firstAsset,
+      breakQueue: remainingAssets,
+      breakElapsedSeconds: 0,
+      currentOverlayType: "off",
+      currentOverlayIds: []
+    }, true);
+    console.log(`[End Break] (${reason}) Bloco comercial "${job.label}" iniciado ao fim do arquivo (${assets.length} assets).`);
+    onPlayoutTransitionCallback?.();
+    return true;
+  }
 
   // Sync index on startup
   const schedules = db.getSchedules();
@@ -1456,8 +1657,12 @@ async function startServer() {
           console.log(`[Playout Break] Iniciou asset: ${nextAsset.title}`);
           onPlayoutTransitionCallback?.();
         } else {
-          // Break over! Return to content or advance if it's an interval schedule item
-          if (state.currentContent && state.currentContent.id.startsWith("c-break-")) {
+          // Break over! Return to content or advance if it's an interval schedule item / armed end-of-file break
+          if (endBreakRunning) {
+            endBreakRunning = false;
+            console.log("[Playout] Bloco comercial de fim de arquivo finalizado. Avançando para próximo item da grade...");
+            loadScheduleContent(currentScheduleIndex + 1);
+          } else if (state.currentContent && state.currentContent.id.startsWith("c-break-")) {
             console.log("[Playout] Bloco de intervalo agendado finalizado. Avançando playlist...");
             loadScheduleContent(currentScheduleIndex + 1);
           } else {
@@ -1499,9 +1704,11 @@ async function startServer() {
       const segmentEnd = state.currentSegmentEnd !== undefined ? state.currentSegmentEnd : content.duration;
 
       if (nextElapsed >= segmentEnd || nextElapsed >= content.duration) {
-        // Content or Chapter Segment finished! Advance schedule
+        // Content or Chapter Segment finished! Run armed end-of-file break first if scheduled
         console.log(`[Playout] Finalizou conteúdo/capítulo: ${content.title} ${state.currentChapterName ? `(${state.currentChapterName})` : ""}`);
-        loadScheduleContent(currentScheduleIndex + 1);
+        if (!startPendingEndBreakIfArmed("tickPlayout")) {
+          loadScheduleContent(currentScheduleIndex + 1);
+        }
       } else {
         // Check for break trigger
         const matchBreakPoint = content.breaks.find(b => b === nextElapsed);
@@ -1587,7 +1794,7 @@ async function startServer() {
   });
   const uploadOverlayMedia = multer({
     storage: overlayMediaStorage,
-    limits: { fileSize: 200 * 1024 * 1024 },
+    limits: { fileSize: 30 * 1024 * 1024 },
     fileFilter: (_req, file, cb) => {
       const ext = path.extname(file.originalname || "").toLowerCase();
       if (!ALLOWED_OVERLAY_EXTS.has(ext)) {
@@ -1598,7 +1805,6 @@ async function startServer() {
     }
   });
 
-  let vpsOptimizerRef: VpsOptimizerService | null = null;
   const broadcastEngine = new BroadcastEngine({
     app,
     db,
@@ -1607,8 +1813,6 @@ async function startServer() {
     uploadsDir: UPLOADS_DIR,
     overlayMediaDir: OVERLAY_MEDIA_DIR,
     injectCachedUrls,
-    getPretranscodedPath: (contentId, sourcePath) =>
-      vpsOptimizerRef ? vpsOptimizerRef.getPretranscodedPath(contentId, sourcePath) : null,
     onProducerEarlyEof: (sourceKey: string) => {
       const state = db.getNowPlaying();
       const cfg = db.getConfig();
@@ -1629,6 +1833,9 @@ async function startServer() {
             const nextAsset = nextQueue.shift()!;
             db.updateNowPlaying({ currentBreakAsset: nextAsset, breakQueue: nextQueue, breakElapsedSeconds: 0 }, true);
             broadcastEngine.notifyPlayoutTransition();
+          } else if (endBreakRunning) {
+            endBreakRunning = false;
+            loadScheduleContent(currentScheduleIndex + 1);
           } else if (state.currentContent && state.currentContent.id.startsWith("c-break-")) {
             loadScheduleContent(currentScheduleIndex + 1);
           } else {
@@ -1644,7 +1851,9 @@ async function startServer() {
           lastEarlyEofSourceKey = sourceKey;
           lastEarlyEofAt = Date.now();
           console.log(`[Playout Early-EOF] Mídia "${content.title}" finalizou no FFmpeg (${state.elapsedSeconds}s/${endSec}s); avançando sem atraso.`);
-          loadScheduleContent(currentScheduleIndex + 1);
+          if (!startPendingEndBreakIfArmed("earlyEof")) {
+            loadScheduleContent(currentScheduleIndex + 1);
+          }
           return true;
         }
       }
@@ -1653,62 +1862,6 @@ async function startServer() {
   });
   onPlayoutTransitionCallback = () => broadcastEngine.notifyPlayoutTransition();
   broadcastEngine.init();
-
-  const resolveProtectedMediaPaths = (): Set<string> => {
-    const protectedSet = new Set<string>();
-    const np = db.getNowPlaying();
-    const candidates = [
-      np.currentContent?.url,
-      np.nextContent?.url,
-      np.currentBreakAsset?.url,
-      ...(np.breakQueue || []).map((b) => b.url),
-    ].filter(Boolean) as string[];
-
-    for (const raw of candidates) {
-      if (raw.includes("/api/media/stream-local?path=")) {
-        try {
-          const parsed = new URL(raw, `http://127.0.0.1:${PORT}`);
-          const p = parsed.searchParams.get("path");
-          if (p) protectedSet.add(path.resolve(p));
-        } catch {}
-      } else if (raw.startsWith("/uploads/")) {
-        protectedSet.add(path.resolve(path.join(DATA_DIR, raw.replace(/^\//, ""))));
-      } else if (!/^https?:\/\//i.test(raw)) {
-        protectedSet.add(path.resolve(raw));
-      }
-    }
-
-    const activeIds = [np.currentContent?.id, np.nextContent?.id, np.currentBreakAsset?.id].filter(Boolean) as string[];
-    if (fs.existsSync(CACHE_DIR)) {
-      try {
-        for (const name of fs.readdirSync(CACHE_DIR)) {
-          const idPart = name.split(".")[0];
-          if (activeIds.includes(idPart)) {
-            protectedSet.add(path.resolve(path.join(CACHE_DIR, name)));
-          }
-        }
-      } catch {}
-    }
-    return protectedSet;
-  };
-
-  vpsOptimizerRef = new VpsOptimizerService({
-    app,
-    db,
-    dataDir: DATA_DIR,
-    cacheDir: CACHE_DIR,
-    subsCacheDir: broadcastEngine.getSubsCacheDir(),
-    hlsDir: broadcastEngine.getHlsDir(),
-    uploadsDir: UPLOADS_DIR,
-    port: PORT,
-    getCurrentGeneration: () => broadcastEngine.getCurrentGeneration(),
-    getProtectedPaths: resolveProtectedMediaPaths,
-    getActiveDownloadIds: () => new Set<string>(Array.from(activeDownloads.keys())),
-  });
-  vpsOptimizerRef.init();
-  process.on("exit", () => vpsOptimizerRef?.shutdown());
-
-  registerEpgAndIptvRoutes(app, db, PORT);
 
   const serviceLauncher = new ServiceLauncher({
     app,
@@ -1771,29 +1924,128 @@ async function startServer() {
   });
 
   app.get("/api/now", (req, res) => {
-    res.json(injectCachedUrls(db.getNowPlaying()));
+    const raw = injectCachedUrls(db.getNowPlaying());
+    res.json({
+      ...raw,
+      currentContent: sanitizePublicContent(raw.currentContent),
+      nextContent: sanitizePublicContent(raw.nextContent),
+      afterContent: sanitizePublicContent(raw.afterContent),
+    });
   });
 
   app.get("/api/next", (req, res) => {
     const s = injectCachedUrls(db.getNowPlaying());
     res.json({
-      next: s.nextContent,
-      after: s.afterContent
+      next: sanitizePublicContent(s.nextContent),
+      after: sanitizePublicContent(s.afterContent),
     });
+  });
+
+  // Public XMLTV EPG guide — strictly hides internal series episode titles and Temp/Ep tags
+  app.get("/api/epg", (req, res) => {
+    const cfg = db.getConfig();
+    const channelName = cfg.stationName || "FPlayout TV";
+    const schedulesList = db.getSchedules().slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+    const contents = db.getContents();
+    const allSeries = db.getSeries();
+    const np = db.getNowPlaying();
+
+    const nowMs = Date.now();
+    const lines: string[] = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<tv generator-info-name="FPlayout">',
+      '  <channel id="fplayout">',
+      `    <display-name>${escapeXml(channelName)}</display-name>`,
+      "  </channel>",
+    ];
+
+    const startIdx = schedulesList.findIndex((s) => s.id === np.currentScheduleItemId);
+    const ordered =
+      startIdx >= 0
+        ? [...schedulesList.slice(startIdx), ...schedulesList.slice(0, startIdx)]
+        : schedulesList;
+
+    let cursorMs = nowMs - Math.max(0, (np.elapsedSeconds || 0) * 1000);
+    for (const item of ordered.slice(0, 48)) {
+      if ((item as any).isBreakItem && cfg.hideBreaksFromApi) {
+        cursorMs += Math.max(30, Number((item as any).breakDuration || 120)) * 1000;
+        continue;
+      }
+      const contentItem = contents.find((c) => c.id === item.contentId);
+      const seriesItem = item.seriesId ? allSeries.find((sr) => sr.id === item.seriesId) : null;
+      const isBreak = Boolean((item as any).isBreakItem);
+      const durSec = isBreak
+        ? Math.max(30, Number((item as any).breakDuration || 120))
+        : Math.max(
+            60,
+            Number(
+              (item.segmentEnd !== undefined ? item.segmentEnd - (item.segmentStart || 0) : undefined) ||
+                contentItem?.duration ||
+                1800
+            )
+          );
+      const endMs = cursorMs + durSec * 1000;
+      const publicTitle = isBreak
+        ? "Intervalo Comercial"
+        : seriesItem
+          ? sanitizePublicMediaTitle(seriesItem.title)
+          : sanitizePublicMediaTitle(contentItem?.title || item.chapterName || "Programação", contentItem?.id);
+
+      const categoryLabel = isBreak ? "Comercial" : contentItem?.type || (seriesItem ? "Série" : "Programa");
+      const desc = isBreak
+        ? "Intervalo comercial"
+        : String(contentItem?.description || "").trim();
+      const rating = !isBreak ? normalizeClassInd(contentItem?.ratingTag) : "";
+
+      lines.push(`  <programme start="${formatXmltvDate(cursorMs)}" stop="${formatXmltvDate(endMs)}" channel="fplayout">`);
+      lines.push(`    <title lang="pt">${escapeXml(publicTitle)}</title>`);
+      if (desc) {
+        lines.push(`    <desc lang="pt">${escapeXml(desc)}</desc>`);
+      }
+      lines.push(`    <category lang="pt">${escapeXml(categoryLabel)}</category>`);
+      if (rating) {
+        lines.push('    <rating system="BR">');
+        lines.push(`      <value>${escapeXml(rating)}</value>`);
+        lines.push("    </rating>");
+      }
+      lines.push("  </programme>");
+      cursorMs = endMs;
+    }
+
+    lines.push("</tv>");
+    res.setHeader("Content-Type", "application/xml; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(lines.join("\n"));
   });
 
   app.get("/api/playlist", (req, res) => {
     const schedulesList = db.getSchedules();
     const contents = db.getContents();
+    const allSeries = db.getSeries();
+    const isPublic = req.query.public === "1" || req.query.view === "public";
     
-    // Map contents and series details to schedules
+    // Map contents and series details to schedules (strip internal episode metadata on public view)
     const list = schedulesList.map(s => {
-      const contentItem = contents.find(c => c.id === s.contentId);
-      const seriesItem = s.seriesId ? db.getSeries().find(sr => sr.id === s.seriesId) : null;
+      const contentItem = contents.find(c => c.id === s.contentId) || null;
+      const seriesItem = s.seriesId ? allSeries.find(sr => sr.id === s.seriesId) || null : null;
+      if (isPublic) {
+        return {
+          ...s,
+          content: sanitizePublicContent(contentItem),
+          series: seriesItem
+            ? {
+                id: seriesItem.id,
+                title: sanitizePublicMediaTitle(seriesItem.title),
+                posterUrl: seriesItem.posterUrl,
+                backdropUrl: seriesItem.backdropUrl,
+              }
+            : null,
+        };
+      }
       return {
         ...s,
-        content: contentItem || null,
-        series: seriesItem || null
+        content: contentItem,
+        series: seriesItem
       };
     }).sort((a, b) => (a.order || 0) - (b.order || 0));
     res.json(list);
@@ -2105,7 +2357,7 @@ async function startServer() {
       autoRatingPosition: config.autoRatingPosition || "bottom-right",
       autoRatingDurationSeconds: config.autoRatingDurationSeconds !== undefined ? Math.max(3, Math.min(120, Number(config.autoRatingDurationSeconds))) : 15,
       autoRatingDefault: config.autoRatingDefault || "L",
-      currentRatingTag: injected.currentContent?.ratingTag || config.autoRatingDefault || "L",
+      currentRatingTag: normalizeClassInd(injected.currentContent?.ratingTag) || normalizeClassInd(config.autoRatingDefault) || "L",
       liveAlertText: broadcastEngine.getLiveAlertText()
     });
   });
@@ -2217,7 +2469,11 @@ async function startServer() {
   });
 
   app.get("/api/upcoming-schedule", (req, res) => {
-    res.json(getOrGenerateUpcomingShow());
+    const upcoming = getOrGenerateUpcomingShow();
+    res.json({
+      ...upcoming,
+      name: sanitizePublicMediaTitle(upcoming.name),
+    });
   });
 
   // --- DOWNLOAD LOGS AND ACTIVE CACHE MONITOR API ---
@@ -2454,13 +2710,18 @@ async function startServer() {
 
       const originalName = req.file.originalname;
       const displayTitle = originalName.split(".").slice(0, -1).join(".");
+      const epMeta = parseEpisodeMeta(displayTitle, originalName);
 
       const newEpisode: SeriesEpisode = {
         id: "ep-" + Math.random().toString(36).substring(2, 9),
         filename: targetFilename,
         title: displayTitle,
         url: `/uploads/series/${seriesInstance.folderName}/${targetFilename}`,
-        duration: 1200 // default duration (20 min)
+        duration: 1200, // default duration (20 min)
+        seasonNumber: epMeta.seasonNumber,
+        episodeNumber: epMeta.episodeNumber,
+        episodeTitle: epMeta.episodeTitle,
+        episodeTag: epMeta.episodeTag
       };
 
       seriesInstance.episodes.push(newEpisode);
@@ -2502,12 +2763,17 @@ async function startServer() {
         targetUrl = `/api/media/stream-local?path=${encodeURIComponent(url)}`;
       }
 
+      const epMeta = parseEpisodeMeta(title, filename);
       const newEpisode: SeriesEpisode = {
         id: "ep-" + Math.random().toString(36).substring(2, 9),
         filename: filename,
         title: title,
         url: targetUrl,
-        duration: Number(duration) || 1200
+        duration: Number(duration) || 1200,
+        seasonNumber: epMeta.seasonNumber,
+        episodeNumber: epMeta.episodeNumber,
+        episodeTitle: epMeta.episodeTitle,
+        episodeTag: epMeta.episodeTag
       };
 
       seriesInstance.episodes.push(newEpisode);
@@ -2723,12 +2989,17 @@ async function startServer() {
               ? `/api/media/stream-local?path=${encodeURIComponent(fullFilePath)}`
               : `/uploads/series/${seriesInstance.folderName}/${filename}`;
 
+            const epMeta = parseEpisodeMeta(customTitle, filename);
             const newEpisode: SeriesEpisode = {
               id: "ep-" + Math.random().toString(36).substring(2, 9),
               filename,
               title: customTitle,
               url: targetUrl,
-              duration: 1200 // default
+              duration: 1200, // default
+              seasonNumber: epMeta.seasonNumber,
+              episodeNumber: epMeta.episodeNumber,
+              episodeTitle: epMeta.episodeTitle,
+              episodeTag: epMeta.episodeTag
             };
             seriesInstance.episodes.push(newEpisode);
             addedCount++;
@@ -2769,12 +3040,17 @@ async function startServer() {
             episodeTitle = episodeTitle.substring(cleanPrefix.length).trim();
           }
 
+          const epMeta = parseEpisodeMeta(episodeTitle, item.originalFilename || item.title);
           const newEpisode: SeriesEpisode = {
             id: "ep-db-" + item.id,
             filename: item.id, // reference file id
             title: episodeTitle,
             url: item.url,
-            duration: item.duration || 1200
+            duration: item.duration || 1200,
+            seasonNumber: epMeta.seasonNumber,
+            episodeNumber: epMeta.episodeNumber,
+            episodeTitle: epMeta.episodeTitle,
+            episodeTag: epMeta.episodeTag
           };
           seriesInstance.episodes.push(newEpisode);
           addedCount++;
@@ -4240,45 +4516,16 @@ Retorne sua resposta estritamente no seguinte formato JSON.
         }
       }
 
-      // Apply smart hour-boundary gap filler when requested or enabled in config
-      let finalSchedules = newSchedules;
-      let gapFillReport: any = null;
+      // Apply to playout schedules
       if (newSchedules.length > 0) {
-        const cfg = db.getConfig();
-        const requestedMode = req.body?.fillToBoundary;
-        const effectiveFillMode: "off" | "hour" | "half_hour" =
-          requestedMode === "off" || requestedMode === "hour" || requestedMode === "half_hour"
-            ? requestedMode
-            : cfg.gapFillMode || "off";
-
-        if (effectiveFillMode !== "off") {
-          const sortedRules = [...matchedRules].sort((a, b) => a.startTime.localeCompare(b.startTime));
-          const [startHour, startMinute] = (sortedRules[0]?.startTime || "00:00").split(":").map(Number);
-          const filled = applyGapFillerToSchedule({
-            schedules: newSchedules,
-            contents,
-            assets: db.getAssets(),
-            allSeries,
-            targetDate,
-            startHour: Number.isFinite(startHour) ? startHour : 0,
-            startMinute: Number.isFinite(startMinute) ? startMinute : 0,
-            mode: effectiveFillMode,
-            toleranceSeconds: cfg.gapFillToleranceSeconds,
-            noRepeatIntervalMinutes: cfg.noRepeatIntervalMinutes,
-          });
-          finalSchedules = filled.schedules;
-          gapFillReport = filled.report;
-        }
-
-        db.setSchedules(finalSchedules);
-
+        db.setSchedules(newSchedules);
+        
         // Auto-run first playout content
         loadScheduleContent(0);
-
+        
         res.json({
           success: true,
-          compiledCount: finalSchedules.length,
-          gapFillReport,
+          compiledCount: newSchedules.length,
           rulesApplied: matchedRules.map(r => ({ name: r.name, startTime: r.startTime, priority: r.priority, useGeminiAI: r.useGeminiAI }))
         });
       } else {
@@ -7461,7 +7708,127 @@ Retorne sua resposta estritamente no seguinte formato JSON.
     }, true);
 
     console.log(`[Playout Controls] Break Forçado Iniciado com: ${firstAsset.title}`);
+    onPlayoutTransitionCallback?.();
     res.json({ success: true, message: "Break forçado acionado!" });
+  });
+
+  // Get currently armed end-of-file commercial block
+  app.get("/api/controls/scheduled-break", (_req, res) => {
+    res.json({ scheduledBreak: pendingEndBreak });
+  });
+
+  // Schedule a commercial block to air automatically right at the end of the currently playing media file
+  app.post("/api/controls/schedule-break-end", (req, res) => {
+    const durationSeconds = Math.max(15, Math.min(3600, Math.round(Number(req.body?.durationSeconds) || 120)));
+    const label = String(req.body?.label || `Intervalo (${Math.round(durationSeconds / 60 * 10) / 10} min)`).trim().slice(0, 80);
+    const assetIds = Array.isArray(req.body?.assetIds)
+      ? req.body.assetIds.filter((id: any) => typeof id === "string" && id.trim().length > 0)
+      : undefined;
+
+    pendingEndBreak = {
+      id: "endbrk-" + Math.random().toString(36).substring(2, 9),
+      label,
+      durationSeconds,
+      assetIds: assetIds && assetIds.length > 0 ? assetIds : undefined,
+      scheduledAt: Date.now()
+    };
+
+    console.log(`[End Break] Agendado bloco comercial "${label}" (${durationSeconds}s) para o fim do arquivo atual.`);
+    res.json({ success: true, scheduledBreak: pendingEndBreak });
+  });
+
+  app.delete("/api/controls/schedule-break-end", (_req, res) => {
+    pendingEndBreak = null;
+    res.json({ success: true, scheduledBreak: null });
+  });
+
+  // Manually insert a commercial block onto the playback queue (after current, end, or specific index)
+  app.post("/api/controls/queue-break", (req, res) => {
+    const durationSeconds = Math.max(15, Math.min(3600, Math.round(Number(req.body?.durationSeconds) || 120)));
+    const minsLabel = Math.round((durationSeconds / 60) * 10) / 10;
+    const label = String(req.body?.label || `Intervalo (${minsLabel} min)`).trim().slice(0, 80);
+    const position = req.body?.position ?? "after_current";
+
+    const list = db.getSchedules().slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+    const newItem: PlaylistScheduleItem = {
+      id: "sch-brk-" + Math.random().toString(36).substring(2, 9),
+      contentId: "",
+      order: 0,
+      isBreakItem: true,
+      breakDuration: durationSeconds,
+      chapterName: label
+    };
+
+    let insertAt = list.length;
+    if (position === "after_current") {
+      insertAt = Math.min(list.length, Math.max(0, currentScheduleIndex + 1));
+    } else if (typeof position === "number" && Number.isFinite(position)) {
+      insertAt = Math.min(list.length, Math.max(0, Math.round(position)));
+    }
+
+    list.splice(insertAt, 0, newItem);
+    const reordered = list.map((item, idx) => ({ ...item, order: idx }));
+    db.setSchedules(reordered);
+
+    res.status(201).json({
+      success: true,
+      item: reordered[insertAt],
+      insertedAt: insertAt,
+      message: `Bloco comercial "${label}" inserido na posição ${insertAt + 1} da fila.`
+    });
+  });
+
+  // Official TMDB Brazil ClassInd backfill for existing library contents
+  app.post("/api/tmdb/sync-ratings", async (_req, res) => {
+    const cfg = db.getConfig();
+    const apiKey = (process.env.TMDB_API_KEY || cfg.tmdbApiKey || "").trim();
+    if (!apiKey) {
+      res.status(400).json({ error: "Chave TMDB API não configurada. Configure em Configurações > TMDB." });
+      return;
+    }
+
+    const contents = db.getContents();
+    let updatedCount = 0;
+    let checkedCount = 0;
+    const updatedItems: Array<{ id: string; title: string; ratingTag: string }> = [];
+
+    for (const item of contents) {
+      const isMovie = item.type === ContentCategory.FILME;
+      const isTv = item.type === ContentCategory.SERIE || item.type === ContentCategory.ANIME;
+      if (!isMovie && !isTv) continue;
+
+      let tmdbId = item.tmdbId ? String(item.tmdbId).trim() : "";
+      const mediaType: "movie" | "tv" = isTv ? "tv" : "movie";
+      checkedCount++;
+
+      try {
+        if (!tmdbId) {
+          const cleanQuery = sanitizePublicMediaTitle(item.title, item.id);
+          const searchUrl = `https://api.themoviedb.org/3/search/${mediaType}?api_key=${encodeURIComponent(apiKey)}&language=pt-BR&query=${encodeURIComponent(cleanQuery)}`;
+          const searchData = await fetchAndSafeParseJson(searchUrl, "TMDB ClassInd Sync Search");
+          if (searchData?.results?.length > 0) {
+            tmdbId = String(searchData.results[0].id);
+          }
+        }
+        if (!tmdbId) continue;
+
+        const officialRating = await fetchCertification(mediaType, tmdbId, apiKey);
+        if (officialRating && (officialRating !== item.ratingTag || !item.tmdbId)) {
+          db.updateContent({ ...item, tmdbId, ratingTag: officialRating });
+          updatedCount++;
+          updatedItems.push({ id: item.id, title: item.title, ratingTag: officialRating });
+        }
+      } catch (err: any) {
+        console.warn(`[TMDB ClassInd Sync] Falha ao atualizar "${item.title}":`, err.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      checkedCount,
+      updatedCount,
+      updatedItems
+    });
   });
 
   app.post("/api/controls/toggle-emergency", (req, res) => {
@@ -7520,23 +7887,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       subtitlesBurnAllDialogue,
       subtitlesCcInM3u8,
       subtitlesPreferredLang,
-      subtitlesFontSize,
-      audioNormMode,
-      hlsAbrEnabled,
-      hlsAbrProfile,
-      vpsAutoCleanEnabled,
-      vpsMaxCacheAgeHours,
-      vpsMaxSubsCacheMB,
-      vpsMaxPretranscodeMB,
-      vpsMinFreeRamMB,
-      pretranscodeThreads,
-      pretranscodeTargetPreset,
-      pretranscodeAutoOnUpload,
-      epgDaysAhead,
-      iptvChannelNumber,
-      iptvGroupTitle,
-      gapFillMode,
-      gapFillToleranceSeconds
+      subtitlesFontSize
     } = req.body;
 
     const validCorners = ["top-right", "top-left", "bottom-right", "bottom-left"];
@@ -7617,60 +7968,6 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       subtitlesFontSize:
         subtitlesFontSize !== undefined && Number.isFinite(Number(subtitlesFontSize))
           ? Math.max(12, Math.min(48, Math.round(Number(subtitlesFontSize))))
-          : undefined,
-      audioNormMode:
-        audioNormMode !== undefined && ["off", "dynaudnorm", "loudnorm_tv", "loudnorm_loud"].includes(String(audioNormMode))
-          ? (String(audioNormMode) as any)
-          : undefined,
-      hlsAbrEnabled: hlsAbrEnabled !== undefined ? Boolean(hlsAbrEnabled) : undefined,
-      hlsAbrProfile:
-        hlsAbrProfile !== undefined && (hlsAbrProfile === "720_480" || hlsAbrProfile === "1080_720_480")
-          ? hlsAbrProfile
-          : undefined,
-      vpsAutoCleanEnabled: vpsAutoCleanEnabled !== undefined ? Boolean(vpsAutoCleanEnabled) : undefined,
-      vpsMaxCacheAgeHours:
-        vpsMaxCacheAgeHours !== undefined && Number.isFinite(Number(vpsMaxCacheAgeHours))
-          ? Math.max(1, Math.min(720, Math.round(Number(vpsMaxCacheAgeHours))))
-          : undefined,
-      vpsMaxSubsCacheMB:
-        vpsMaxSubsCacheMB !== undefined && Number.isFinite(Number(vpsMaxSubsCacheMB))
-          ? Math.max(16, Math.min(4096, Math.round(Number(vpsMaxSubsCacheMB))))
-          : undefined,
-      vpsMaxPretranscodeMB:
-        vpsMaxPretranscodeMB !== undefined && Number.isFinite(Number(vpsMaxPretranscodeMB))
-          ? Math.max(128, Math.min(51200, Math.round(Number(vpsMaxPretranscodeMB))))
-          : undefined,
-      vpsMinFreeRamMB:
-        vpsMinFreeRamMB !== undefined && Number.isFinite(Number(vpsMinFreeRamMB))
-          ? Math.max(128, Math.min(4096, Math.round(Number(vpsMinFreeRamMB))))
-          : undefined,
-      pretranscodeThreads:
-        pretranscodeThreads !== undefined && Number.isFinite(Number(pretranscodeThreads))
-          ? Math.max(1, Math.min(4, Math.round(Number(pretranscodeThreads))))
-          : undefined,
-      pretranscodeTargetPreset:
-        pretranscodeTargetPreset !== undefined && ["480p", "720p", "1080p"].includes(String(pretranscodeTargetPreset))
-          ? (String(pretranscodeTargetPreset) as any)
-          : undefined,
-      pretranscodeAutoOnUpload:
-        pretranscodeAutoOnUpload !== undefined ? Boolean(pretranscodeAutoOnUpload) : undefined,
-      epgDaysAhead:
-        epgDaysAhead !== undefined && Number.isFinite(Number(epgDaysAhead))
-          ? Math.max(1, Math.min(7, Math.round(Number(epgDaysAhead))))
-          : undefined,
-      iptvChannelNumber:
-        iptvChannelNumber !== undefined && Number.isFinite(Number(iptvChannelNumber))
-          ? Math.max(1, Math.min(9999, Math.round(Number(iptvChannelNumber))))
-          : undefined,
-      iptvGroupTitle:
-        iptvGroupTitle !== undefined ? String(iptvGroupTitle).trim().slice(0, 48) : undefined,
-      gapFillMode:
-        gapFillMode !== undefined && ["off", "hour", "half_hour"].includes(String(gapFillMode))
-          ? (String(gapFillMode) as any)
-          : undefined,
-      gapFillToleranceSeconds:
-        gapFillToleranceSeconds !== undefined && Number.isFinite(Number(gapFillToleranceSeconds))
-          ? Math.max(0, Math.min(120, Math.round(Number(gapFillToleranceSeconds))))
           : undefined,
     });
 
