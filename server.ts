@@ -27,6 +27,89 @@ const PORT = 3000;
 
 async function startServer() {
   const app = express();
+  app.disable("x-powered-by");
+  app.set("trust proxy", 1);
+
+  // Lightweight security headers (no X-Frame-Options to preserve iframe preview compatibility)
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    next();
+  });
+
+  // Memory-bounded sliding-window rate limiter strictly for /api/* (never throttles /live/hls/* segments)
+  const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const RATE_WINDOW_MS = 60_000;
+  const RATE_MAX_KEYS = 2000;
+  const rateCleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of apiRateBuckets.entries()) {
+      if (v.resetAt <= now) apiRateBuckets.delete(k);
+    }
+  }, 5 * 60_000);
+  rateCleanupTimer.unref?.();
+
+  app.use("/api", (req, res, next) => {
+    // Allow high-frequency status/sync polling from local panel without hitting limits
+    const p = req.path || "";
+    const isHeavy =
+      p.startsWith("/schedules/fill-to-hour") ||
+      p.startsWith("/tmdb/sync-ratings") ||
+      p.startsWith("/analytics/playout");
+    const limit = isHeavy ? 60 : 360;
+    const rawIp =
+      (typeof req.headers["x-forwarded-for"] === "string"
+        ? req.headers["x-forwarded-for"].split(",")[0].trim()
+        : "") ||
+      req.socket?.remoteAddress ||
+      "unknown";
+    const key = `${rawIp}|${isHeavy ? "h" : "g"}`;
+    const now = Date.now();
+    let entry = apiRateBuckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      if (apiRateBuckets.size >= RATE_MAX_KEYS) apiRateBuckets.clear();
+      entry = { count: 0, resetAt: now + RATE_WINDOW_MS };
+      apiRateBuckets.set(key, entry);
+    }
+    entry.count += 1;
+    if (entry.count > limit) {
+      res.setHeader("Retry-After", String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000))));
+      res.status(429).json({ error: "Muitas requisições em pouco tempo. Aguarde alguns segundos." });
+      return;
+    }
+    next();
+  });
+
+  // Optional API key guard for sensitive write/control endpoints (active only when CONTROL_API_KEY is set)
+  const controlApiKey = (process.env.CONTROL_API_KEY || "").trim();
+  const requireControlAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!controlApiKey) return next();
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+    const provided = bearer || String(req.headers["x-api-key"] || "").trim();
+    const a = Buffer.from(provided);
+    const b = Buffer.from(controlApiKey);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ error: "Autorização necessária (Bearer token ou X-API-Key)." });
+      return;
+    }
+    next();
+  };
+
+  app.use((req, res, next) => {
+    const p = req.path || "";
+    const isProtectedWrite =
+      req.method !== "GET" &&
+      req.method !== "HEAD" &&
+      (p.startsWith("/api/controls/") ||
+        p === "/api/schedules/clear" ||
+        p === "/api/schedules/fill-to-hour" ||
+        p === "/api/tmdb/sync-ratings");
+    if (isProtectedWrite) return requireControlAuth(req, res, next);
+    next();
+  });
+
   app.use(express.json({ limit: "25mb" }));
 
   const db = new PlayoutDatabase();
@@ -1941,23 +2024,38 @@ async function startServer() {
     });
   });
 
-  // Public XMLTV EPG guide — strictly hides internal series episode titles and Temp/Ep tags
-  app.get("/api/epg", (req, res) => {
+  function getPublicBaseUrl(req: express.Request): string {
+    const rawProto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
+    const proto = rawProto === "https" ? "https" : "http";
+    const host = String(req.headers["x-forwarded-host"] || req.headers.host || `localhost:${PORT}`)
+      .split(",")[0]
+      .trim()
+      .replace(/[^\w.:-]/g, "");
+    return `${proto}://${host || `localhost:${PORT}`}`;
+  }
+
+  function sanitizeM3uAttr(value: string): string {
+    return String(value || "").replace(/[\r\n"]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  }
+
+  function csvSafeCell(value: unknown): string {
+    let str = String(value ?? "").replace(/\r?\n/g, " ");
+    // Neutralize spreadsheet formula prefixes
+    if (/^[=+\-@\t\r]/.test(str)) {
+      str = "'" + str;
+    }
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+
+  // Single sanitized source of truth for both XMLTV (/api/epg) and JSON (/api/epg.json)
+  function buildPublicEpgSnapshot() {
     const cfg = db.getConfig();
     const channelName = cfg.stationName || "FPlayout TV";
     const schedulesList = db.getSchedules().slice().sort((a, b) => (a.order || 0) - (b.order || 0));
     const contents = db.getContents();
     const allSeries = db.getSeries();
     const np = db.getNowPlaying();
-
     const nowMs = Date.now();
-    const lines: string[] = [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      '<tv generator-info-name="FPlayout">',
-      '  <channel id="fplayout">',
-      `    <display-name>${escapeXml(channelName)}</display-name>`,
-      "  </channel>",
-    ];
 
     const startIdx = schedulesList.findIndex((s) => s.id === np.currentScheduleItemId);
     const ordered =
@@ -1965,15 +2063,26 @@ async function startServer() {
         ? [...schedulesList.slice(startIdx), ...schedulesList.slice(0, startIdx)]
         : schedulesList;
 
+    const programmes: Array<{
+      startMs: number;
+      stopMs: number;
+      startIso: string;
+      stopIso: string;
+      durationSeconds: number;
+      title: string;
+      description: string;
+      category: string;
+      rating: string;
+      isBreak: boolean;
+      isLiveNow: boolean;
+    }> = [];
+
     let cursorMs = nowMs - Math.max(0, (np.elapsedSeconds || 0) * 1000);
-    for (const item of ordered.slice(0, 48)) {
-      if ((item as any).isBreakItem && cfg.hideBreaksFromApi) {
-        cursorMs += Math.max(30, Number((item as any).breakDuration || 120)) * 1000;
-        continue;
-      }
+    for (let i = 0; i < Math.min(ordered.length, 48); i++) {
+      const item = ordered[i];
+      const isBreak = Boolean((item as any).isBreakItem);
       const contentItem = contents.find((c) => c.id === item.contentId);
       const seriesItem = item.seriesId ? allSeries.find((sr) => sr.id === item.seriesId) : null;
-      const isBreak = Boolean((item as any).isBreakItem);
       const durSec = isBreak
         ? Math.max(30, Number((item as any).breakDuration || 120))
         : Math.max(
@@ -1984,7 +2093,13 @@ async function startServer() {
                 1800
             )
           );
-      const endMs = cursorMs + durSec * 1000;
+      const stopMs = cursorMs + durSec * 1000;
+
+      if (isBreak && cfg.hideBreaksFromApi) {
+        cursorMs = stopMs;
+        continue;
+      }
+
       const publicTitle = isBreak
         ? "Intervalo Comercial"
         : seriesItem
@@ -1992,30 +2107,416 @@ async function startServer() {
           : sanitizePublicMediaTitle(contentItem?.title || item.chapterName || "Programação", contentItem?.id);
 
       const categoryLabel = isBreak ? "Comercial" : contentItem?.type || (seriesItem ? "Série" : "Programa");
-      const desc = isBreak
-        ? "Intervalo comercial"
-        : String(contentItem?.description || "").trim();
+      const desc = isBreak ? "Intervalo comercial" : String(contentItem?.description || "").trim();
       const rating = !isBreak ? normalizeClassInd(contentItem?.ratingTag) : "";
 
-      lines.push(`  <programme start="${formatXmltvDate(cursorMs)}" stop="${formatXmltvDate(endMs)}" channel="fplayout">`);
-      lines.push(`    <title lang="pt">${escapeXml(publicTitle)}</title>`);
-      if (desc) {
-        lines.push(`    <desc lang="pt">${escapeXml(desc)}</desc>`);
+      programmes.push({
+        startMs: cursorMs,
+        stopMs,
+        startIso: new Date(cursorMs).toISOString(),
+        stopIso: new Date(stopMs).toISOString(),
+        durationSeconds: durSec,
+        title: publicTitle,
+        description: desc,
+        category: categoryLabel,
+        rating,
+        isBreak,
+        isLiveNow: cursorMs <= nowMs && nowMs < stopMs,
+      });
+
+      cursorMs = stopMs;
+    }
+
+    return {
+      channel: {
+        id: "fplayout",
+        name: channelName,
+        logoUrl: cfg.autoWatermarkImageUrl || "",
+      },
+      generatedAt: new Date(nowMs).toISOString(),
+      now: programmes.find((p) => p.isLiveNow) || programmes[0] || null,
+      programmes,
+    };
+  }
+
+  // Public XMLTV EPG guide — strictly hides internal series episode titles and Temp/Ep tags
+  app.get("/api/epg", (_req, res) => {
+    const epg = buildPublicEpgSnapshot();
+    const lines: string[] = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<tv generator-info-name="FPlayout">',
+      `  <channel id="${escapeXml(epg.channel.id)}">`,
+      `    <display-name>${escapeXml(epg.channel.name)}</display-name>`,
+      "  </channel>",
+    ];
+
+    for (const p of epg.programmes) {
+      lines.push(`  <programme start="${formatXmltvDate(p.startMs)}" stop="${formatXmltvDate(p.stopMs)}" channel="${escapeXml(epg.channel.id)}">`);
+      lines.push(`    <title lang="pt">${escapeXml(p.title)}</title>`);
+      if (p.description) {
+        lines.push(`    <desc lang="pt">${escapeXml(p.description)}</desc>`);
       }
-      lines.push(`    <category lang="pt">${escapeXml(categoryLabel)}</category>`);
-      if (rating) {
+      lines.push(`    <category lang="pt">${escapeXml(p.category)}</category>`);
+      if (p.rating) {
         lines.push('    <rating system="BR">');
-        lines.push(`      <value>${escapeXml(rating)}</value>`);
+        lines.push(`      <value>${escapeXml(p.rating)}</value>`);
         lines.push("    </rating>");
       }
       lines.push("  </programme>");
-      cursorMs = endMs;
     }
 
     lines.push("</tv>");
     res.setHeader("Content-Type", "application/xml; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.send(lines.join("\n"));
+  });
+
+  // Public JSON EPG guide (lightweight mirror of XMLTV, sanitized identically)
+  app.get("/api/epg.json", (_req, res) => {
+    const epg = buildPublicEpgSnapshot();
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      channel: epg.channel,
+      generatedAt: epg.generatedAt,
+      now: epg.now
+        ? {
+            title: epg.now.title,
+            category: epg.now.category,
+            rating: epg.now.rating,
+            start: epg.now.startIso,
+            stop: epg.now.stopIso,
+            durationSeconds: epg.now.durationSeconds,
+          }
+        : null,
+      programmes: epg.programmes.map((p) => ({
+        start: p.startIso,
+        stop: p.stopIso,
+        durationSeconds: p.durationSeconds,
+        title: p.title,
+        description: p.description,
+        category: p.category,
+        rating: p.rating,
+        isBreak: p.isBreak,
+        isLiveNow: p.isLiveNow,
+      })),
+    });
+  });
+
+  // Ready-to-use IPTV .m3u playlist pointing to single continuous HLS stream + XMLTV EPG
+  app.get("/api/live.m3u", (req, res) => {
+    const cfg = db.getConfig();
+    const baseUrl = getPublicBaseUrl(req);
+    const channelName = sanitizeM3uAttr(cfg.stationName || "FPlayout TV");
+    const logoUrl = cfg.autoWatermarkImageUrl && /^https?:\/\//i.test(cfg.autoWatermarkImageUrl)
+      ? sanitizeM3uAttr(cfg.autoWatermarkImageUrl)
+      : "";
+    const epgUrl = `${baseUrl}/api/epg`;
+    const streamUrl = `${baseUrl}/live/hls/stream.m3u8`;
+
+    const extinfParts = [
+      'tvg-id="fplayout"',
+      `tvg-name="${channelName}"`,
+      logoUrl ? `tvg-logo="${logoUrl}"` : "",
+      'group-title="Web TV Ao Vivo"',
+    ].filter(Boolean);
+
+    const lines = [
+      `#EXTM3U url-tvg="${epgUrl}"`,
+      `#EXTINF:-1 ${extinfParts.join(" ")},${channelName}`,
+      streamUrl,
+      "",
+    ];
+    res.setHeader("Content-Type", "application/x-mpegurl; charset=utf-8");
+    res.setHeader("Content-Disposition", 'inline; filename="fplayout.m3u"');
+    res.setHeader("Cache-Control", "no-store");
+    res.send(lines.join("\n"));
+  });
+
+  // Smart top-of-hour filler computation helper (on-demand, zero idle CPU)
+  function computeTopOfHourGap(targetRaw: unknown) {
+    const target: "hour" | "half_hour" = targetRaw === "half_hour" ? "half_hour" : "hour";
+    const list = db.getSchedules().slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+    const contents = db.getContents();
+    const allSeries = db.getSeries();
+    const np = db.getNowPlaying();
+    const nowMs = Date.now();
+
+    const startIdx = list.findIndex((s) => s.id === np.currentScheduleItemId);
+    const currentItem = startIdx >= 0 ? list[startIdx] : null;
+    const currentDur = currentItem
+      ? (currentItem as any).isBreakItem
+        ? Math.max(15, Number((currentItem as any).breakDuration || 120))
+        : Math.max(
+            15,
+            Number(
+              (currentItem.segmentEnd !== undefined
+                ? currentItem.segmentEnd - (currentItem.segmentStart || 0)
+                : undefined) ||
+                np.currentContent?.duration ||
+                0
+            )
+          )
+      : Number(np.currentContent?.duration || 0);
+    const elapsed = np.isBreakActive ? np.breakElapsedSeconds || 0 : np.elapsedSeconds || 0;
+    let projectedMs = nowMs + Math.max(0, currentDur - elapsed) * 1000;
+
+    // Sum remaining queued items up to next insertion point (end of queue or capped window)
+    const afterItems = startIdx >= 0 ? list.slice(startIdx + 1) : list;
+    for (const item of afterItems.slice(0, 24)) {
+      const c = contents.find((x) => x.id === item.contentId);
+      const s = item.seriesId ? allSeries.find((x) => x.id === item.seriesId) : null;
+      const dur = (item as any).isBreakItem
+        ? Math.max(15, Number((item as any).breakDuration || 120))
+        : Math.max(
+            30,
+            Number(
+              (item.segmentEnd !== undefined ? item.segmentEnd - (item.segmentStart || 0) : undefined) ||
+                c?.duration ||
+                s?.episodes?.[0]?.duration ||
+                1200
+            )
+          );
+      projectedMs += dur * 1000;
+    }
+
+    const projectedDate = new Date(projectedMs);
+    const targetDate = new Date(projectedMs);
+    targetDate.setSeconds(0, 0);
+    if (target === "half_hour") {
+      if (projectedDate.getMinutes() < 30) {
+        targetDate.setMinutes(30);
+      } else {
+        targetDate.setHours(targetDate.getHours() + 1, 0, 0, 0);
+      }
+    } else {
+      targetDate.setHours(targetDate.getHours() + 1, 0, 0, 0);
+    }
+
+    const gapSeconds = Math.max(0, Math.round((targetDate.getTime() - projectedMs) / 1000));
+    const targetLabel = targetDate.toLocaleTimeString("pt-BR", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+
+    // Build filler candidate selection prioritizing Selo / Institucional / Calhau / Promo / Comercial
+    const cfg = db.getConfig();
+    const hourNow = targetDate.getHours();
+    const minRepeatMs = Math.max(0, Number(cfg.noRepeatIntervalMinutes || 30)) * 60_000;
+    const priorityMap: Record<string, number> = {
+      [AssetType.SELO]: 1,
+      [AssetType.CALHAU]: 2,
+      [AssetType.INSTITUCIONAL]: 3,
+      [AssetType.PROMO]: 4,
+      [AssetType.COMERCIAL]: 5,
+    };
+
+    const allAssets = db.getAssets().filter((a) => {
+      const dur = Number(a.duration || 0);
+      if (dur <= 0 || dur > 900) return false;
+      const hStart = Number(a.activeHoursStart ?? 0);
+      const hEnd = Number(a.activeHoursEnd ?? 23);
+      if (hStart <= hEnd) return hourNow >= hStart && hourNow <= hEnd;
+      return hourNow >= hStart || hourNow <= hEnd;
+    });
+
+    allAssets.sort((a, b) => {
+      const pa = priorityMap[a.type] ?? 9;
+      const pb = priorityMap[b.type] ?? 9;
+      if (pa !== pb) return pa - pb;
+      return (a.lastPlayed || 0) - (b.lastPlayed || 0);
+    });
+
+    const selectedAssets: Array<{ id: string; title: string; type: string; duration: number }> = [];
+    let coveredSeconds = 0;
+    const usedIds = new Set<string>();
+
+    // First pass respecting no-repeat interval
+    for (const a of allAssets) {
+      if (coveredSeconds >= gapSeconds) break;
+      const recentlyPlayed = a.lastPlayed && nowMs - a.lastPlayed < minRepeatMs;
+      if (recentlyPlayed) continue;
+      if (selectedAssets.length >= 20) break;
+      const dur = Math.round(Number(a.duration || 0));
+      if (coveredSeconds + dur <= gapSeconds + 15) {
+        selectedAssets.push({ id: a.id, title: a.title, type: a.type, duration: dur });
+        usedIds.add(a.id);
+        coveredSeconds += dur;
+      }
+    }
+
+    // Second pass if gap still needs filling (allow repeating eligible assets)
+    if (coveredSeconds < gapSeconds && allAssets.length > 0) {
+      let guard = 0;
+      while (coveredSeconds < gapSeconds && selectedAssets.length < 25 && guard < 30) {
+        guard++;
+        const nextAsset =
+          allAssets.find((a) => !usedIds.has(a.id) && coveredSeconds + Number(a.duration || 0) <= gapSeconds + 20) ||
+          allAssets[guard % allAssets.length];
+        if (!nextAsset) break;
+        const dur = Math.round(Number(nextAsset.duration || 0));
+        selectedAssets.push({ id: nextAsset.id, title: nextAsset.title, type: nextAsset.type, duration: dur });
+        usedIds.add(nextAsset.id);
+        coveredSeconds += dur;
+        if (coveredSeconds >= gapSeconds - 10) break;
+      }
+    }
+
+    return {
+      target,
+      targetIso: targetDate.toISOString(),
+      targetLabel,
+      projectedEndIso: new Date(projectedMs).toISOString(),
+      gapSeconds,
+      coveredSeconds,
+      remainingGapSeconds: Math.max(0, gapSeconds - coveredSeconds),
+      assetCount: selectedAssets.length,
+      assets: selectedAssets,
+      insertIndex: list.length,
+    };
+  }
+
+  app.get("/api/schedules/fill-to-hour/preview", (req, res) => {
+    const target = req.query.target === "half_hour" ? "half_hour" : "hour";
+    res.json(computeTopOfHourGap(target));
+  });
+
+  app.post("/api/schedules/fill-to-hour", (req, res) => {
+    const target = req.body?.target === "half_hour" ? "half_hour" : "hour";
+    const preview = computeTopOfHourGap(target);
+    if (preview.gapSeconds < 15) {
+      res.status(400).json({ error: `A grade já fecha próximo de ${preview.targetLabel}. Nenhum preenchimento necessário.` });
+      return;
+    }
+
+    const durationSeconds = Math.max(15, Math.min(3600, preview.coveredSeconds > 0 ? preview.coveredSeconds : preview.gapSeconds));
+    const list = db.getSchedules().slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+    const label = `Preenchimento (${preview.targetLabel})`;
+    const newItem: PlaylistScheduleItem = {
+      id: "sch-fill-" + Math.random().toString(36).substring(2, 9),
+      contentId: "",
+      order: list.length,
+      isBreakItem: true,
+      breakDuration: durationSeconds,
+      chapterName: label,
+    };
+
+    list.push(newItem);
+    const reordered = list.map((item, idx) => ({ ...item, order: idx }));
+    db.setSchedules(reordered);
+
+    res.status(201).json({
+      success: true,
+      item: reordered[reordered.length - 1],
+      preview,
+      message: `Bloco "${label}" (${Math.round(durationSeconds / 60 * 10) / 10} min) inserido para fechar a hora cheia.`,
+    });
+  });
+
+  // Consolidated playout + audience report (supports JSON & CSV export with safe formula neutralization)
+  app.get("/api/analytics/playout", (req, res) => {
+    const periodRaw = String(req.query.period || "7d").toLowerCase();
+    const typeFilter = String(req.query.type || "all").toLowerCase();
+    const search = String(req.query.q || "").trim().toLowerCase().slice(0, 80);
+    const format = String(req.query.format || "json").toLowerCase();
+
+    const nowMs = Date.now();
+    let cutoffMs = 0;
+    if (periodRaw === "today") {
+      const d = new Date(nowMs);
+      d.setHours(0, 0, 0, 0);
+      cutoffMs = d.getTime();
+    } else if (periodRaw === "7d") {
+      cutoffMs = nowMs - 7 * 86_400_000;
+    } else if (periodRaw === "30d") {
+      cutoffMs = nowMs - 30 * 86_400_000;
+    }
+
+    const audience = broadcastEngine.getAudienceSnapshot(180);
+    const audMap = new Map<string, { peak: number; avg: number }>();
+    for (const row of audience.programRanking || []) {
+      const key = String(row.title || "").trim().toLowerCase();
+      if (key) {
+        audMap.set(key, { peak: row.peakViewers, avg: row.avgViewers });
+      }
+    }
+
+    const allLogs = db.getLogs();
+    const entries = allLogs
+      .filter((log) => {
+        if (cutoffMs > 0 && Number(log.playedAt || 0) < cutoffMs) return false;
+        const isCommercial = log.type === "Asset";
+        if (typeFilter === "commercial" && !isCommercial) return false;
+        if (typeFilter === "program" && isCommercial) return false;
+        if (search) {
+          const titleLower = String(log.title || "").toLowerCase();
+          const catLower = String(log.categoryOrType || "").toLowerCase();
+          if (!titleLower.includes(search) && !catLower.includes(search)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => Number(b.playedAt || 0) - Number(a.playedAt || 0))
+      .slice(0, 500)
+      .map((log) => {
+        const cleanTitle = sanitizePublicMediaTitle(log.title);
+        const aud = audMap.get(String(log.title || "").trim().toLowerCase()) || audMap.get(cleanTitle.toLowerCase()) || null;
+        return {
+          id: log.id,
+          playedAt: log.playedAt,
+          playedAtIso: new Date(log.playedAt).toISOString(),
+          title: cleanTitle,
+          type: log.type === "Asset" ? "commercial" : "program",
+          category: log.categoryOrType || (log.type === "Asset" ? "Comercial" : "Programa"),
+          durationSeconds: Math.max(0, Math.round(Number(log.duration || 0))),
+          audiencePeak: aud ? aud.peak : null,
+          audienceAvg: aud ? Number(aud.avg.toFixed(1)) : null,
+        };
+      });
+
+    const summary = {
+      period: periodRaw,
+      totalItems: entries.length,
+      programsCount: entries.filter((e) => e.type === "program").length,
+      commercialsCount: entries.filter((e) => e.type === "commercial").length,
+      totalDurationSeconds: entries.reduce((sum, e) => sum + e.durationSeconds, 0),
+      liveViewers: audience.live.totalViewers,
+      sessionPeakViewers: audience.summary.sessionPeakViewers,
+      avgViewersLastWindow: Number((audience.summary.avgViewersWindow || 0).toFixed(1)),
+      totalBytesServed: audience.summary.totalBytesServed,
+    };
+
+    if (format === "csv") {
+      const csvRows = [
+        ["Data/Hora", "Tipo", "Categoria", "Titulo", "Duracao (s)", "Pico Audiencia", "Media Audiencia"]
+          .map(csvSafeCell)
+          .join(","),
+        ...entries.map((e) =>
+          [
+            new Date(e.playedAt).toLocaleString("pt-BR"),
+            e.type === "commercial" ? "Comercial" : "Programa",
+            e.category,
+            e.title,
+            e.durationSeconds,
+            e.audiencePeak ?? "",
+            e.audienceAvg ?? "",
+          ]
+            .map(csvSafeCell)
+            .join(",")
+        ),
+      ];
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="fplayout-relatorio-${periodRaw}.csv"`);
+      res.setHeader("Cache-Control", "no-store");
+      res.send("\uFEFF" + csvRows.join("\n"));
+      return;
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      generatedAt: new Date(nowMs).toISOString(),
+      summary,
+      entries,
+    });
   });
 
   app.get("/api/playlist", (req, res) => {

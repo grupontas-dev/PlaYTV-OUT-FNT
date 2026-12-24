@@ -308,6 +308,40 @@ http://localhost:3000/media/vinheta.mp4`,
       curlExample: `curl -X GET "${originUrl}/api/epg"`
     },
     {
+      method: "GET",
+      path: "/api/epg.json",
+      category: "Grade & Programação",
+      description: "Retorna o guia de programação em JSON leve (com os títulos públicos limpos, sem nomes ou tags internas de episódios).",
+      responseExample: JSON.stringify({ channel: { id: "fplayout", name: "FPlayout TV" }, programmes: [] }, null, 2),
+      curlExample: `curl -X GET "${originUrl}/api/epg.json"`
+    },
+    {
+      method: "GET",
+      path: "/api/live.m3u",
+      category: "Grade & Programação",
+      description: "Playlist IPTV .m3u pronta para VLC, IPTV Smarters e Smart TVs, já vinculada ao guia XMLTV (/api/epg) e ao sinal contínuo HLS.",
+      responseExample: `#EXTM3U url-tvg="${originUrl}/api/epg"\n#EXTINF:-1 tvg-id="fplayout" tvg-name="FPlayout TV",FPlayout TV\n${originUrl}/live/hls/stream.m3u8`,
+      curlExample: `curl -X GET "${originUrl}/api/live.m3u"`
+    },
+    {
+      method: "POST",
+      path: "/api/schedules/fill-to-hour",
+      category: "Grade & Programação",
+      description: "Insere automaticamente um bloco de vinhetas/comerciais/calhau para fechar a grade na próxima hora cheia (:00) ou meia hora (:30).",
+      requestBody: JSON.stringify({ target: "hour" }, null, 2),
+      responseExample: JSON.stringify({ success: true, message: "Bloco inserido para fechar a hora cheia." }, null, 2),
+      curlExample: `curl -X POST "${originUrl}/api/schedules/fill-to-hour" -H "Content-Type: application/json" -d '{"target":"hour"}'`
+    },
+    {
+      method: "GET",
+      path: "/api/analytics/playout",
+      category: "Ibope & Audiência",
+      description: "Relatório consolidado de exibição (programas e comerciais) cruzado com audiência. Aceita filtros period (today/7d/30d), type (all/program/commercial) e format=csv.",
+      queryParams: ["period=7d", "type=all", "format=json ou csv"],
+      responseExample: JSON.stringify({ summary: { totalItems: 42, programsCount: 12, commercialsCount: 30 }, entries: [] }, null, 2),
+      curlExample: `curl -X GET "${originUrl}/api/analytics/playout?period=7d"`
+    },
+    {
       method: "POST",
       path: "/api/schedule/reorder",
       category: "Grade & Programação",

@@ -3596,4 +3596,9 @@ export class BroadcastEngine {
       res.json({ success: true, liveAlertText: "" });
     });
   }
+
+  public getAudienceSnapshot(minutes = 60) {
+    const safeMinutes = Math.max(5, Math.min(180, Math.round(Number(minutes) || 60)));
+    return this.audienceTracker.getSnapshot(safeMinutes, this.getAudienceContext());
+  }
 }

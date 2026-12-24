@@ -4,8 +4,31 @@
  */
 
 import React, { useEffect, useMemo, useState } from "react";
-import { Activity, RotateCcw, Users, TrendingUp, Clock, HardDrive } from "lucide-react";
+import { Activity, RotateCcw, Users, TrendingUp, Clock, HardDrive, Download } from "lucide-react";
 import type { AudienceMinuteBucket, AudienceSourceKind, AudienceStatsSnapshot } from "../types.js";
+
+interface PlayoutReportEntry {
+  id: string;
+  playedAt: number;
+  title: string;
+  type: "program" | "commercial";
+  category: string;
+  durationSeconds: number;
+  audiencePeak: number | null;
+  audienceAvg: number | null;
+}
+
+interface PlayoutReportResponse {
+  summary: {
+    period: string;
+    totalItems: number;
+    programsCount: number;
+    commercialsCount: number;
+    totalDurationSeconds: number;
+    sessionPeakViewers: number;
+  };
+  entries: PlayoutReportEntry[];
+}
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 MB";
@@ -55,6 +78,9 @@ export default function AudienceStatsPanel() {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [reportPeriod, setReportPeriod] = useState<"today" | "7d" | "30d">("7d");
+  const [reportType, setReportType] = useState<"all" | "program" | "commercial">("all");
+  const [reportData, setReportData] = useState<PlayoutReportResponse | null>(null);
 
   const fetchAudience = async (win = minutes) => {
     try {
@@ -62,6 +88,17 @@ export default function AudienceStatsPanel() {
       if (!res.ok) return;
       const json: AudienceStatsSnapshot = await res.json();
       setData(json);
+    } catch {
+      // ignore transient network errors
+    }
+  };
+
+  const fetchReport = async (period = reportPeriod, type = reportType) => {
+    try {
+      const res = await fetch(`/api/analytics/playout?period=${period}&type=${type}`);
+      if (!res.ok) return;
+      const json: PlayoutReportResponse = await res.json();
+      setReportData(json);
     } catch {
       // ignore transient network errors
     }
@@ -75,6 +112,10 @@ export default function AudienceStatsPanel() {
     }, 3000);
     return () => clearInterval(timer);
   }, [minutes]);
+
+  useEffect(() => {
+    fetchReport(reportPeriod, reportType);
+  }, [reportPeriod, reportType]);
 
   const handleReset = async () => {
     setResetting(true);
@@ -512,6 +553,103 @@ export default function AudienceStatsPanel() {
               </table>
             )}
           </div>
+        </div>
+
+        {/* Consolidated Playout & Commercial As-Run Report */}
+        <div className="bg-[#0D0F12] border border-[#252A33] rounded-lg overflow-hidden">
+          <div className="px-3 py-2.5 border-b border-[#252A33] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-medium text-slate-200">
+                Relatório de Exibição e Audiência
+              </div>
+              {reportData && (
+                <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                  {reportData.summary.programsCount} programas · {reportData.summary.commercialsCount} comerciais · {formatDurationShort(reportData.summary.totalDurationSeconds)} exibidos
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-[#13161B] border border-[#252A33]">
+                {(["today", "7d", "30d"] as const).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setReportPeriod(p)}
+                    className={`px-2 py-1 text-[11px] rounded cursor-pointer transition-colors ${
+                      reportPeriod === p
+                        ? "bg-[#252A33] text-slate-100 font-medium"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {p === "today" ? "Hoje" : p === "7d" ? "7 dias" : "30 dias"}
+                  </button>
+                ))}
+              </div>
+              <select
+                value={reportType}
+                onChange={(e) => setReportType(e.target.value as "all" | "program" | "commercial")}
+                className="bg-[#13161B] border border-[#252A33] rounded-md px-2 py-1 text-[11px] text-slate-200 outline-none"
+              >
+                <option value="all">Todos</option>
+                <option value="program">Programas</option>
+                <option value="commercial">Comerciais</option>
+              </select>
+              <a
+                href={`/api/analytics/playout?period=${reportPeriod}&type=${reportType}&format=csv`}
+                download
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1B1F26] hover:bg-[#252A33] border border-[#252A33] text-[11px] text-slate-200"
+              >
+                <Download className="w-3 h-3" />
+                <span>CSV</span>
+              </a>
+            </div>
+          </div>
+
+          {!reportData || reportData.entries.length === 0 ? (
+            <div className="px-3 py-5 text-xs text-slate-500">
+              Nenhuma exibição registrada para este filtro.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-[11px] text-slate-500 border-b border-[#252A33]">
+                    <th className="px-3 py-1.5 font-medium w-32">Data/Hora</th>
+                    <th className="px-2 py-1.5 font-medium">Título</th>
+                    <th className="px-2 py-1.5 font-medium w-24">Tipo</th>
+                    <th className="px-2 py-1.5 font-medium text-right w-20">Duração</th>
+                    <th className="px-3 py-1.5 font-medium text-right w-24">Pico</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#252A33]">
+                  {reportData.entries.slice(0, 15).map((item) => (
+                    <tr key={item.id} className="text-slate-200">
+                      <td className="px-3 py-1.5 font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
+                        {new Date(item.playedAt).toLocaleString("pt-BR", {
+                          day: "2-digit",
+                          month: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </td>
+                      <td className="px-2 py-1.5 truncate max-w-[260px]" title={item.title}>
+                        {item.title}
+                      </td>
+                      <td className={`px-2 py-1.5 text-[11px] ${item.type === "commercial" ? "text-amber-400" : "text-emerald-400"}`}>
+                        {item.type === "commercial" ? "Comercial" : item.category}
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-mono tabular-nums text-slate-400">
+                        {formatDurationShort(item.durationSeconds)}
+                      </td>
+                      <td className="px-3 py-1.5 text-right font-mono tabular-nums text-slate-300">
+                        {item.audiencePeak !== null ? item.audiencePeak : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
     </section>

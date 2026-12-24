@@ -918,14 +918,17 @@ export class PlayoutDatabase {
 
   // Logs
   public getLogs(): PlayoutLog[] {
-    return this.data.logs;
+    return Array.isArray(this.data.logs) ? [...this.data.logs] : [];
   }
 
   public addLog(log: PlayoutLog) {
+    if (!Array.isArray(this.data.logs)) {
+      this.data.logs = [];
+    }
     this.data.logs.push(log);
-    // Keep max 100 logs
-    if (this.data.logs.length > 100) {
-      this.data.logs.shift();
+    // Rotate safely: keep max 500 entries so database.json stays lightweight
+    if (this.data.logs.length > 500) {
+      this.data.logs = this.data.logs.slice(-500);
     }
     this.save();
   }

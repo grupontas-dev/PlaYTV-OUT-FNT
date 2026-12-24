@@ -51,6 +51,13 @@ export default function SchedulesGrid({ scheduleItems, contents, onRefresh, nowP
   const [intervalMinutes, setIntervalMinutes] = useState<number>(2);
   const [intervalPosition, setIntervalPosition] = useState<"after_current" | "end">("after_current");
   const [intervalNotice, setIntervalNotice] = useState<string | null>(null);
+  const [fillTarget, setFillTarget] = useState<"hour" | "half_hour">("hour");
+  const [fillPreview, setFillPreview] = useState<{
+    targetLabel: string;
+    gapSeconds: number;
+    coveredSeconds: number;
+    assetCount: number;
+  } | null>(null);
 
   const fetchCustomOverlays = async () => {
     try {
@@ -276,6 +283,48 @@ export default function SchedulesGrid({ scheduleItems, contents, onRefresh, nowP
       }
     } catch (e: any) {
       setIntervalNotice("Erro ao agendar: " + e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePreviewFillToHour = async (nextTarget = fillTarget) => {
+    try {
+      setFillTarget(nextTarget);
+      const res = await fetch(`/api/schedules/fill-to-hour/preview?target=${nextTarget}`);
+      if (res.ok) {
+        const data = await res.json();
+        setFillPreview({
+          targetLabel: data.targetLabel,
+          gapSeconds: data.gapSeconds,
+          coveredSeconds: data.coveredSeconds,
+          assetCount: data.assetCount
+        });
+      }
+    } catch {
+      setIntervalNotice("Erro ao calcular preenchimento da hora cheia.");
+    }
+  };
+
+  const handleFillToHour = async () => {
+    try {
+      setLoading(true);
+      setIntervalNotice(null);
+      const res = await fetch("/api/schedules/fill-to-hour", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: fillTarget })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setIntervalNotice(data.message || "Preenchimento inserido na fila.");
+        setFillPreview(null);
+        onRefresh();
+      } else {
+        setIntervalNotice(data.error || "Não foi possível preencher até a hora cheia.");
+      }
+    } catch {
+      setIntervalNotice("Erro ao executar preenchimento.");
     } finally {
       setLoading(false);
     }
@@ -789,6 +838,41 @@ export default function SchedulesGrid({ scheduleItems, contents, onRefresh, nowP
                       {intervalNotice}
                     </span>
                   )}
+                </div>
+
+                <div className="bg-slate-950 p-2 rounded border border-slate-800/60 space-y-2">
+                  <span className="text-[10px] text-slate-300 font-mono font-bold block">
+                    Preencher até hora cheia
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={fillTarget}
+                      onChange={e => handlePreviewFillToHour(e.target.value as "hour" | "half_hour")}
+                      className="flex-1 bg-slate-900 border border-slate-800 rounded px-1.5 py-1 text-[10px] text-slate-200 font-mono"
+                    >
+                      <option value="hour">Hora cheia (:00)</option>
+                      <option value="half_hour">Meia hora (:30)</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handlePreviewFillToHour(fillTarget)}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-200 font-mono cursor-pointer"
+                    >
+                      Calcular
+                    </button>
+                  </div>
+                  {fillPreview && (
+                    <div className="text-[9.5px] font-mono text-slate-400 leading-snug">
+                      Alvo {fillPreview.targetLabel} · Faltam {Math.floor(fillPreview.gapSeconds / 60)}m {fillPreview.gapSeconds % 60}s · {fillPreview.assetCount} vinheta(s)/asset(s)
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleFillToHour()}
+                    className="w-full bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 font-bold py-1.5 px-2 rounded text-[10px] transition duration-150 cursor-pointer"
+                  >
+                    Preencher com Vinhetas
+                  </button>
                 </div>
               </div>
             )}

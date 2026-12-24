@@ -861,6 +861,9 @@ export default function Dashboard({
             <div className="space-y-2 pt-2 border-t border-[#252A33]">
               {[
                 { key: "hls", label: "Sinal único HLS (.m3u8 com overlays)", url: urls.hlsUrl, open: false },
+                { key: "m3u", label: "Playlist IPTV pronta (.m3u)", url: `${window.location.origin}/api/live.m3u`, open: true },
+                { key: "epg_xml", label: "Guia EPG XMLTV (/api/epg)", url: `${window.location.origin}/api/epg`, open: true },
+                { key: "epg_json", label: "Guia EPG JSON (/api/epg.json)", url: `${window.location.origin}/api/epg.json`, open: true },
                 { key: "live", label: "Player ao vivo (/live)", url: urls.livePage, open: true }
               ].map((link) => (
                 <div
