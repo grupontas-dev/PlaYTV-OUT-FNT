@@ -95,6 +95,10 @@ export class BroadcastEngine {
   private lastCleanupAt = Date.now();
   private manualTriggeredOverlayIds = new Map<string, number>();
   private webmDecoderCache = new Map<string, "libvpx-vp9" | "libvpx" | null>();
+  private audioStreamCache = new Map<
+    string,
+    { hasAudio: boolean; preferredIndex: number; durationSeconds: number | null; unknown?: boolean }
+  >();
   private subsCacheDir: string;
   private timelineHistory: Array<{
     startMs: number;
@@ -1345,6 +1349,121 @@ export class BroadcastEngine {
     return decoder;
   }
 
+  private pickPreferredAudioStreamInfo(rawJson: string): {
+    hasAudio: boolean;
+    preferredIndex: number;
+    durationSeconds: number | null;
+  } {
+    try {
+      const parsed = JSON.parse(rawJson || "{}");
+      const streams: any[] = Array.isArray(parsed.streams) ? parsed.streams : [];
+      const durNum = Number(parsed?.format?.duration);
+      const durationSeconds = Number.isFinite(durNum) && durNum > 0 ? durNum : null;
+      if (streams.length === 0) {
+        return { hasAudio: false, preferredIndex: 0, durationSeconds };
+      }
+      const isPortuguese = (s: any): boolean => {
+        const lang = String(s?.tags?.language || "").trim().toLowerCase();
+        const title = String(s?.tags?.title || "").trim().toLowerCase();
+        if (["por", "pt", "pob", "pt-br", "pt_br", "ptb"].includes(lang)) return true;
+        if (/\b(portugu[eê]s|dublado|brasil|brazil|pt[-_\s]?br)\b/.test(title)) return true;
+        return false;
+      };
+      const ptIdx = streams.findIndex((s) => isPortuguese(s));
+      if (ptIdx >= 0) {
+        return { hasAudio: true, preferredIndex: ptIdx, durationSeconds };
+      }
+      const defaultIdx = streams.findIndex((s) => s?.disposition?.default === 1);
+      return { hasAudio: true, preferredIndex: defaultIdx >= 0 ? defaultIdx : 0, durationSeconds };
+    } catch {
+      return { hasAudio: true, preferredIndex: 0, durationSeconds: null };
+    }
+  }
+
+  private setAudioStreamCache(
+    inputPath: string,
+    info: { hasAudio: boolean; preferredIndex: number; durationSeconds: number | null; unknown?: boolean }
+  ) {
+    if (this.audioStreamCache.size >= 120) {
+      const firstKey = this.audioStreamCache.keys().next().value;
+      if (firstKey) this.audioStreamCache.delete(firstKey);
+    }
+    this.audioStreamCache.set(inputPath, info);
+  }
+
+  private probeAudioStreamSelection(
+    inputPath: string,
+    isLocal: boolean
+  ): { hasAudio: boolean; preferredIndex: number; durationSeconds: number | null; unknown?: boolean } {
+    const cached = this.audioStreamCache.get(inputPath);
+    if (cached) return cached;
+
+    try {
+      const args = [
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index:stream_tags=language,title:stream_disposition=default:format=duration",
+        "-of",
+        "json",
+        inputPath,
+      ];
+      const res = spawnSync("ffprobe", args, {
+        encoding: "utf8",
+        timeout: isLocal ? 2500 : 4000,
+      });
+      if (res.status === 0 && res.stdout && res.stdout.trim()) {
+        const info = this.pickPreferredAudioStreamInfo(res.stdout);
+        this.setAudioStreamCache(inputPath, info);
+        return info;
+      }
+    } catch {}
+
+    // If ffprobe failed/timed out (e.g. slow remote URL), do not assume silent or duplicate tracks.
+    const fallback = { hasAudio: true, preferredIndex: 0, durationSeconds: null, unknown: true };
+    if (isLocal) {
+      this.setAudioStreamCache(inputPath, fallback);
+    }
+    return fallback;
+  }
+
+  private warmAudioStreamCache(inputPath: string, isLocal: boolean) {
+    if (!inputPath || this.audioStreamCache.has(inputPath)) return;
+    try {
+      const args = [
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index:stream_tags=language,title:stream_disposition=default:format=duration",
+        "-of",
+        "json",
+        inputPath,
+      ];
+      const proc = spawn("ffprobe", args, { stdio: ["ignore", "pipe", "ignore"] });
+      let out = "";
+      const timer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }, isLocal ? 3000 : 5000);
+      timer.unref?.();
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        if (out.length < 65536) out += chunk.toString("utf8");
+      });
+      proc.on("close", (code) => {
+        clearTimeout(timer);
+        if (code === 0 && out.trim()) {
+          this.setAudioStreamCache(inputPath, this.pickPreferredAudioStreamInfo(out));
+        }
+      });
+      proc.on("error", () => clearTimeout(timer));
+    } catch {}
+  }
+
   private pruneExpiredManualTriggers(nowMs = Date.now()) {
     for (const [id, expiresAt] of this.manualTriggeredOverlayIds.entries()) {
       if (nowMs >= expiresAt) {
@@ -1557,7 +1676,15 @@ export class BroadcastEngine {
           ? this.buildLiveOverlayFilters(height, false, false)
           : [];
 
+    let audioInfo: { hasAudio: boolean; preferredIndex: number; durationSeconds: number | null; unknown?: boolean } = {
+      hasAudio: false,
+      preferredIndex: 0,
+      durationSeconds: null,
+    };
+    let usingSyntheticAudio = false;
     if (source.input) {
+      audioInfo = this.probeAudioStreamSelection(source.input, source.isLocal);
+      usingSyntheticAudio = !audioInfo.hasAudio && !audioInfo.unknown;
       args.push("-re", "-thread_queue_size", "1024", "-fflags", "+genpts+discardcorrupt");
       if (source.seekSeconds > 0) {
         args.push("-ss", String(source.seekSeconds));
@@ -1566,6 +1693,10 @@ export class BroadcastEngine {
         args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
       }
       args.push("-i", source.input);
+      if (usingSyntheticAudio) {
+        // Keep a constant 48kHz stereo audio track even for silent bumpers/clips so the HLS muxer never drops audio
+        args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
+      }
     } else if (usingSlateImage && offlineSlate) {
       args.push(
         "-re",
@@ -1578,7 +1709,7 @@ export class BroadcastEngine {
         "-f",
         "lavfi",
         "-i",
-        "anullsrc=channel_layout=stereo:sample_rate=44100"
+        "anullsrc=channel_layout=stereo:sample_rate=48000"
       );
       if (!useChromiumPipe && burnOverlays.length === 0) {
         args.push("-shortest");
@@ -1593,15 +1724,26 @@ export class BroadcastEngine {
         "-f",
         "lavfi",
         "-i",
-        "anullsrc=channel_layout=stereo:sample_rate=44100"
+        "anullsrc=channel_layout=stereo:sample_rate=48000"
       );
       if (!useChromiumPipe && burnOverlays.length === 0) {
         args.push("-shortest");
       }
     }
 
+    // Always emit at most ONE audio stream with deterministic selection (never duplicate PT-BR + track 0)
+    const audioMapArg = !source.input
+      ? "1:a:0"
+      : usingSyntheticAudio
+        ? "1:a:0"
+        : audioInfo.unknown
+          ? "0:a:0?"
+          : `0:a:${audioInfo.preferredIndex}`;
+
+    const extraInputIdx = source.input ? (usingSyntheticAudio ? 2 : 1) : 2;
+
     if (useChromiumPipe) {
-      const ovInputIdx = source.input ? 1 : 2;
+      const ovInputIdx = extraInputIdx;
       const pipeFps = this.overlayCompositor.getTargetFps();
       args.push(
         "-thread_queue_size",
@@ -1646,14 +1788,9 @@ export class BroadcastEngine {
       );
 
       args.push("-filter_complex", filterParts.join(";"));
-      args.push("-map", "[vout]");
-      if (source.input) {
-        args.push("-map", "0:a:m:language:por?", "-map", "0:a:0?");
-      } else {
-        args.push("-map", "1:a:0");
-      }
+      args.push("-map", "[vout]", "-map", audioMapArg);
     } else {
-      const overlayStartInputIdx = source.input ? 1 : 2;
+      const overlayStartInputIdx = extraInputIdx;
       for (const ov of burnOverlays) {
         const isStaticImage = [".png", ".jpg", ".jpeg", ".webp"].includes(ov.ext);
         const isGif = ov.ext === ".gif";
@@ -1713,19 +1850,14 @@ export class BroadcastEngine {
         const drawPrefix = drawtextFilters.length > 0 ? `${drawtextFilters.join(",")}` : "null";
         filterParts.push(`[${currentLabel}]${drawPrefix}${encoderSpec.postFilterSuffix}[vout]`);
         args.push("-filter_complex", filterParts.join(";"));
-        args.push("-map", "[vout]");
-        if (source.input) {
-          args.push("-map", "0:a:m:language:por?", "-map", "0:a:0?");
-        } else {
-          args.push("-map", "1:a:0");
-        }
+        args.push("-map", "[vout]", "-map", audioMapArg);
       } else {
         if (source.input && bitmapSubIdx !== null) {
           const postDraw = drawtextFilters.length > 0 ? `,${drawtextFilters.join(",")}` : "";
           const fc = `[0:v]${aspectChain}[vnorm];[vnorm][0:s:${bitmapSubIdx}]overlay=(W-w)/2:H-h:shortest=0${postDraw}${encoderSpec.postFilterSuffix}[vout]`;
-          args.push("-filter_complex", fc, "-map", "[vout]", "-map", "0:a:m:language:por?", "-map", "0:a:0?");
+          args.push("-filter_complex", fc, "-map", "[vout]", "-map", audioMapArg);
         } else if (source.input) {
-          args.push("-map", "0:v:0", "-map", "0:a:m:language:por?", "-map", "0:a:0?");
+          args.push("-map", "0:v:0", "-map", audioMapArg);
           const vfChain = [
             ...aspectChainParts,
             textSubFilter,
@@ -1748,19 +1880,29 @@ export class BroadcastEngine {
       }
     }
 
+    if (usingSyntheticAudio) {
+      const remainingDur =
+        audioInfo.durationSeconds !== null ? audioInfo.durationSeconds - Math.max(0, source.seekSeconds) : null;
+      if (remainingDur !== null && remainingDur > 0.25) {
+        args.push("-t", remainingDur.toFixed(3));
+      } else if (!useChromiumPipe && burnOverlays.length === 0) {
+        args.push("-shortest");
+      }
+    }
+
     const audioKbps = isSlate ? "128k" : `${this.broadcastState.audioKbps}k`;
 
     args.push(
       "-vsync",
       "cfr",
       ...encoderSpec.encodeArgs,
-      ...(source.input ? ["-af", "aresample=async=1000:first_pts=0"] : []),
+      ...(source.input && !usingSyntheticAudio ? ["-af", "aresample=async=1000:first_pts=0"] : []),
       "-c:a",
       "aac",
       "-b:a",
       audioKbps,
       "-ar",
-      "44100",
+      "48000",
       "-ac",
       "2",
       "-muxdelay",
@@ -2155,13 +2297,17 @@ export class BroadcastEngine {
       "-fflags",
       "+genpts+discardcorrupt",
       "-probesize",
-      "262144",
+      "2000000",
       "-analyzeduration",
-      "600000",
+      "2000000",
       "-f",
       "mpegts",
       "-i",
       "pipe:0",
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
       "-c",
       "copy",
       "-f",
@@ -2282,8 +2428,9 @@ export class BroadcastEngine {
       if (first) this.warmedSourceKeys.delete(first);
     }
 
-    // Warm embedded/sidecar subtitle detection ahead of playback transition
+    // Warm embedded/sidecar subtitle and audio stream detection ahead of playback transition
     void inspectMediaSubtitlesAsync(source.input, source.isLocal);
+    this.warmAudioStreamCache(source.input, source.isLocal);
 
     if (source.isLocal) {
       try {

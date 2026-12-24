@@ -38,6 +38,7 @@ import {
 import { PlayoutConfig } from "../types.js";
 import TmdbImporterModal from "./TmdbImporterModal.js";
 import VideoBreaksEditor from "./VideoBreaksEditor.js";
+import BatchBreakDetectorModal from "./BatchBreakDetectorModal.js";
 
 interface FileExplorerProps {
   onRefresh?: () => void;
@@ -211,6 +212,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
   const [addingManualLink, setAddingManualLink] = useState<boolean>(false);
 
   const [showTmdbModal, setShowTmdbModal] = useState<boolean>(false);
+  const [showBatchBreaksModal, setShowBatchBreaksModal] = useState<boolean>(false);
 
   const [actionLoading, setActionLoading] = useState<boolean>(false);
   const [uploadingFile, setUploadingFile] = useState<boolean>(false);
@@ -1313,6 +1315,15 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
             <span>{uploadingFile ? "Enviando..." : "Upload Vídeo"}</span>
             <input type="file" accept="video/*" className="hidden" onChange={handleFileUpload} disabled={uploadingFile} />
           </label>
+
+          <button
+            type="button"
+            onClick={() => setShowBatchBreaksModal(true)}
+            className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <Scissors className="w-4 h-4 text-amber-400" />
+            <span>Detectar Intervalos</span>
+          </button>
 
           <button
             type="button"
@@ -2519,6 +2530,17 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
           targetFolder={currentPath}
           onClose={() => setShowTmdbModal(false)}
           onRefresh={() => {
+            if (onRefresh) onRefresh();
+            browseFolder(currentPath);
+          }}
+        />
+      )}
+
+      {/* BATCH BREAK DETECTOR MODAL */}
+      {showBatchBreaksModal && (
+        <BatchBreakDetectorModal
+          onClose={() => setShowBatchBreaksModal(false)}
+          onUpdated={() => {
             if (onRefresh) onRefresh();
             browseFolder(currentPath);
           }}

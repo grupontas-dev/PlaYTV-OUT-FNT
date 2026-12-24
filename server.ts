@@ -103,6 +103,7 @@ async function startServer() {
       req.method !== "GET" &&
       req.method !== "HEAD" &&
       (p.startsWith("/api/controls/") ||
+        p.startsWith("/api/breaks/batch/") ||
         p === "/api/schedules/clear" ||
         p === "/api/schedules/fill-to-hour" ||
         p === "/api/tmdb/sync-ratings");
@@ -5599,6 +5600,284 @@ Retorne sua resposta estritamente no seguinte formato JSON.
     }
     return rawUrl;
   };
+
+  // --- IN-PANEL SEQUENTIAL BATCH BREAK DETECTOR QUEUE ---
+  interface BatchBreakItemState {
+    key: string;
+    kind: "content" | "episode";
+    mediaKind: "movie" | "series";
+    contentId?: string;
+    seriesId?: string;
+    episodeId?: string;
+    url: string;
+    title: string;
+    status: "pending" | "processing" | "saved" | "suggested" | "empty" | "error" | "skipped";
+    highBreaks: number[];
+    mediumCandidates: Array<{ time: number; confidence: "high" | "medium"; score: number; reason: string }>;
+    suggestionsApplied?: boolean;
+    error?: string;
+    durationSeconds?: number;
+    analyzedAt?: number;
+  }
+
+  let batchBreakAbort: AbortController | null = null;
+  let batchBreakState: {
+    running: boolean;
+    cancelled: boolean;
+    scope: string;
+    skipExisting: boolean;
+    total: number;
+    processed: number;
+    savedCount: number;
+    suggestedCount: number;
+    emptyCount: number;
+    errorCount: number;
+    currentTitle: string | null;
+    startedAt: number | null;
+    finishedAt: number | null;
+    items: BatchBreakItemState[];
+  } = {
+    running: false,
+    cancelled: false,
+    scope: "only_missing",
+    skipExisting: true,
+    total: 0,
+    processed: 0,
+    savedCount: 0,
+    suggestedCount: 0,
+    emptyCount: 0,
+    errorCount: 0,
+    currentTitle: null,
+    startedAt: null,
+    finishedAt: null,
+    items: [],
+  };
+
+  function getPublicBatchStatus() {
+    return {
+      ...batchBreakState,
+      items: batchBreakState.items.map(({ url: _u, ...rest }) => rest),
+    };
+  }
+
+  function applyBreaksToBatchItem(item: BatchBreakItemState, extraBreaks: number[]): boolean {
+    const merged = Array.from(new Set([...(item.highBreaks || []), ...extraBreaks]))
+      .map((n) => Math.round(n))
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b);
+
+    if (item.kind === "content" && item.contentId) {
+      const existing = db.getContents().find((c) => c.id === item.contentId);
+      if (!existing) return false;
+      db.updateContent({ ...existing, breaks: merged });
+      return true;
+    }
+
+    if (item.kind === "episode" && item.seriesId && item.episodeId) {
+      const series = db.getSeries().find((s) => s.id === item.seriesId);
+      if (!series) return false;
+      const idx = series.episodes.findIndex((e) => e.id === item.episodeId);
+      if (idx === -1) return false;
+      const updatedEps = [...series.episodes];
+      updatedEps[idx] = { ...updatedEps[idx], breaks: merged };
+      db.updateSeries({ ...series, episodes: updatedEps });
+      return true;
+    }
+    return false;
+  }
+
+  app.get("/api/breaks/batch/status", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json(getPublicBatchStatus());
+  });
+
+  app.post("/api/breaks/batch/cancel", (_req, res) => {
+    if (batchBreakState.running) {
+      batchBreakState.cancelled = true;
+      batchBreakAbort?.abort();
+    }
+    res.json({ success: true, status: getPublicBatchStatus() });
+  });
+
+  app.post("/api/breaks/batch/apply/:key", (req, res) => {
+    const key = String(req.params.key || "");
+    const item = batchBreakState.items.find((i) => i.key === key);
+    if (!item) {
+      res.status(404).json({ error: "Item da fila não encontrado." });
+      return;
+    }
+    if (item.mediumCandidates.length === 0) {
+      res.status(400).json({ error: "Este item não possui sugestões pendentes." });
+      return;
+    }
+    const ok = applyBreaksToBatchItem(item, item.mediumCandidates.map((c) => c.time));
+    if (!ok) {
+      res.status(404).json({ error: "Arquivo não encontrado no banco para salvar os intervalos." });
+      return;
+    }
+    item.suggestionsApplied = true;
+    res.json({ success: true, status: getPublicBatchStatus() });
+  });
+
+  app.post("/api/breaks/batch/apply-all", (_req, res) => {
+    let appliedCount = 0;
+    for (const item of batchBreakState.items) {
+      if (item.mediumCandidates.length > 0 && !item.suggestionsApplied) {
+        if (applyBreaksToBatchItem(item, item.mediumCandidates.map((c) => c.time))) {
+          item.suggestionsApplied = true;
+          appliedCount++;
+        }
+      }
+    }
+    res.json({ success: true, appliedCount, status: getPublicBatchStatus() });
+  });
+
+  app.post("/api/breaks/batch/start", (req, res) => {
+    if (batchBreakState.running) {
+      res.status(409).json({ error: "Já existe uma fila de análise em andamento.", status: getPublicBatchStatus() });
+      return;
+    }
+
+    const scopeRaw = String(req.body?.scope || "only_missing");
+    const scope = ["only_missing", "movies", "series", "all"].includes(scopeRaw) ? scopeRaw : "only_missing";
+    const skipExisting = req.body?.skipExisting !== false;
+
+    const queue: BatchBreakItemState[] = [];
+
+    if (scope === "only_missing" || scope === "movies" || scope === "all") {
+      for (const c of db.getContents()) {
+        if (!c.url) continue;
+        const isMovie = c.type === ContentCategory.FILME;
+        const isSeriesType = c.type === ContentCategory.SERIE || c.type === ContentCategory.ANIME;
+        if (scope === "movies" && !isMovie) continue;
+        if (scope === "only_missing" && !isMovie && !isSeriesType) continue;
+        if ((scope === "only_missing" || skipExisting) && Array.isArray(c.breaks) && c.breaks.length > 0) {
+          continue;
+        }
+        queue.push({
+          key: `content:${c.id}`,
+          kind: "content",
+          mediaKind: isMovie ? "movie" : "series",
+          contentId: c.id,
+          url: c.url,
+          title: c.title,
+          status: "pending",
+          highBreaks: [],
+          mediumCandidates: [],
+        });
+      }
+    }
+
+    if (scope === "only_missing" || scope === "series" || scope === "all") {
+      for (const sr of db.getSeries()) {
+        for (const ep of sr.episodes || []) {
+          if (!ep.url) continue;
+          if ((scope === "only_missing" || skipExisting) && Array.isArray(ep.breaks) && ep.breaks.length > 0) {
+            continue;
+          }
+          queue.push({
+            key: `ep:${sr.id}:${ep.id}`,
+            kind: "episode",
+            mediaKind: "series",
+            seriesId: sr.id,
+            episodeId: ep.id,
+            url: ep.url,
+            title: `${sr.title} — ${ep.episodeTag ? `${ep.episodeTag} ` : ""}${ep.episodeTitle || ep.title}`,
+            status: "pending",
+            highBreaks: [],
+            mediumCandidates: [],
+          });
+        }
+      }
+    }
+
+    if (queue.length === 0) {
+      res.status(400).json({ error: "Nenhum filme ou episódio elegível para análise neste filtro." });
+      return;
+    }
+
+    batchBreakAbort = new AbortController();
+    batchBreakState = {
+      running: true,
+      cancelled: false,
+      scope,
+      skipExisting,
+      total: queue.length,
+      processed: 0,
+      savedCount: 0,
+      suggestedCount: 0,
+      emptyCount: 0,
+      errorCount: 0,
+      currentTitle: queue[0].title,
+      startedAt: Date.now(),
+      finishedAt: null,
+      items: queue,
+    };
+
+    const runQueue = async () => {
+      try {
+        for (const item of batchBreakState.items) {
+          if (batchBreakState.cancelled) break;
+          item.status = "processing";
+          batchBreakState.currentTitle = item.title;
+
+          try {
+            const targetPath = resolveMediaPath(item.url);
+            const detection = await runFfmpegDetection(targetPath, {
+              mediaKind: item.mediaKind,
+              timeoutMs: 120_000,
+              signal: batchBreakAbort?.signal,
+            });
+
+            if (batchBreakState.cancelled) break;
+
+            const highBreaks = detection.highConfidenceBreaks || [];
+            const mediumCandidates = (detection.breakCandidates || []).filter((c) => c.confidence === "medium");
+            item.highBreaks = highBreaks;
+            item.mediumCandidates = mediumCandidates;
+            item.durationSeconds = Math.round(detection.duration || 0);
+            item.analyzedAt = Date.now();
+
+            if (highBreaks.length > 0) {
+              applyBreaksToBatchItem(item, []);
+              item.status = "saved";
+              batchBreakState.savedCount++;
+            } else if (mediumCandidates.length > 0) {
+              item.status = "suggested";
+              batchBreakState.suggestedCount++;
+            } else {
+              item.status = "empty";
+              batchBreakState.emptyCount++;
+            }
+          } catch (err: any) {
+            if (!batchBreakState.cancelled) {
+              item.status = "error";
+              item.error = String(err?.message || "Falha ao analisar arquivo").slice(0, 140);
+              batchBreakState.errorCount++;
+            }
+          }
+
+          batchBreakState.processed++;
+          // Short breather between files to keep live FFmpeg broadcast smooth
+          if (!batchBreakState.cancelled && batchBreakState.processed < batchBreakState.total) {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+          }
+        }
+      } finally {
+        batchBreakState.running = false;
+        batchBreakState.currentTitle = null;
+        batchBreakState.finishedAt = Date.now();
+        batchBreakAbort = null;
+      }
+    };
+
+    void runQueue();
+    res.status(202).json({
+      success: true,
+      message: `Fila iniciada com ${queue.length} arquivo(s) (1 por vez).`,
+      status: getPublicBatchStatus(),
+    });
+  });
 
   // Generic Media Structure Detection endpoint using restructured FFmpeg engine
   app.post("/api/media/detect-structure", async (req, res) => {

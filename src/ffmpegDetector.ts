@@ -5,10 +5,20 @@
 
 import { spawn } from "child_process";
 
+export interface ScoredBreakCandidate {
+  time: number; // timestamp in seconds
+  confidence: "high" | "medium";
+  score: number; // 0-100
+  reason: string;
+}
+
 export interface FfmpegDetectionResult {
   success: boolean;
   duration: number; // in seconds
   breaks: number[]; // timestamps in seconds for ad breaks
+  breakCandidates?: ScoredBreakCandidate[];
+  highConfidenceBreaks?: number[];
+  mediumConfidenceBreaks?: number[];
   intro: {
     start?: number;
     end?: number;
@@ -32,12 +42,14 @@ export interface FfmpegDetectionResult {
 
 export interface FfmpegDetectOptions {
   mode?: "full" | "breaks" | "intro" | "outro";
+  mediaKind?: "movie" | "series";
   minBreakDistanceSeconds?: number;
   blackDurationMin?: number; // default 0.08
   blackPixelTh?: number;     // default 0.10
   silenceDb?: number;        // default -35
   silenceDuration?: number;  // default 0.20
   timeoutMs?: number;        // default 180000 (3 min)
+  signal?: AbortSignal;
 }
 
 /**
@@ -107,12 +119,14 @@ export async function runFfmpegDetection(
   options: FfmpegDetectOptions = {}
 ): Promise<FfmpegDetectionResult> {
   const {
-    minBreakDistanceSeconds = 180, // minimum 3 min between commercial breaks
+    mediaKind,
+    minBreakDistanceSeconds,
     blackDurationMin = 0.08,
     blackPixelTh = 0.10,
     silenceDb = -35,
     silenceDuration = 0.20,
-    timeoutMs = 180000
+    timeoutMs = 180000,
+    signal
   } = options;
 
   const logs: string[] = [];
@@ -226,6 +240,21 @@ export async function runFfmpegDetection(
       const proc = spawn("ffmpeg", args);
       let stderrAccumulator = "";
 
+      const abortHandler = () => {
+        try {
+          proc.kill("SIGKILL");
+        } catch (_) {}
+        logs.push("[FFmpeg Filter] Scan cancelado pelo operador.");
+        resolve();
+      };
+      if (signal) {
+        if (signal.aborted) {
+          abortHandler();
+          return;
+        }
+        signal.addEventListener("abort", abortHandler, { once: true });
+      }
+
       const timer = setTimeout(() => {
         try {
           proc.kill("SIGKILL");
@@ -291,11 +320,13 @@ export async function runFfmpegDetection(
 
       proc.on("close", () => {
         clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", abortHandler);
         resolve();
       });
 
       proc.on("error", (err) => {
         clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", abortHandler);
         logs.push(`[FFmpeg Filter Error] ${err.message}`);
         resolve();
       });
@@ -313,51 +344,82 @@ export async function runFfmpegDetection(
 
   const videoDuration = probe.duration || (blackIntervals.length > 0 ? blackIntervals[blackIntervals.length - 1].end : 0);
 
-  // 4. Correlate Black Frames + Silence for Commercial Breaks
-  const candidateBreaks: number[] = [];
+  // 4. Hybrid Break Scoring (Chapters + Black Frames + Silence) with Movie vs. Series pacing
+  const isMovie = mediaKind ? mediaKind === "movie" : videoDuration >= 3300;
+  const effectiveMinGap =
+    minBreakDistanceSeconds !== undefined && minBreakDistanceSeconds > 0
+      ? minBreakDistanceSeconds
+      : isMovie
+        ? 720 // 12 min spacing for movies
+        : 300; // 5 min spacing for series
 
+  const safeStartSec = isMovie
+    ? Math.max(180, videoDuration * 0.08)
+    : Math.max(90, introEnd !== undefined ? introEnd + 20 : 90);
+  const safeEndSec = isMovie
+    ? Math.max(safeStartSec + 60, videoDuration - Math.max(180, videoDuration * 0.08))
+    : Math.max(
+        safeStartSec + 60,
+        outroStart !== undefined ? outroStart - 15 : videoDuration - 90
+      );
+
+  const rawScored: ScoredBreakCandidate[] = [];
+
+  // Chapter break markers (boosted to high when confirmed by black fade or silence)
+  for (const cb of chapterBreaks) {
+    if (cb < safeStartSec || (videoDuration > 240 && cb > safeEndSec)) continue;
+    const nearBlack = blackIntervals.some((b) => Math.abs(b.start - cb) <= 3.5);
+    const nearSilence = silenceIntervals.some((s) => Math.abs(s.start - cb) <= 3.5 || (cb >= s.start - 1 && cb <= s.end + 1));
+    if (nearBlack && nearSilence) {
+      rawScored.push({ time: cb, confidence: "high", score: 98, reason: "Capítulo + tela preta + silêncio" });
+    } else if (nearBlack || nearSilence) {
+      rawScored.push({
+        time: cb,
+        confidence: "high",
+        score: 90,
+        reason: nearBlack ? "Capítulo + tela preta" : "Capítulo + silêncio"
+      });
+    } else {
+      rawScored.push({ time: cb, confidence: "medium", score: 65, reason: "Marcador de capítulo" });
+    }
+  }
+
+  // Black frame fades correlated with audio silence
   for (const blk of blackIntervals) {
-    // Avoid breaks in the initial teaser (first 90s) and final credits (last 90s)
-    if (blk.start < 90 || (videoDuration > 180 && blk.start > (videoDuration - 90))) {
+    if (blk.start < safeStartSec || (videoDuration > 240 && blk.start > safeEndSec)) {
       continue;
     }
-
-    // Check if there is audio silence nearby (within 2 seconds)
     const hasSilence = silenceIntervals.some(
-      sil => Math.abs(sil.start - blk.start) < 2.0 || (blk.start >= sil.start && blk.start <= sil.end)
+      (sil) => Math.abs(sil.start - blk.start) <= 2.0 || (blk.start >= sil.start - 0.5 && blk.start <= sil.end + 0.5)
     );
-
-    if (hasSilence || blk.duration >= 0.25) {
-      candidateBreaks.push(Math.round(blk.start));
+    const t = Math.round(blk.start);
+    if (hasSilence && blk.duration >= 0.25) {
+      rawScored.push({ time: t, confidence: "high", score: 92, reason: "Tela preta + silêncio" });
+    } else if (hasSilence && blk.duration >= 0.12) {
+      rawScored.push({ time: t, confidence: "high", score: 82, reason: "Fade curto + silêncio" });
+    } else if (!hasSilence && blk.duration >= 0.45) {
+      rawScored.push({ time: t, confidence: "medium", score: 55, reason: "Tela preta longa" });
     }
   }
 
-  // Also include chapter breaks if found
-  for (const cb of chapterBreaks) {
-    candidateBreaks.push(cb);
-  }
-
-  // Sort and remove duplicates
-  candidateBreaks.sort((a, b) => a - b);
-  const uniqueCandidateBreaks = Array.from(new Set(candidateBreaks));
-
-  // Filter breaks with minimum spacing distance (e.g. at least 180s / 3 min apart)
-  const finalBreaks: number[] = [];
-  for (const b of uniqueCandidateBreaks) {
-    if (finalBreaks.length === 0) {
-      finalBreaks.push(b);
-    } else {
-      const prev = finalBreaks[finalBreaks.length - 1];
-      if (b - prev >= minBreakDistanceSeconds) {
-        finalBreaks.push(b);
-      }
+  // Sort by timestamp and cluster within effectiveMinGap keeping the highest-scoring candidate per window
+  rawScored.sort((a, b) => a.time - b.time);
+  const clustered: ScoredBreakCandidate[] = [];
+  for (const cand of rawScored) {
+    const last = clustered[clustered.length - 1];
+    if (!last || cand.time - last.time >= effectiveMinGap) {
+      clustered.push(cand);
+    } else if (cand.score > last.score) {
+      clustered[clustered.length - 1] = cand;
     }
   }
+
+  const highConfidenceBreaks = clustered.filter((c) => c.confidence === "high").map((c) => c.time);
+  const mediumConfidenceBreaks = clustered.filter((c) => c.confidence === "medium").map((c) => c.time);
+  const finalBreaks = highConfidenceBreaks.length > 0 ? highConfidenceBreaks : clustered.map((c) => c.time);
 
   // 5. Detect Series Intro / Vinheta de Abertura (if not found in chapters)
   if (introConfidence !== "high") {
-    // Look in the first 0..420 seconds (first 7 minutes)
-    // Typical series has Cold Open / Teaser (30s to 3m), followed by a 30s-90s Intro
     const introWindowBlacks = blackIntervals.filter(b => b.start >= 20 && b.start <= 360);
     
     if (introWindowBlacks.length >= 2) {
@@ -379,7 +441,7 @@ export async function runFfmpegDetection(
     if (introConfidence === "none" && introWindowBlacks.length === 1) {
       const b = introWindowBlacks[0];
       introStart = Math.round(b.end || b.start);
-      introEnd = introStart + 60; // 60s standard default
+      introEnd = introStart + 60;
       introConfidence = "medium";
       introMethod = `Ponto de transição do cold open detectado em ${introStart}s`;
     }
@@ -408,10 +470,17 @@ export async function runFfmpegDetection(
     }
   }
 
+  logs.push(
+    `[FFmpeg Hybrid] ${isMovie ? "Filme" : "Série"} · ${highConfidenceBreaks.length} corte(s) de alta confiança · ${mediumConfidenceBreaks.length} sugestão(ões) de média confiança.`
+  );
+
   return {
     success: true,
     duration: videoDuration,
     breaks: finalBreaks,
+    breakCandidates: clustered,
+    highConfidenceBreaks,
+    mediumConfidenceBreaks,
     intro: {
       start: introStart,
       end: introEnd,
