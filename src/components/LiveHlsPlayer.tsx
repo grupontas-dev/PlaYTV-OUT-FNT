@@ -59,6 +59,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const hlsRef = useRef<Hls | null>(null);
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastStallRecoveryRef = useRef<number>(0);
 
     const [localMuted, setLocalMuted] = useState(muted);
     const [ccAvailable, setCcAvailable] = useState(false);
@@ -209,14 +210,15 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           lowLatencyMode: false,
           startPosition: -1,
           liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 10,
-          maxBufferLength: 40,
-          maxBufferHole: 2.0,
+          liveMaxLatencyDurationCount: 8,
+          maxBufferLength: 18,
+          maxMaxBufferLength: 30,
+          maxBufferHole: 2.5,
           maxFragLookUpTolerance: 0.25,
-          nudgeOffset: 0.2,
-          nudgeMaxRetry: 10,
+          nudgeOffset: 0.3,
+          nudgeMaxRetry: 12,
           highBufferWatchdogPeriod: 2,
-          backBufferLength: 24,
+          backBufferLength: 16,
           manifestLoadingMaxRetry: 10,
           manifestLoadingRetryDelay: 600,
           levelLoadingMaxRetry: 10,
@@ -271,7 +273,31 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
         });
 
         hls.on(Hls.Events.ERROR, (_, data) => {
-          if (!data.fatal) return;
+          if (!data.fatal) {
+            if (
+              data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
+              data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL
+            ) {
+              const now = Date.now();
+              if (now - lastStallRecoveryRef.current > 4000) {
+                lastStallRecoveryRef.current = now;
+                if (
+                  typeof hls.liveSyncPosition === "number" &&
+                  hls.liveSyncPosition > 0 &&
+                  Math.abs(hls.liveSyncPosition - video.currentTime) > 5
+                ) {
+                  video.currentTime = hls.liveSyncPosition;
+                } else if (video.buffered.length > 0) {
+                  const bufEnd = video.buffered.end(video.buffered.length - 1);
+                  if (bufEnd > video.currentTime + 0.4) {
+                    video.currentTime = Math.min(bufEnd - 0.1, video.currentTime + 0.35);
+                  }
+                }
+                video.play().catch(() => {});
+              }
+            }
+            return;
+          }
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             setPlayerState("restarting");
             if (retryTimerRef.current) clearTimeout(retryTimerRef.current);

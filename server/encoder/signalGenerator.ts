@@ -57,6 +57,8 @@ const BYTES_PER_SAMPLE_FRAME = CHANNELS * 2; // s16le stereo = 4 bytes
 export class RawFrameQueue {
   private videoFrames: Buffer[] = [];
   private videoRemainder: Buffer = Buffer.alloc(0);
+  private lastVideoFrame: Buffer | null = null;
+  private underrunTicks = 0;
   private audioChunks: Buffer[] = [];
   private audioBytes = 0;
   private readonly frameBytes: number;
@@ -79,8 +81,8 @@ export class RawFrameQueue {
     onFirstFrame?: () => void;
   }) {
     this.frameBytes = options.frameBytes;
-    this.maxFrames = Math.max(2, Math.min(8, options.maxFrames ?? 4));
-    this.maxAudioBytes = Math.max(32 * 1024, options.maxAudioBytes ?? 384 * 1024);
+    this.maxFrames = Math.max(2, Math.min(24, options.maxFrames ?? 12));
+    this.maxAudioBytes = Math.max(32 * 1024, options.maxAudioBytes ?? 768 * 1024);
     this.onPauseVideo = options.onPauseVideo;
     this.onResumeVideo = options.onResumeVideo;
     this.onFirstFrame = options.onFirstFrame;
@@ -137,11 +139,35 @@ export class RawFrameQueue {
 
   public popVideoFrame(): Buffer | null {
     const frame = this.videoFrames.shift() || null;
-    if (this.videoPaused && this.videoFrames.length <= Math.max(1, this.maxFrames - 2)) {
+    if (frame) {
+      this.lastVideoFrame = frame;
+      this.underrunTicks = 0;
+    }
+    if (this.videoPaused && this.videoFrames.length <= Math.max(1, Math.floor(this.maxFrames * 0.6))) {
       this.videoPaused = false;
       this.onResumeVideo?.();
     }
     return frame;
+  }
+
+  /**
+   * Pops the next decoded frame, or holds the previous decoded frame across short decoder
+   * micro-jitter (up to maxHoldTicks) so minor queue underruns NEVER flicker to Fora do Ar.
+   */
+  public popVideoFrameOrHold(maxHoldTicks = 0): { frame: Buffer; held: boolean } | null {
+    const frame = this.popVideoFrame();
+    if (frame) {
+      return { frame, held: false };
+    }
+    if (this.videoPaused) {
+      this.videoPaused = false;
+      this.onResumeVideo?.();
+    }
+    if (this.hadFrame && this.lastVideoFrame && !this.closed && this.underrunTicks < maxHoldTicks) {
+      this.underrunTicks += 1;
+      return { frame: this.lastVideoFrame, held: true };
+    }
+    return null;
   }
 
   public popAudioBytes(byteCount: number, silentFallback: Buffer): Buffer {
@@ -210,6 +236,8 @@ export class RawFrameQueue {
   public clear(): void {
     this.videoFrames.length = 0;
     this.videoRemainder = Buffer.alloc(0);
+    this.lastVideoFrame = null;
+    this.underrunTicks = 0;
     this.audioChunks.length = 0;
     this.audioBytes = 0;
     if (this.videoPaused) {
@@ -326,20 +354,24 @@ function buildBlankTransparentPng(width: number, height: number): Buffer {
   return FALLBACK_1X1_PNG;
 }
 
-function isPngMatchingSize(buf: Buffer, expectedW: number, expectedH: number): boolean {
+function isValidPngBuffer(buf: Buffer): boolean {
   if (!buf || buf.length < 24) return false;
   // PNG signature: 89 50 4E 47 0D 0A 1A 0A
   if (
     buf[0] !== 0x89 ||
     buf[1] !== 0x50 ||
     buf[2] !== 0x4e ||
-    buf[3] !== 0x47
+    buf[3] !== 0x47 ||
+    buf[4] !== 0x0d ||
+    buf[5] !== 0x0a ||
+    buf[6] !== 0x1a ||
+    buf[7] !== 0x0a
   ) {
     return false;
   }
   const w = buf.readUInt32BE(16);
   const h = buf.readUInt32BE(20);
-  return w === expectedW && h === expectedH;
+  return w >= 16 && h >= 16;
 }
 
 export interface MasterEncoderStartOptions {
@@ -465,7 +497,7 @@ export class MasterSignalGenerator {
     if (!this.overlayFrameProvider) return fallback;
     try {
       const candidate = this.overlayFrameProvider();
-      if (isPngMatchingSize(candidate, this.overlayInputWidth, this.overlayInputHeight)) {
+      if (isValidPngBuffer(candidate)) {
         return candidate;
       }
     } catch {
@@ -498,7 +530,7 @@ export class MasterSignalGenerator {
 
     // Derive lockstep overlay pipe framerate so CPU libx264 sustains full 1080p60fps without stalling
     const isCpuFullHd60 = opts.codecName === "libx264" && opts.width >= 1920 && opts.fps >= 50;
-    const targetOverlayFps = isCpuFullHd60 ? 15 : Math.max(2, Math.min(30, opts.fps));
+    const targetOverlayFps = isCpuFullHd60 ? 10 : Math.max(2, Math.min(30, opts.fps));
     this.overlayEveryNTicks = Math.max(1, Math.round(opts.fps / targetOverlayFps));
     const overlayPipeFps = Math.max(1, Math.round(opts.fps / this.overlayEveryNTicks));
     this.overlayTickCounter = 0;
@@ -575,7 +607,7 @@ export class MasterSignalGenerator {
       if (vf) args.push("-vf", vf);
     }
 
-    // Single continuous HLS output: strictly NO discont_start, ZERO #EXT-X-DISCONTINUITY
+    // Single continuous HLS output with 1s segments and zero buffering latency
     args.push(
       "-vsync",
       "cfr",
@@ -588,16 +620,20 @@ export class MasterSignalGenerator {
       String(SAMPLE_RATE),
       "-ac",
       String(CHANNELS),
+      "-flush_packets",
+      "1",
+      "-avioflags",
+      "direct",
       "-f",
       "hls",
       "-hls_time",
-      String(segTime),
+      "1",
       "-hls_list_size",
-      String(opts.hlsListSize),
-      "-hls_delete_threshold",
       "4",
+      "-hls_delete_threshold",
+      "3",
       "-hls_flags",
-      "delete_segments+independent_segments+program_date_time+omit_endlist",
+      "delete_segments+independent_segments+program_date_time+omit_endlist+split_by_time",
       "-hls_segment_filename",
       opts.hlsSegmentPattern,
       opts.hlsPlaylistPath
@@ -744,7 +780,7 @@ export class MasterSignalGenerator {
       if (!this.masterProc || !this.masterVideoIn || this.masterVideoIn.destroyed) return;
 
       const now = performance.now();
-      const maxVideoBackpressure = this.frameBytes * 3; // ~9MB at 1080p60: keep latency low & RAM flat
+      const maxVideoBackpressure = this.frameBytes * 4; // ~12MB at 1080p60: keep latency low & RAM flat
       const maxAudioBackpressure = 256 * 1024;
       const maxOverlayBackpressure = 2 * 1024 * 1024;
 
@@ -765,6 +801,7 @@ export class MasterSignalGenerator {
       } else {
         const audioBytesNeeded = this.getAudioBytesForNextTick();
         const silentAudio = this.getSilentBuffer(audioBytesNeeded);
+        const maxHoldTicks = Math.max(30, this.fps * 3); // Hold last frame across up to 3s micro-jitter; hard-cut only on EOF/offline/real stall
 
         let videoFrame: Buffer = this.slateFrame;
         let audioChunk: Buffer = silentAudio;
@@ -772,18 +809,18 @@ export class MasterSignalGenerator {
 
         // Layer priority: OBS Live > Active Media > Instant Hard Cut to Offline Slate
         if (this.obsConnected && this.obsQueue) {
-          const obsFrame = this.obsQueue.popVideoFrame();
-          if (obsFrame) {
-            videoFrame = obsFrame;
+          const obsRes = this.obsQueue.popVideoFrameOrHold(maxHoldTicks);
+          if (obsRes) {
+            videoFrame = obsRes.frame;
             audioChunk = this.obsQueue.popAudioBytes(audioBytesNeeded, silentAudio);
             nextLayer = "obs_live";
           } else {
             nextLayer = "offline";
           }
         } else if (this.activeMedia) {
-          const mFrame = this.activeMedia.queue.popVideoFrame();
-          if (mFrame) {
-            videoFrame = mFrame;
+          const mediaRes = this.activeMedia.queue.popVideoFrameOrHold(maxHoldTicks);
+          if (mediaRes) {
+            videoFrame = mediaRes.frame;
             audioChunk = this.activeMedia.queue.popAudioBytes(audioBytesNeeded, silentAudio);
             nextLayer = "media";
           } else {
@@ -911,7 +948,6 @@ export class MasterSignalGenerator {
       "-loglevel",
       "warning",
       "-nostdin",
-      "-re",
       "-thread_queue_size",
       "512",
       "-fflags",
@@ -975,7 +1011,8 @@ export class MasterSignalGenerator {
         proc,
         queue: new RawFrameQueue({
           frameBytes,
-          maxFrames: role === "standby" ? 3 : 4,
+          maxFrames: role === "standby" ? 8 : 12,
+          maxAudioBytes: 768 * 1024,
           onPauseVideo: () => {
             try {
               proc.stdout?.pause();

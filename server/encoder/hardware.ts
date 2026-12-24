@@ -4,7 +4,6 @@
  */
 
 import fs from "fs";
-import os from "os";
 import { execSync, spawnSync } from "child_process";
 import type { EncoderHardwareId, EncoderHardwareOption } from "../../src/types.js";
 
@@ -391,7 +390,7 @@ function getProfileCandidates(
           },
         ];
       }
-      const isUltra = speedPreset === "ultrafast";
+      const useZeroLatency = speedPreset === "ultrafast" || speedPreset === "veryfast";
       return [
         {
           profile: "standard",
@@ -403,14 +402,16 @@ function getProfileCandidates(
             encodeArgs: [
               "-c:v", "libx264",
               "-preset", speedPreset,
-              ...(isUltra ? ["-tune", "zerolatency"] : []),
+              ...(useZeroLatency ? ["-tune", "zerolatency"] : []),
               "-bf", "0",
-              "-rc-lookahead", isUltra ? "0" : "10",
+              "-rc-lookahead", useZeroLatency ? "0" : "10",
               "-threads", String(cpuThreads),
               "-b:v", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
-              "-x264-params", "force-cfr=1",
+              "-x264-params", useZeroLatency
+                ? "force-cfr=1:scenecut=0:bframes=0:rc-lookahead=0"
+                : "force-cfr=1",
               "-r", String(fps),
               "-g", String(gop),
               "-keyint_min", String(gop),
@@ -651,9 +652,8 @@ export function buildVideoEncoderSpec(params: {
   }
 
   const safeParams = sanitizeEncodeParams(params);
-  const hostCores = Math.max(1, os.cpus().length);
-  const autoCpuThreads = hostCores >= 4 ? Math.max(2, Math.min(8, hostCores - 1)) : 0;
-  const cpuThreads = params.cpuThreads && params.cpuThreads > 0 ? params.cpuThreads : params.isSlate ? 2 : autoCpuThreads;
+  const cpuThreads =
+    params.cpuThreads && params.cpuThreads > 0 ? params.cpuThreads : params.isSlate ? 2 : 0;
   const candidates = getProfileCandidates(
     chosen,
     params.speedPreset,

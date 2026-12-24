@@ -325,7 +325,7 @@ export class BroadcastEngine {
         this.broadcastState.width >= 1920 &&
         this.broadcastState.targetFps >= 50;
       const targetCompositorFps = isCpuFullHd60
-        ? 15
+        ? 10
         : Math.max(2, Math.min(30, this.broadcastState.targetFps));
       void this.overlayCompositor
         .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, targetCompositorFps)
@@ -339,7 +339,7 @@ export class BroadcastEngine {
             this.startMasterPipeline(false);
           }
         });
-    }, 500);
+    }, 2500);
   }
 
   private pushEngineLog(line: string) {
@@ -1275,7 +1275,7 @@ export class BroadcastEngine {
     });
     this.broadcastState.activeCodec = encoderSpec.codec;
 
-    const compStatus = this.overlayCompositor.getStatus();
+    const compDims = this.overlayCompositor.getCaptureDimensions();
     const useOverlayPipe = this.overlayCompositor.isActive();
 
     const startedAt = Date.now();
@@ -1293,8 +1293,8 @@ export class BroadcastEngine {
       codecName: encoderSpec.codec,
       audioKbps: this.broadcastState.audioKbps,
       useOverlayPipe,
-      overlayWidth: compStatus.width,
-      overlayHeight: compStatus.height,
+      overlayWidth: compDims.width,
+      overlayHeight: compDims.height,
       onStats: (st) => {
         if (st.fps) this.broadcastState.fps = st.fps;
         if (st.bitrate) this.broadcastState.bitrate = st.bitrate;
@@ -1673,8 +1673,8 @@ export class BroadcastEngine {
 
     const obsQueue = new RawFrameQueue({
       frameBytes,
-      maxFrames: 4,
-      maxAudioBytes: 384 * 1024,
+      maxFrames: 12,
+      maxAudioBytes: 768 * 1024,
     });
     this.obsIngestState.queue = obsQueue;
 
@@ -1964,7 +1964,7 @@ export class BroadcastEngine {
       if ((resolutionChanged || fpsChanged) && this.overlayCompositor.isAvailable()) {
         const isCpuFullHd60 =
           this.broadcastState.activeCodec === "libx264" && dims.width >= 1920 && nextFps >= 50;
-        const compFps = isCpuFullHd60 ? 15 : Math.max(2, Math.min(30, nextFps));
+        const compFps = isCpuFullHd60 ? 10 : Math.max(2, Math.min(30, nextFps));
         void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, compFps).then((ok) => {
           if (ok && this.broadcastState.active) this.startMasterPipeline(false);
         });

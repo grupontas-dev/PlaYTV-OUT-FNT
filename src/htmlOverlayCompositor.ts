@@ -190,6 +190,11 @@ export class HtmlOverlayCompositor {
     }
   }
 
+  public getCaptureDimensions(): { width: number; height: number } {
+    const { maxWidth, maxHeight } = this.getScreencastDimensions();
+    return { width: maxWidth, height: maxHeight };
+  }
+
   public getStatus(): CompositorStatus {
     return {
       available: this.isAvailable(),
@@ -690,7 +695,7 @@ export class HtmlOverlayCompositor {
         "Page.startScreencast",
         {
           format: "png",
-          everyNthFrame: 1,
+          everyNthFrame: this.idleMode ? 4 : 1,
           maxWidth,
           maxHeight
         },
@@ -698,18 +703,10 @@ export class HtmlOverlayCompositor {
       );
       this.screencastActive = true;
       this.captureMode = "screencast";
-      // Grab an immediate frame once so latestPng is fresh right after mode change
+      // Grab an immediate initial frame so latestPng is fresh right away;
+      // after that Page.startScreencast pushes frames ONLY on DOM repaints (~0% CPU when static!)
       void this.captureOneFrame();
-      // Fallback to fast polling only if screencast fails to deliver its initial frame
       this.clearScreencastWatchdog();
-      this.screencastWatchdog = setTimeout(() => {
-        if (this.running && !this.idleMode && this.screencastActive && !this.screencastSawFrame) {
-          this.captureMode = "screenshot";
-          void this.stopScreencastQuietly();
-          this.startCaptureLoop();
-        }
-      }, 3000);
-      this.screencastWatchdog.unref?.();
       return true;
     } catch {
       this.screencastActive = false;
@@ -737,8 +734,10 @@ export class HtmlOverlayCompositor {
     let nextTickAt = performance.now();
     const tick = async () => {
       if (!this.running || this.screencastActive) return;
-      const effectiveFps = this.idleMode ? 1 : this.targetFps;
-      const intervalMs = 1000 / Math.max(1, effectiveFps);
+      const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
+      const isCpuLinux = process.platform === "linux" && !forceLinuxGpu;
+      const effectiveFps = this.idleMode ? 0.25 : isCpuLinux ? Math.min(6, this.targetFps) : Math.min(15, this.targetFps);
+      const intervalMs = 1000 / Math.max(0.2, effectiveFps);
       nextTickAt += intervalMs;
 
       const t0 = performance.now();
@@ -751,24 +750,25 @@ export class HtmlOverlayCompositor {
         nextTickAt = now;
       }
 
-      // Give the overlay compositor maximum throughput with minimal cooperative yield
       let delay: number;
       if (this.idleMode) {
-        delay = Math.max(500, Math.round(nextTickAt - now));
+        delay = Math.max(3000, Math.round(nextTickAt - now));
       } else if (elapsed <= intervalMs * 0.85) {
-        delay = Math.max(1, Math.round(nextTickAt - now));
+        delay = Math.max(16, Math.round(nextTickAt - now));
       } else {
-        delay = process.platform === "linux" ? 6 : 2;
+        delay = isCpuLinux ? 60 : 12;
         nextTickAt = now + delay;
       }
 
       this.loopTimer = setTimeout(() => {
         void tick();
       }, delay);
+      this.loopTimer.unref?.();
     };
     this.loopTimer = setTimeout(() => {
       void tick();
-    }, 20);
+    }, 50);
+    this.loopTimer.unref?.();
   }
 
   private async captureOneFrame() {
