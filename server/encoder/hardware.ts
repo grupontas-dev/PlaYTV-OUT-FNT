@@ -4,6 +4,7 @@
  */
 
 import fs from "fs";
+import os from "os";
 import { execSync, spawnSync } from "child_process";
 import type { EncoderHardwareId, EncoderHardwareOption } from "../../src/types.js";
 
@@ -652,8 +653,9 @@ export function buildVideoEncoderSpec(params: {
   }
 
   const safeParams = sanitizeEncodeParams(params);
-  const cpuThreads =
-    params.cpuThreads && params.cpuThreads > 0 ? params.cpuThreads : params.isSlate ? 2 : 0;
+  const hostCores = Math.max(1, os.cpus().length || 2);
+  const defaultThreads = params.isSlate ? 2 : hostCores >= 3 ? Math.max(1, Math.min(8, hostCores - 1)) : 0;
+  const cpuThreads = params.cpuThreads && params.cpuThreads > 0 ? params.cpuThreads : defaultThreads;
   const candidates = getProfileCandidates(
     chosen,
     params.speedPreset,

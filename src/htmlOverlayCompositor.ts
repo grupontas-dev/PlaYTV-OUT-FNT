@@ -454,9 +454,10 @@ export class HtmlOverlayCompositor {
     const debugPort = await getFreePort();
     this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fplayout_cdp_"));
 
-    const rasterThreads = Math.max(2, Math.min(4, os.cpus().length || 2));
     const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
     const useSoftwareGpu = process.platform === "linux" && !forceLinuxGpu;
+    const hostCores = os.cpus().length || 2;
+    const rasterThreads = useSoftwareGpu ? Math.max(1, Math.min(2, hostCores - 1)) : Math.max(2, Math.min(4, hostCores));
 
     const args = [
       this.browserInfo.isHeadlessShell ? "--headless" : "--headless=new",
@@ -465,14 +466,18 @@ export class HtmlOverlayCompositor {
       "--disable-dev-shm-usage",
       ...(useSoftwareGpu
         ? ["--disable-gpu", "--disable-gpu-sandbox"]
-        : ["--ignore-gpu-blocklist", "--enable-gpu-rasterization", "--enable-zero-copy"]),
+        : [
+            "--ignore-gpu-blocklist",
+            "--enable-gpu-rasterization",
+            "--enable-zero-copy",
+            "--disable-frame-rate-limit",
+            "--disable-gpu-vsync",
+          ]),
       `--num-raster-threads=${rasterThreads}`,
       "--disable-extensions",
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
       "--disable-backgrounding-occluded-windows",
-      "--disable-frame-rate-limit",
-      "--disable-gpu-vsync",
       "--disable-features=TranslateUI",
       "--mute-audio",
       "--autoplay-policy=no-user-gesture-required",

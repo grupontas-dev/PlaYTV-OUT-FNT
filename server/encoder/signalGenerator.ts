@@ -524,8 +524,7 @@ export class MasterSignalGenerator {
     this.masterCodec = opts.codecName;
     this.masterUsesOverlay = opts.useOverlayPipe;
 
-    const segTime = Math.max(1, Math.min(4, opts.keyintSeconds));
-    const videoQueueSize = opts.width >= 1920 ? "64" : "64";
+    const videoQueueSize = "64";
     const postSuffix = opts.encoderPostFilterSuffix || ",format=yuv420p";
 
     // Derive lockstep overlay pipe framerate so CPU libx264 sustains full 1080p60fps without stalling
@@ -547,6 +546,10 @@ export class MasterSignalGenerator {
       "warning",
       "-stats",
       "-nostdin",
+      "-fflags",
+      "nobuffer",
+      "-flags",
+      "low_delay",
       ...opts.encoderPreInputArgs,
       // Input 0: Master raw yuv420p video bus
       "-thread_queue_size",
@@ -607,7 +610,7 @@ export class MasterSignalGenerator {
       if (vf) args.push("-vf", vf);
     }
 
-    // Single continuous HLS output with 1s segments and zero buffering latency
+    // Single continuous HLS output with 10s segments and zero discontinuities
     args.push(
       "-vsync",
       "cfr",
