@@ -18,6 +18,7 @@ import { BroadcastEngine } from "./server/encoder/broadcastEngine.js";
 import { OptimizedCacheManager } from "./server/cacheManager.js";
 import { ServiceLauncher } from "./server/launcher/serviceLauncher.js";
 import { registerGoogleAdsRoutes } from "./server/ads/googleAdsService.js";
+import { pythonAnalyzer } from "./server/encoder/pythonAnalyzer.js";
 import { runFfmpegDetection, probeMediaInfo } from "./src/ffmpegDetector.js";
 import { GoogleGenAI, Type } from "@google/genai";
 
@@ -1935,7 +1936,7 @@ async function startServer() {
   });
   onPlayoutTransitionCallback = () => broadcastEngine.notifyPlayoutTransition();
   onPlayoutSeekCallback = (seconds?: number) => broadcastEngine.notifyPlayoutSeek(seconds);
-  broadcastEngine.init(true);
+  broadcastEngine.init();
 
   const serviceLauncher = new ServiceLauncher({
     app,
@@ -2064,7 +2065,6 @@ async function startServer() {
       description: string;
       category: string;
       rating: string;
-      iconUrl: string;
       isBreak: boolean;
       isLiveNow: boolean;
     }> = [];
@@ -2101,9 +2101,6 @@ async function startServer() {
       const categoryLabel = isBreak ? "Comercial" : contentItem?.type || (seriesItem ? "Série" : "Programa");
       const desc = isBreak ? "Intervalo comercial" : String(contentItem?.description || "").trim();
       const rating = !isBreak ? normalizeClassInd(contentItem?.ratingTag) : "";
-      const iconUrl = !isBreak
-        ? String(contentItem?.posterUrl || seriesItem?.posterUrl || contentItem?.backdropUrl || "").trim()
-        : "";
 
       programmes.push({
         startMs: cursorMs,
@@ -2115,7 +2112,6 @@ async function startServer() {
         description: desc,
         category: categoryLabel,
         rating,
-        iconUrl,
         isBreak,
         isLiveNow: cursorMs <= nowMs && nowMs < stopMs,
       });
@@ -2125,7 +2121,7 @@ async function startServer() {
 
     return {
       channel: {
-        id: "vtx",
+        id: "fplayout",
         name: channelName,
         logoUrl: cfg.autoWatermarkImageUrl || "",
       },
@@ -2135,17 +2131,16 @@ async function startServer() {
     };
   }
 
-  // Public XMLTV EPG guide (served at /epg.xml and /api/epg)
-  const serveXmltvEpg = (_req: express.Request, res: express.Response) => {
+  // Public XMLTV EPG guide — strictly hides internal series episode titles and Temp/Ep tags
+  app.get("/api/epg", (_req, res) => {
     const epg = buildPublicEpgSnapshot();
     const lines: string[] = [
       '<?xml version="1.0" encoding="UTF-8"?>',
-      '<tv generator-info-name="VTX Playout">',
+      '<tv generator-info-name="FPlayout">',
       `  <channel id="${escapeXml(epg.channel.id)}">`,
       `    <display-name>${escapeXml(epg.channel.name)}</display-name>`,
-      epg.channel.logoUrl ? `    <icon src="${escapeXml(epg.channel.logoUrl)}" />` : "",
       "  </channel>",
-    ].filter(Boolean);
+    ];
 
     for (const p of epg.programmes) {
       lines.push(`  <programme start="${formatXmltvDate(p.startMs)}" stop="${formatXmltvDate(p.stopMs)}" channel="${escapeXml(epg.channel.id)}">`);
@@ -2154,9 +2149,6 @@ async function startServer() {
         lines.push(`    <desc lang="pt">${escapeXml(p.description)}</desc>`);
       }
       lines.push(`    <category lang="pt">${escapeXml(p.category)}</category>`);
-      if (p.iconUrl && /^https?:\/\//i.test(p.iconUrl)) {
-        lines.push(`    <icon src="${escapeXml(p.iconUrl)}" />`);
-      }
       if (p.rating) {
         lines.push('    <rating system="BR">');
         lines.push(`      <value>${escapeXml(p.rating)}</value>`);
@@ -2169,9 +2161,7 @@ async function startServer() {
     res.setHeader("Content-Type", "application/xml; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.send(lines.join("\n"));
-  };
-  app.get("/api/epg", serveXmltvEpg);
-  app.get("/epg.xml", serveXmltvEpg);
+  });
 
   // Public JSON EPG guide (lightweight mirror of XMLTV, sanitized identically)
   app.get("/api/epg.json", (_req, res) => {
@@ -2185,7 +2175,6 @@ async function startServer() {
             title: epg.now.title,
             category: epg.now.category,
             rating: epg.now.rating,
-            iconUrl: epg.now.iconUrl,
             start: epg.now.startIso,
             stop: epg.now.stopIso,
             durationSeconds: epg.now.durationSeconds,
@@ -2199,137 +2188,28 @@ async function startServer() {
         description: p.description,
         category: p.category,
         rating: p.rating,
-        iconUrl: p.iconUrl,
         isBreak: p.isBreak,
         isLiveNow: p.isLiveNow,
       })),
     });
   });
 
-  // Safe TMDb backend proxy for Timeline 24/7 & Library metadata enrichment
-  app.get("/api/tmdb/status", (_req, res) => {
-    const key = (process.env.TMDB_API_KEY || db.getConfig().tmdbApiKey || "").trim();
-    res.json({ configured: Boolean(key) });
-  });
-
-  app.get("/api/tmdb/search", async (req, res) => {
-    const key = (process.env.TMDB_API_KEY || db.getConfig().tmdbApiKey || "").trim();
-    if (!key) {
-      res.status(503).json({
-        configured: false,
-        error: "Variável TMDB_API_KEY não configurada no servidor (.env).",
-        results: [],
-      });
-      return;
-    }
-    const query = String(req.query.query || "").trim();
-    const rawType = String(req.query.type || "multi").toLowerCase();
-    const searchType = rawType === "movie" || rawType === "tv" ? rawType : "multi";
-    if (!query || query.length < 2) {
-      res.json({ configured: true, results: [] });
-      return;
-    }
-    try {
-      const url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(query)}&language=pt-BR&page=1&include_adult=false`;
-      const data = await fetchAndSafeParseJson(url, `TMDB Search ${query}`);
-      const rawResults = Array.isArray(data?.results) ? data.results : [];
-      const results = rawResults
-        .filter((r: any) => (searchType === "multi" ? r.media_type === "movie" || r.media_type === "tv" : true))
-        .slice(0, 16)
-        .map((r: any) => {
-          const mediaType: "movie" | "tv" = searchType === "multi" ? (r.media_type === "tv" ? "tv" : "movie") : (searchType as "movie" | "tv");
-          const isTv = mediaType === "tv";
-          const releaseDate = String(r.release_date || r.first_air_date || "");
-          const releaseYear = releaseDate ? releaseDate.slice(0, 4) : "";
-          const posterUrl = r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : "";
-          const backdropUrl = r.backdrop_path ? `https://image.tmdb.org/t/p/w1280${r.backdrop_path}` : "";
-          const voteAverage = typeof r.vote_average === "number" ? Number(r.vote_average.toFixed(1)) : 0;
-          const title = String(r.title || r.name || r.original_title || r.original_name || "").trim();
-          const overview = String(r.overview || "").trim();
-          return {
-            id: String(r.id),
-            mediaType,
-            isTv,
-            type: isTv ? "Série" : "Filme",
-            title,
-            overview,
-            releaseYear,
-            year: releaseYear,
-            released: releaseYear,
-            posterUrl,
-            poster_path: posterUrl,
-            poster: posterUrl,
-            backdropUrl,
-            backdrop_path: backdropUrl,
-            backdrop: backdropUrl,
-            voteAverage,
-            rating: voteAverage,
-          };
-        });
-      res.json({ success: true, configured: true, results });
-    } catch (err: any) {
-      res.status(502).json({ success: false, configured: true, error: err?.message || "Falha ao consultar TMDb.", results: [] });
-    }
-  });
-
-  app.post("/api/contents/:id/tmdb-apply", async (req, res) => {
-    const key = (process.env.TMDB_API_KEY || db.getConfig().tmdbApiKey || "").trim();
-    if (!key) {
-      res.status(503).json({ error: "Variável TMDB_API_KEY não configurada no servidor (.env)." });
-      return;
-    }
-    const contentId = String(req.params.id || "");
-    const existing = db.getContents().find((c) => c.id === contentId);
-    if (!existing) {
-      res.status(404).json({ error: "Conteúdo não encontrado." });
-      return;
-    }
-    const { tmdbId, mediaType } = req.body || {};
-    const safeId = String(tmdbId || "").replace(/[^\d]/g, "");
-    const safeType: "movie" | "tv" = mediaType === "tv" ? "tv" : "movie";
-    if (!safeId) {
-      res.status(400).json({ error: "tmdbId inválido." });
-      return;
-    }
-    try {
-      const detailUrl = `https://api.themoviedb.org/3/${safeType}/${encodeURIComponent(safeId)}?api_key=${encodeURIComponent(key)}&language=pt-BR`;
-      const detail = await fetchAndSafeParseJson(detailUrl, `TMDB Apply ${safeType}/${safeId}`);
-      const ratingTag = (await fetchCertification(safeType, safeId, key)) || existing.ratingTag || "L";
-      const patch: Record<string, any> = {
-        tmdbId: safeId,
-        description: typeof detail?.overview === "string" && detail.overview.trim() ? detail.overview.trim() : existing.description,
-        posterUrl: detail?.poster_path ? `https://image.tmdb.org/t/p/w500${detail.poster_path}` : existing.posterUrl,
-        backdropUrl: detail?.backdrop_path ? `https://image.tmdb.org/t/p/w1280${detail.backdrop_path}` : existing.backdropUrl,
-        ratingTag,
-        tmdbRating: typeof detail?.vote_average === "number" ? Number(detail.vote_average.toFixed(1)) : existing.tmdbRating,
-      };
-      if (safeType === "movie" && Number(detail?.runtime) > 0 && (!existing.duration || existing.duration < 60)) {
-        patch.duration = Number(detail.runtime) * 60;
-      }
-      const updated = { ...existing, ...patch };
-      db.updateContent(updated);
-      res.json({ success: true, content: updated });
-    } catch (err: any) {
-      res.status(502).json({ error: err?.message || "Falha ao aplicar metadados do TMDb." });
-    }
-  });
-
   // Ready-to-use IPTV .m3u playlist pointing to single continuous HLS stream + XMLTV EPG
   app.get("/api/live.m3u", (req, res) => {
     const cfg = db.getConfig();
     const baseUrl = getPublicBaseUrl(req);
-    const channelName = sanitizeM3uAttr(cfg.stationName || "VTX");
+    const channelName = sanitizeM3uAttr(cfg.stationName || "FPlayout TV");
     const logoUrl = cfg.autoWatermarkImageUrl && /^https?:\/\//i.test(cfg.autoWatermarkImageUrl)
       ? sanitizeM3uAttr(cfg.autoWatermarkImageUrl)
       : "";
-    const epgUrl = `${baseUrl}/epg.xml`;
+    const epgUrl = `${baseUrl}/api/epg`;
     const streamUrl = `${baseUrl}/live/hls/stream.m3u8`;
 
     const extinfParts = [
-      'tvg-id="vtx"',
+      'tvg-id="fplayout"',
       `tvg-name="${channelName}"`,
       logoUrl ? `tvg-logo="${logoUrl}"` : "",
-      'group-title="VTX Ao Vivo"',
+      'group-title="Web TV Ao Vivo"',
     ].filter(Boolean);
 
     const lines = [
@@ -2339,7 +2219,7 @@ async function startServer() {
       "",
     ];
     res.setHeader("Content-Type", "application/x-mpegurl; charset=utf-8");
-    res.setHeader("Content-Disposition", 'inline; filename="vtx.m3u"');
+    res.setHeader("Content-Disposition", 'inline; filename="fplayout.m3u"');
     res.setHeader("Cache-Control", "no-store");
     res.send(lines.join("\n"));
   });
@@ -6180,6 +6060,88 @@ Retorne sua resposta estritamente no seguinte formato JSON.
     }
   });
 
+  // --- PYTHON MEDIA & SIGNAL ANALYZER ROUTES ---
+
+  app.get("/api/python/environment", (req, res) => {
+    const force = req.query.refresh === "true";
+    res.json(pythonAnalyzer.checkEnvironment(force));
+  });
+
+  app.get("/api/python/reports", (_req, res) => {
+    res.json({ reports: pythonAnalyzer.getAllReports() });
+  });
+
+  app.get("/api/python/report/:id", (req, res) => {
+    const report = pythonAnalyzer.getReport(req.params.id);
+    if (!report) {
+      res.status(404).json({ error: "Relatório Python ainda não gerado para esta mídia." });
+      return;
+    }
+    res.json({ report });
+  });
+
+  app.post("/api/python/analyze", async (req, res) => {
+    try {
+      const { contentId, url, force, quick, applyMetadata } = req.body || {};
+      const contents = db.getContents();
+      const targetContent = contentId ? contents.find((c) => c.id === contentId) || null : null;
+      const rawUrl = (typeof url === "string" && url.trim()) || targetContent?.url || "";
+      if (!rawUrl) {
+        res.status(400).json({ error: "contentId ou url é obrigatório para análise Python." });
+        return;
+      }
+
+      const resolvedInput = resolveMediaPath(rawUrl);
+      const cacheKey = targetContent?.id || resolvedInput;
+      const report = await pythonAnalyzer.analyzeMedia({
+        cacheKey,
+        targetInput: resolvedInput,
+        quick: Boolean(quick),
+        force: Boolean(force),
+      });
+
+      if (targetContent && (applyMetadata !== false)) {
+        const patch: Partial<Content> = {};
+        if (report.durationSeconds > 0 && (!targetContent.duration || targetContent.durationNeedsAttention)) {
+          patch.duration = Math.round(report.durationSeconds);
+          patch.durationNeedsAttention = false;
+        }
+        if (report.breaks.length > 0 && (!targetContent.breaks || targetContent.breaks.length === 0)) {
+          patch.breaks = report.breaks;
+        }
+        if (report.introStart !== null && targetContent.introStart === undefined) {
+          patch.introStart = report.introStart;
+        }
+        if (report.introEnd !== null && targetContent.introEnd === undefined) {
+          patch.introEnd = report.introEnd;
+        }
+        if (report.outroStart !== null && targetContent.outroStart === undefined) {
+          patch.outroStart = report.outroStart;
+        }
+        if (report.outroEnd !== null && targetContent.outroEnd === undefined) {
+          patch.outroEnd = report.outroEnd;
+        }
+        if (Object.keys(patch).length > 0) {
+          db.updateContent({ ...targetContent, ...patch });
+        }
+      }
+
+      res.json({ success: true, report });
+    } catch (e: any) {
+      res.status(500).json({ error: "Falha ao executar análise Python: " + (e?.message || String(e)) });
+    }
+  });
+
+  app.post("/api/python/analyze-live", async (_req, res) => {
+    try {
+      const m3u8Url = `http://127.0.0.1:${PORT}/live/hls/stream.m3u8`;
+      const health = await pythonAnalyzer.analyzeLiveStream(m3u8Url);
+      res.json({ success: true, health });
+    } catch (e: any) {
+      res.status(500).json({ error: "Sinal HLS ainda indisponível para inspeção Python: " + (e?.message || String(e)) });
+    }
+  });
+
   app.delete("/api/contents/:id", (req, res) => {
     db.deleteContent(req.params.id);
     res.json({ success: true });
@@ -7233,6 +7195,63 @@ Retorne sua resposta estritamente no seguinte formato JSON.
     });
   });
 
+  // 3. Search TV Shows & Movies in TMDB
+  app.get("/api/tmdb/search", async (req, res) => {
+    const { query } = req.query;
+    if (!query) {
+      res.status(400).json({ error: "O termo de busca (query) é obrigatório." });
+      return;
+    }
+
+    const config = db.getConfig();
+    const apiKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
+
+    if (!apiKey) {
+      res.status(400).json({ 
+        error: "A API Key do TMDB não está configurada. Configure em .env ou usando o painel de mídias." 
+      });
+      return;
+    }
+
+    try {
+      console.log(`[TMDB Search] Buscando: "${query}"...`);
+      // Use search/multi to bring both Movies and TV Shows
+      const tmdbUrl = `https://api.themoviedb.org/3/search/multi?api_key=${apiKey}&query=${encodeURIComponent(String(query))}&language=pt-BR&page=1&include_adult=false`;
+      
+      const data = await fetchAndSafeParseJson(tmdbUrl, "TMDB Search Route");
+      const results = (data.results || []).map((item: any) => {
+        const isMovie = item.media_type === "movie";
+        const title = item.title || item.name || item.original_title || item.original_name;
+        const releaseDate = item.release_date || item.first_air_date || "";
+        const year = releaseDate ? releaseDate.split("-")[0] : "";
+        const rating = item.vote_average ? Number(item.vote_average.toFixed(1)) : 0;
+
+        const finalPoster = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : "";
+        const finalBackdrop = item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : "";
+
+        return {
+          id: item.id,
+          title,
+          type: isMovie ? "Filme" : "Série",
+          isTv: !isMovie,
+          year: year,
+          overview: item.overview || "Sem sinopse disponível.",
+          poster_path: finalPoster,
+          poster: finalPoster,
+          backdrop_path: finalBackdrop,
+          backdrop: finalBackdrop,
+          released: year,
+          rating
+        };
+      });
+
+      res.json({ success: true, results });
+    } catch (err: any) {
+      console.error("[TMDB Search Error] Falha na busca:", err.message);
+      res.status(500).json({ error: `Erro na busca do TMDB: ${err.message}` });
+    }
+  });
+
   // 3.5. Get TMDB External IDs & Details (e.g. IMDB ID, seasons list)
   app.get("/api/tmdb/details/:type/:id", async (req, res) => {
     const { type, id } = req.params;
@@ -8257,9 +8276,15 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   // --- SCHEDULES API ---
 
   app.post("/api/schedules", (req, res) => {
-    const { contentId, seriesId, segmentStart, segmentEnd, chapterName, overlayOverride, items, overlayIds } = req.body;
-    const currentSchedules = db.getSchedules();
-    let nextOrder = currentSchedules.length > 0 ? Math.max(...currentSchedules.map(s => s.order)) + 1 : 1;
+    const { contentId, seriesId, segmentStart, segmentEnd, chapterName, overlayOverride, items, overlayIds, insertAtIndex } = req.body;
+    const currentSchedules = db.getSchedules().slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+    const hasInsertIndex =
+      insertAtIndex !== undefined &&
+      insertAtIndex !== null &&
+      Number.isFinite(Number(insertAtIndex));
+    const targetIdx = hasInsertIndex
+      ? Math.max(0, Math.min(currentSchedules.length, Math.round(Number(insertAtIndex))))
+      : currentSchedules.length;
 
     if (Array.isArray(items)) {
       const parsedItems = items.map(it => {
@@ -8283,7 +8308,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
         });
       }
 
-      const newItems: PlaylistScheduleItem[] = parsedItems.map(({ it, itemContent, finalOverlayIds }) => ({
+      const newItems: PlaylistScheduleItem[] = parsedItems.map(({ it, finalOverlayIds }, idx) => ({
         id: "s-" + Math.random().toString(36).substring(2, 9),
         contentId: it.contentId || "",
         seriesId: it.seriesId,
@@ -8292,9 +8317,14 @@ Retorne sua resposta estritamente no seguinte formato JSON.
         chapterName: it.chapterName,
         overlayOverride: it.overlayOverride,
         overlayIds: finalOverlayIds,
-        order: nextOrder++
+        order: targetIdx + idx + 1
       }));
-      db.setSchedules([...currentSchedules, ...newItems]);
+      const merged = [
+        ...currentSchedules.slice(0, targetIdx),
+        ...newItems,
+        ...currentSchedules.slice(targetIdx),
+      ].map((entry, idx) => ({ ...entry, order: idx + 1 }));
+      db.setSchedules(merged);
       res.status(201).json(newItems);
       return;
     }
@@ -8319,11 +8349,16 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       chapterName,
       overlayOverride,
       overlayIds: itemOverlayIds,
-      order: nextOrder
+      order: targetIdx + 1
     };
 
-    db.setSchedules([...currentSchedules, newItem]);
-    res.status(201).json(newItem);
+    const merged = [
+      ...currentSchedules.slice(0, targetIdx),
+      newItem,
+      ...currentSchedules.slice(targetIdx),
+    ].map((entry, idx) => ({ ...entry, order: idx + 1 }));
+    db.setSchedules(merged);
+    res.status(201).json(merged.find((x) => x.id === newItem.id) || newItem);
   });
 
   app.put("/api/schedules/:id", (req, res) => {
@@ -8779,7 +8814,7 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       vpsHardwareProfile: vpsHardwareProfile !== undefined ? String(vpsHardwareProfile) as any : undefined,
       hlsDelaySeconds:
         hlsDelaySeconds !== undefined && Number.isFinite(Number(hlsDelaySeconds))
-          ? Math.max(0, Math.min(30, Math.round(Number(hlsDelaySeconds))))
+          ? Math.max(15, Math.min(45, Math.round(Number(hlsDelaySeconds))))
           : undefined,
       subtitlesBurnForced:
         subtitlesBurnForced !== undefined ? Boolean(subtitlesBurnForced) : undefined,
@@ -9634,11 +9669,11 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`[VTX Server] rodando na porta ${PORT}`);
-    setTimeout(() => {
-      broadcastEngine.startBroadcastServices();
-      broadcastEngine.startCompositorDelayed();
-    }, 1500);
+    console.log(`[SPLX Playout Server] rodando na porta ${PORT}`);
+    console.log(`[Broadcast Engine FFmpeg + Chromium] ativo e monitorando a grade 24/7`);
+    console.log(`[Overlays Dinâmicos API] disponível em http://localhost:${PORT}/api/overlays`);
+    broadcastEngine.startCompositorDelayed();
+    console.log(`[Sincronização & Metadados] Execute "npm run worker" (desenvolvimento) ou "npm run worker:prod" (produção) em outro CMD/Terminal separado para processamento de análise e sincronização contínua.`);
   });
 }
 

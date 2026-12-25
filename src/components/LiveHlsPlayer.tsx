@@ -23,6 +23,7 @@ export interface LiveHlsPlayerProps {
   generation: number;
   hlsReady: boolean;
   broadcastActive: boolean;
+  hlsDelaySeconds?: number;
   muted?: boolean;
   onMutedChange?: (muted: boolean) => void;
   onBehindLiveChange?: (seconds: number) => void;
@@ -42,6 +43,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       generation,
       hlsReady,
       broadcastActive,
+      hlsDelaySeconds = 15,
       muted = true,
       onMutedChange,
       onBehindLiveChange,
@@ -56,6 +58,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
     },
     ref
   ) {
+    const safeDelaySeconds = Math.max(15, Math.round(Number(hlsDelaySeconds) || 15));
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const hlsRef = useRef<Hls | null>(null);
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -65,7 +68,8 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
     const [ccAvailable, setCcAvailable] = useState(false);
     const [ccEnabled, setCcEnabled] = useState(false);
     const ccEnabledRef = useRef(false);
-    const [behindLiveSeconds, setBehindLiveSeconds] = useState(0);
+    const [behindLiveSeconds, setBehindLiveSeconds] = useState(safeDelaySeconds);
+    const [bufferedAheadSeconds, setBufferedAheadSeconds] = useState(0);
     const [playerState, setPlayerState] = useState<
       "idle" | "connecting" | "playing" | "restarting"
     >(broadcastActive ? "connecting" : "idle");
@@ -122,13 +126,12 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       ) {
         video.currentTime = hls.liveSyncPosition;
       } else if (video.seekable.length > 0) {
-        video.currentTime = Math.max(
-          0,
-          video.seekable.end(video.seekable.length - 1) - 2
-        );
+        const minSeek = video.seekable.start(0);
+        const maxSeek = video.seekable.end(video.seekable.length - 1);
+        video.currentTime = Math.max(minSeek, maxSeek - safeDelaySeconds);
       }
-      setBehindLiveSeconds(0);
-      onBehindLiveChange?.(0);
+      setBehindLiveSeconds(safeDelaySeconds);
+      onBehindLiveChange?.(safeDelaySeconds);
       video.play().catch(() => {});
     };
 
@@ -157,7 +160,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       reloadStream: () => setReloadNonce((n) => n + 1),
     }));
 
-    // Real HLS attachment tied strictly to server encoder generation + hlsReady
+    // Real HLS attachment with >=15s safety buffer cushion
     useEffect(() => {
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current);
@@ -173,6 +176,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
         setCcAvailable(false);
         setPlayerState("idle");
         setBehindLiveSeconds(0);
+        setBufferedAheadSeconds(0);
         onBehindLiveChange?.(0);
         return;
       }
@@ -185,6 +189,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
         setCcAvailable(false);
         setPlayerState("restarting");
         setBehindLiveSeconds(0);
+        setBufferedAheadSeconds(0);
         onBehindLiveChange?.(0);
         return;
       }
@@ -209,21 +214,21 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           enableWebVTT: true,
           lowLatencyMode: false,
           startPosition: -1,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 8,
-          maxBufferLength: 18,
-          maxMaxBufferLength: 30,
+          liveSyncDuration: safeDelaySeconds,
+          liveMaxLatencyDuration: safeDelaySeconds + 16,
+          maxBufferLength: 32,
+          maxMaxBufferLength: 60,
           maxBufferHole: 2.5,
           maxFragLookUpTolerance: 0.25,
           nudgeOffset: 0.3,
           nudgeMaxRetry: 12,
           highBufferWatchdogPeriod: 2,
-          backBufferLength: 16,
-          manifestLoadingMaxRetry: 10,
+          backBufferLength: 20,
+          manifestLoadingMaxRetry: 12,
           manifestLoadingRetryDelay: 600,
-          levelLoadingMaxRetry: 10,
+          levelLoadingMaxRetry: 12,
           levelLoadingRetryDelay: 600,
-          fragLoadingMaxRetry: 8,
+          fragLoadingMaxRetry: 10,
           fragLoadingRetryDelay: 450,
         });
         hlsRef.current = hls;
@@ -255,6 +260,12 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
             hls.liveSyncPosition > 0
           ) {
             video.currentTime = hls.liveSyncPosition;
+          } else if (video.seekable.length > 0) {
+            const minSeek = video.seekable.start(0);
+            const maxSeek = video.seekable.end(video.seekable.length - 1);
+            if (maxSeek - minSeek > safeDelaySeconds) {
+              video.currentTime = maxSeek - safeDelaySeconds;
+            }
           }
           setPlayerState("playing");
           video.play().catch(() => {
@@ -284,7 +295,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
                 if (
                   typeof hls.liveSyncPosition === "number" &&
                   hls.liveSyncPosition > 0 &&
-                  Math.abs(hls.liveSyncPosition - video.currentTime) > 5
+                  Math.abs(hls.liveSyncPosition - video.currentTime) > 8
                 ) {
                   video.currentTime = hls.liveSyncPosition;
                 } else if (video.buffered.length > 0) {
@@ -341,6 +352,13 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
               video.textTracks[i].mode = ccEnabledRef.current ? "showing" : "disabled";
             }
           }
+          if (video.seekable.length > 0) {
+            const minSeek = video.seekable.start(0);
+            const maxSeek = video.seekable.end(video.seekable.length - 1);
+            if (maxSeek - minSeek > safeDelaySeconds) {
+              video.currentTime = maxSeek - safeDelaySeconds;
+            }
+          }
         };
         video.addEventListener("loadedmetadata", onLoadedMetadata);
         setPlayerState("playing");
@@ -353,25 +371,43 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           video.removeEventListener("loadedmetadata", onLoadedMetadata);
         };
       }
-    }, [broadcastActive, hlsReady, generation, reloadNonce]);
+    }, [broadcastActive, hlsReady, generation, reloadNonce, safeDelaySeconds]);
 
-    // Track distance from live edge (DVR)
+    // Track distance from live edge and active buffered ahead cushion
     useEffect(() => {
       if (!broadcastActive || !hlsReady) return;
       const timer = setInterval(() => {
         const video = videoRef.current;
         const hls = hlsRef.current;
-        if (!video || !hls || typeof hls.liveSyncPosition !== "number") {
-          setBehindLiveSeconds(0);
-          onBehindLiveChange?.(0);
-          return;
+        if (!video) return;
+
+        let ahead = 0;
+        if (video.buffered.length > 0) {
+          for (let i = 0; i < video.buffered.length; i++) {
+            const s = video.buffered.start(i);
+            const e = video.buffered.end(i);
+            if (video.currentTime >= s - 0.5 && video.currentTime <= e + 0.5) {
+              ahead = Math.max(0, e - video.currentTime);
+              break;
+            }
+          }
+          if (ahead === 0) {
+            ahead = Math.max(0, video.buffered.end(video.buffered.length - 1) - video.currentTime);
+          }
         }
-        const delta = Math.max(0, Math.round(hls.liveSyncPosition - video.currentTime));
-        setBehindLiveSeconds(delta);
-        onBehindLiveChange?.(delta);
+        setBufferedAheadSeconds(ahead);
+
+        if (hls && typeof hls.liveSyncPosition === "number" && hls.liveSyncPosition > 0) {
+          const edgeDelta = Math.max(0, Math.round(hls.liveSyncPosition - video.currentTime + safeDelaySeconds));
+          setBehindLiveSeconds(edgeDelta);
+          onBehindLiveChange?.(edgeDelta);
+        } else {
+          setBehindLiveSeconds(safeDelaySeconds);
+          onBehindLiveChange?.(safeDelaySeconds);
+        }
       }, 1000);
       return () => clearInterval(timer);
-    }, [broadcastActive, hlsReady, generation]);
+    }, [broadcastActive, hlsReady, generation, safeDelaySeconds]);
 
     const showStandbyOverlay = !broadcastActive || !hlsReady || playerState === "restarting";
 
@@ -391,14 +427,14 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
         />
 
         {showStandbyOverlay && (
-          <div className="absolute inset-0 bg-[#0D0F12]/90 flex flex-col items-center justify-center text-center px-6 gap-2.5">
+          <div className="absolute inset-0 bg-[#0A0C10]/90 flex flex-col items-center justify-center text-center px-6 gap-2.5">
             {broadcastActive ? (
               <>
                 <RefreshCw className="w-7 h-7 text-rose-500 animate-spin" />
                 <p className="text-sm font-medium text-slate-100">
                   {playerState === "restarting"
                     ? "Reiniciando codificador FFmpeg e gerando segmentos .m3u8..."
-                    : "Conectando ao sinal ao vivo (.m3u8)..."}
+                    : "Carregando buffer seguro (>=15s) do sinal .m3u8..."}
                 </p>
                 {lastError && (
                   <p className="text-xs text-amber-300 max-w-md">{lastError}</p>
@@ -421,13 +457,19 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
         {!hideControls && (
           <>
             {!minimal && streamInfoText && (
-              <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-md bg-black/75 text-[11px] font-mono text-slate-200 tabular-nums pointer-events-none">
+              <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded bg-black/80 border border-white/10 text-[11px] font-mono text-slate-200 tabular-nums pointer-events-none">
                 {streamInfoText}
               </div>
             )}
 
+            {hlsReady && broadcastActive && (
+              <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded bg-black/80 border border-white/10 text-[11px] font-mono text-slate-300 tabular-nums pointer-events-none">
+                Delay {safeDelaySeconds}s · Buffer {bufferedAheadSeconds.toFixed(0)}s
+              </div>
+            )}
+
             <div className="absolute top-3 right-3 flex items-center gap-2 z-20">
-              {!minimal && behindLiveSeconds > 8 && (
+              {!minimal && behindLiveSeconds > safeDelaySeconds + 10 && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -436,7 +478,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
                   }}
                   className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer whitespace-nowrap tabular-nums"
                 >
-                  Voltar ao vivo (-{behindLiveSeconds}s)
+                  Sincronizar (-{behindLiveSeconds}s)
                 </button>
               )}
 
@@ -487,3 +529,4 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
 );
 
 export default LiveHlsPlayer;
+

@@ -145,8 +145,8 @@ export class HtmlOverlayCompositor {
   private port = 3000;
   private width = 1280;
   private height = 720;
-  private targetFps = 30;
-  private pipeFps = 30;
+  private targetFps = 60;
+  private pipeFps = 60;
   private idleMode = false;
   private captureMode: "screencast" | "screenshot" = "screencast";
   private screencastActive = false;
@@ -156,11 +156,9 @@ export class HtmlOverlayCompositor {
   private frameCounter = 0;
   private lastFpsTick = performance.now();
   private lastFrameAt = 0;
-  private lastAcceptedScreencastAt = 0;
   private latestPng: Buffer = TRANSPARENT_1X1_PNG;
-  private latestPngHash = "";
-  private maxCaptureWidthOverride: number | null = null;
   private lastError: string | null = null;
+  private readonly PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
   private readonly browserInfo: { path: string; isHeadlessShell: boolean } | null;
 
@@ -197,21 +195,6 @@ export class HtmlOverlayCompositor {
     return { width: maxWidth, height: maxHeight };
   }
 
-  public setLiveCaptureLimits(opts: { maxWidth?: number | null; targetFps?: number }): void {
-    if (opts.maxWidth !== undefined) {
-      this.maxCaptureWidthOverride =
-        opts.maxWidth && opts.maxWidth >= 320 ? Math.min(1920, Math.round(opts.maxWidth)) : null;
-    }
-    if (opts.targetFps !== undefined) {
-      const next = Math.max(1, Math.min(30, Math.round(opts.targetFps)));
-      this.targetFps = next;
-      this.pipeFps = next;
-    }
-    if (this.isActive()) {
-      void this.applyCaptureMode();
-    }
-  }
-
   public getStatus(): CompositorStatus {
     return {
       available: this.isAvailable(),
@@ -228,18 +211,18 @@ export class HtmlOverlayCompositor {
     };
   }
 
-  public async start(port: number, width: number, height: number, targetFps = 30): Promise<boolean> {
+  public async start(port: number, width: number, height: number, targetFps = 60): Promise<boolean> {
     this.port = port;
     this.width = Math.max(320, Math.min(1920, Math.round(width)));
     this.height = Math.max(180, Math.min(1080, Math.round(height)));
-    const nextFps = Math.max(1, Math.min(30, Math.round(targetFps)));
+    const nextFps = Math.max(2, Math.min(60, Math.round(targetFps)));
     const fpsChanged = nextFps !== this.targetFps;
     this.targetFps = nextFps;
     this.pipeFps = nextFps;
 
     if (!this.browserInfo) {
       this.lastError = "Nenhum navegador Chrome, Edge ou Chromium encontrado no sistema.";
-      console.warn("[VTX Overlay]", this.lastError);
+      console.warn("[Overlay HTML -> FFmpeg]", this.lastError);
       return false;
     }
 
@@ -255,12 +238,12 @@ export class HtmlOverlayCompositor {
       await this.launchBrowser();
       await this.applyCaptureMode();
       console.log(
-        `[VTX Overlay] Ativo via CDP nativo (${path.basename(this.browserInfo.path)} · ${this.captureMode}) · ${this.width}x${this.height} @ ${this.targetFps}fps`
+        `[Overlay HTML -> FFmpeg] Ativo via CDP nativo (${path.basename(this.browserInfo.path)} · ${this.captureMode}) · ${this.width}x${this.height} @ ${this.targetFps}fps`
       );
       return true;
     } catch (err: any) {
       this.lastError = err?.message || "Falha ao iniciar compositor HTML via CDP.";
-      console.error("[VTX Overlay] Erro:", this.lastError);
+      console.error("[Overlay HTML -> FFmpeg] Erro:", this.lastError);
       await this.cleanup();
       if (this.running) {
         this.scheduleRestart();
@@ -471,10 +454,9 @@ export class HtmlOverlayCompositor {
     const debugPort = await getFreePort();
     this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fplayout_cdp_"));
 
+    const rasterThreads = Math.max(2, Math.min(4, os.cpus().length || 2));
     const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
     const useSoftwareGpu = process.platform === "linux" && !forceLinuxGpu;
-    const hostCores = os.cpus().length || 2;
-    const rasterThreads = useSoftwareGpu ? Math.max(1, Math.min(2, hostCores - 1)) : Math.max(2, Math.min(4, hostCores));
 
     const args = [
       this.browserInfo.isHeadlessShell ? "--headless" : "--headless=new",
@@ -483,18 +465,14 @@ export class HtmlOverlayCompositor {
       "--disable-dev-shm-usage",
       ...(useSoftwareGpu
         ? ["--disable-gpu", "--disable-gpu-sandbox"]
-        : [
-            "--ignore-gpu-blocklist",
-            "--enable-gpu-rasterization",
-            "--enable-zero-copy",
-            "--disable-frame-rate-limit",
-            "--disable-gpu-vsync",
-          ]),
+        : ["--ignore-gpu-blocklist", "--enable-gpu-rasterization", "--enable-zero-copy"]),
       `--num-raster-threads=${rasterThreads}`,
       "--disable-extensions",
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
       "--disable-backgrounding-occluded-windows",
+      "--disable-frame-rate-limit",
+      "--disable-gpu-vsync",
       "--disable-features=TranslateUI",
       "--mute-audio",
       "--autoplay-policy=no-user-gesture-required",
@@ -606,44 +584,22 @@ export class HtmlOverlayCompositor {
       url: `http://127.0.0.1:${this.port}/?overlay=true&compositor=true`
     });
 
-    // Wait briefly and retry initial capture until React mounts /api/overlays so latestPng is never stuck at 68B
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await new Promise((r) => setTimeout(r, attempt === 0 ? 450 : 300));
-      try {
-        const shot = await this.sendCdp("Page.captureScreenshot", {
-          format: "png",
-          fromSurface: true,
-          captureBeyondViewport: false,
-          optimizeForSpeed: true
-        });
-        if (shot?.data) {
-          const buf = Buffer.from(shot.data, "base64");
-          if (this.hasPngHeader(buf)) {
-            this.latestPng = buf;
-            this.latestPngHash = this.computeFastHash(buf);
-            this.lastFrameAt = performance.now();
-            this.lastError = null;
-            if (buf.length > 1024) break;
-          }
-        }
-      } catch {
-        break;
-      }
-    }
-  }
+    await new Promise((r) => setTimeout(r, 900));
 
-  private hasPngHeader(buf: Buffer): boolean {
-    return (
-      buf.length > 64 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    );
+    // Grab first frame immediately so FFmpeg initializes cleanly at WxH RGBA
+    try {
+      const shot = await this.sendCdp("Page.captureScreenshot", {
+        format: "png",
+        fromSurface: true,
+        optimizeForSpeed: true
+      });
+      if (shot?.data) {
+        const buf = Buffer.from(shot.data, "base64");
+        if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
+          this.latestPng = buf;
+        }
+      }
+    } catch {}
   }
 
   private stopPollingLoop() {
@@ -660,46 +616,28 @@ export class HtmlOverlayCompositor {
     }
   }
 
-  private computeFastHash(buf: Buffer): string {
-    // Ultra-fast sampled FNV-1a signature (length + header/mid/tail bytes) to skip identical PNG frames in ~0.01ms
-    let hash = 2166136261 ^ buf.length;
-    const step = Math.max(1, Math.floor(buf.length / 256));
-    for (let i = 0; i < buf.length; i += step) {
-      hash ^= buf[i];
-      hash = Math.imul(hash, 16777619);
-    }
-    return `${buf.length}:${(hash >>> 0).toString(16)}`;
-  }
-
   private recordAcceptedFrame(buf: Buffer) {
-    const now = performance.now();
-    this.lastFrameAt = now;
+    this.latestPng = buf;
     this.lastError = null;
+    this.lastFrameAt = performance.now();
     this.frameCounter++;
+    const now = this.lastFrameAt;
     if (now - this.lastFpsTick >= 1000) {
       this.actualFps = Number(((this.frameCounter * 1000) / (now - this.lastFpsTick)).toFixed(1));
       this.frameCounter = 0;
       this.lastFpsTick = now;
     }
-
-    const sig = this.computeFastHash(buf);
-    if (sig === this.latestPngHash) {
-      return;
-    }
-    this.latestPngHash = sig;
-    this.latestPng = buf;
   }
 
   private getScreencastDimensions(): { maxWidth: number; maxHeight: number } {
+    // On CPU-only Linux hosts, cap screencast encode to 1280x720 (55% fewer pixels, much higher overlay FPS);
+    // FFmpeg scales the RGBA alpha canvas cleanly to output resolution. GPU hosts keep full native resolution.
     const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
-    const capWidth =
-      this.maxCaptureWidthOverride ??
-      (process.platform === "linux" && !forceLinuxGpu && this.width > 1280 ? 1280 : this.width);
-    if (this.width > capWidth) {
+    if (process.platform === "linux" && !forceLinuxGpu && this.width > 1280) {
       const ratio = this.height / Math.max(1, this.width);
       return {
-        maxWidth: capWidth,
-        maxHeight: Math.max(180, Math.round(capWidth * ratio))
+        maxWidth: 1280,
+        maxHeight: Math.max(180, Math.round(1280 * ratio))
       };
     }
     return { maxWidth: this.width, maxHeight: this.height };
@@ -723,18 +661,9 @@ export class HtmlOverlayCompositor {
     if (!params.data) return;
     this.screencastSawFrame = true;
     this.clearScreencastWatchdog();
-
-    // Pace accepted frames to targetFps (up to 30 FPS) so 60Hz animations never saturate encoding
-    const now = performance.now();
-    const minIntervalMs = this.idleMode ? 2000 : Math.max(28, Math.floor(1000 / Math.max(1, this.targetFps)) - 2);
-    if (now - this.lastAcceptedScreencastAt < minIntervalMs) {
-      return;
-    }
-    this.lastAcceptedScreencastAt = now;
-
     try {
       const buf = Buffer.from(params.data, "base64");
-      if (this.hasPngHeader(buf)) {
+      if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
         this.recordAcceptedFrame(buf);
       }
     } catch {}
@@ -794,7 +723,6 @@ export class HtmlOverlayCompositor {
       this.startCaptureLoop();
       return;
     }
-    // Event-driven CDP screencast delivers true 30 FPS on DOM updates and ~0% CPU on static overlays
     const ok = await this.startScreencast();
     if (!ok) {
       this.startCaptureLoop();
@@ -806,7 +734,9 @@ export class HtmlOverlayCompositor {
     let nextTickAt = performance.now();
     const tick = async () => {
       if (!this.running || this.screencastActive) return;
-      const effectiveFps = this.idleMode ? 0.35 : Math.max(1, Math.min(30, this.targetFps));
+      const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
+      const isCpuLinux = process.platform === "linux" && !forceLinuxGpu;
+      const effectiveFps = this.idleMode ? 0.25 : isCpuLinux ? Math.min(6, this.targetFps) : Math.min(15, this.targetFps);
       const intervalMs = 1000 / Math.max(0.2, effectiveFps);
       nextTickAt += intervalMs;
 
@@ -823,10 +753,10 @@ export class HtmlOverlayCompositor {
       let delay: number;
       if (this.idleMode) {
         delay = Math.max(3000, Math.round(nextTickAt - now));
-      } else if (elapsed <= intervalMs * 0.9) {
-        delay = Math.max(4, Math.round(nextTickAt - now));
+      } else if (elapsed <= intervalMs * 0.85) {
+        delay = Math.max(16, Math.round(nextTickAt - now));
       } else {
-        delay = 8;
+        delay = isCpuLinux ? 60 : 12;
         nextTickAt = now + delay;
       }
 
@@ -837,7 +767,7 @@ export class HtmlOverlayCompositor {
     };
     this.loopTimer = setTimeout(() => {
       void tick();
-    }, 33);
+    }, 50);
     this.loopTimer.unref?.();
   }
 
@@ -857,7 +787,7 @@ export class HtmlOverlayCompositor {
       );
       if (shot?.data) {
         const buf = Buffer.from(shot.data, "base64");
-        if (this.hasPngHeader(buf)) {
+        if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
           this.recordAcceptedFrame(buf);
         }
       }

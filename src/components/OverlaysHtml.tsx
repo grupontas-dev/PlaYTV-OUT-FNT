@@ -158,7 +158,7 @@ function populateOverlayPlaceholders(rawCode: string, currentTitle: string, next
 
 function buildSandboxedHtmlDoc(populatedCode: string): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const injectedHead = `${origin ? `<base href="${origin}/" />` : ""}<style id="vtx-overlay-transparency">html, body { background: transparent !important; background-color: transparent !important; margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; pointer-events: none !important; }</style>`;
+  const injectedHead = `${origin ? `<base href="${origin}/" />` : ""}<style id="fplayout-overlay-transparency">html, body { background: transparent !important; background-color: transparent !important; margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; pointer-events: none !important; }</style>`;
 
   if (/<!doctype|<html\b/i.test(populatedCode)) {
     if (/<head[^>]*>/i.test(populatedCode)) {
@@ -446,7 +446,8 @@ export default function OverlaysHtml() {
     hlsReady: boolean;
     active: boolean;
     lastError: string | null;
-  }>({ generation: 1, hlsReady: false, active: true, lastError: null });
+    hlsDelaySeconds: number;
+  }>({ generation: 1, hlsReady: false, active: true, lastError: null, hlsDelaySeconds: 15 });
   const [scale, setScale] = useState(1);
 
   useEffect(() => {
@@ -491,7 +492,7 @@ export default function OverlaysHtml() {
     }
     if (params.get("compositor") === "true") {
       setIsCompositorMode(true);
-      const compStyleId = "vtx-compositor-optimizations";
+      const compStyleId = "ffmpeg-compositor-optimizations";
       if (!document.getElementById(compStyleId)) {
         const el = document.createElement("style");
         el.id = compStyleId;
@@ -500,51 +501,33 @@ export default function OverlaysHtml() {
             backdrop-filter: none !important;
             -webkit-backdrop-filter: none !important;
           }
-          #global-1080p-virtual-viewport,
-          #auto-watermark-layer,
-          #auto-lower-third-layer,
-          #auto-rating-badge-layer {
-            will-change: transform, opacity;
-            backface-visibility: hidden;
-          }
-          .animate-pulse, .animate-ping, .animate-bounce {
-            animation: none !important;
-          }
         `;
         document.head.appendChild(el);
       }
     }
   }, []);
 
-  // Poll overlay state with raw-text deduplication so React skips unchanged frames (~0 wasted repaints)
-  const lastPayloadRef = useRef<string>("");
+  // Poll overlay state for the internal FFmpeg compositor
   useEffect(() => {
     if (isLiveViewer) return;
-    let active = true;
     const fetchOverlays = async () => {
       try {
         const res = await fetch("/api/overlays");
-        if (res.ok && active) {
-          const text = await res.text();
-          if (text !== lastPayloadRef.current) {
-            lastPayloadRef.current = text;
-            setData(JSON.parse(text));
-          }
+        if (res.ok) {
+          const json = await res.json();
+          setData(json);
         }
       } catch (err) {
         console.error("Erro ao ler dados do compositor:", err);
       }
     };
 
-    void fetchOverlays();
+    fetchOverlays();
     const interval = setInterval(() => {
       if (!isCompositorMode && typeof document !== "undefined" && document.hidden) return;
-      void fetchOverlays();
-    }, isCompositorMode ? 400 : 1200);
-    return () => {
-      active = false;
-      clearInterval(interval);
-    };
+      fetchOverlays();
+    }, isCompositorMode ? 750 : 1500);
+    return () => clearInterval(interval);
   }, [isLiveViewer, isCompositorMode]);
 
   // Poll FFmpeg live encoder status for /live (.m3u8) viewer
@@ -560,6 +543,10 @@ export default function OverlaysHtml() {
             hlsReady: Boolean(json.broadcast?.hlsReady),
             active: Boolean(json.broadcast?.active),
             lastError: json.broadcast?.lastError || null,
+            hlsDelaySeconds: Math.max(
+              15,
+              Number(json.hlsDelaySeconds ?? json.encoder?.hlsDelaySeconds ?? 15)
+            ),
           });
         }
       } catch {
@@ -584,6 +571,7 @@ export default function OverlaysHtml() {
           generation={hlsStatus.generation}
           hlsReady={hlsStatus.hlsReady}
           broadcastActive={hlsStatus.active}
+          hlsDelaySeconds={hlsStatus.hlsDelaySeconds}
           muted={isMuted}
           onMutedChange={setIsMuted}
           lastError={hlsStatus.lastError}
@@ -609,7 +597,7 @@ export default function OverlaysHtml() {
     data.showAutoWatermark !== false &&
     isOnAir &&
     (!data.autoWatermarkProgramOnly || (!data.isBreakActive && Boolean(data.currentContent)));
-  const wmText = (data.autoWatermarkText || data.stationName || "VTX").trim();
+  const wmText = (data.autoWatermarkText || data.stationName || "FPLAYOUT").trim();
   const wmImageUrl = (data.autoWatermarkImageUrl || "").trim();
   const wmPos = getCornerClasses(data.autoWatermarkPosition || "top-right");
   const wmColor = data.autoWatermarkColor || "#6366f1";
@@ -673,8 +661,8 @@ export default function OverlaysHtml() {
               ) : (
                 <div className="flex items-center gap-3 px-5 py-2.5 rounded-full bg-slate-950/65 border border-white/15 shadow-[0_6px_20px_rgba(0,0,0,0.45)]">
                   <span
-                    className="w-3 h-3 rounded-full shrink-0"
-                    style={{ backgroundColor: wmColor }}
+                    className="w-3 h-3 rounded-full animate-pulse shrink-0"
+                    style={{ backgroundColor: wmColor, boxShadow: `0 0 12px ${wmColor}` }}
                   />
                   <span className="text-lg font-black tracking-[0.18em] uppercase font-mono text-white/95 whitespace-nowrap">
                     {wmText}

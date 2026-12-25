@@ -7,9 +7,6 @@ import fs from "fs";
 import path from "path";
 import { spawn, spawnSync } from "child_process";
 import type { Writable } from "stream";
-import type { EncoderHardwareId } from "../../src/types.js";
-import type { EncoderSpeedPreset } from "./hardware.js";
-import { buildGstreamerMasterPipelineArgs, detectGstreamerRuntime } from "./gstreamer.js";
 
 export type ActiveSignalLayer = "offline" | "media" | "obs_live";
 
@@ -93,17 +90,32 @@ export class RawFrameQueue {
 
   public pushVideoData(chunk: Buffer): void {
     if (this.closed || !chunk || chunk.length === 0) return;
-    let combined = this.videoRemainder.length > 0 ? Buffer.concat([this.videoRemainder, chunk]) : chunk;
+
+    // Fast path: exact aligned frame with empty remainder avoids intermediate concat allocation
+    if (this.videoRemainder.length === 0 && chunk.length === this.frameBytes) {
+      const frame = Buffer.from(chunk);
+      if (this.videoFrames.length >= this.maxFrames) {
+        this.videoFrames.shift();
+      }
+      this.videoFrames.push(frame);
+      this.hadFrame = true;
+      if (!this.firstFrameFired) {
+        this.firstFrameFired = true;
+        this.onFirstFrame?.();
+      }
+      if (this.videoFrames.length >= this.maxFrames && !this.videoPaused) {
+        this.videoPaused = true;
+        this.onPauseVideo?.();
+      }
+      return;
+    }
+
+    const combined = this.videoRemainder.length > 0 ? Buffer.concat([this.videoRemainder, chunk]) : chunk;
     let offset = 0;
 
     while (offset + this.frameBytes <= combined.length) {
-      let frame: Buffer;
-      if (this.videoRemainder.length === 0 && offset === 0 && chunk.length === this.frameBytes) {
-        frame = chunk;
-      } else {
-        frame = Buffer.allocUnsafe(this.frameBytes);
-        combined.copy(frame, 0, offset, offset + this.frameBytes);
-      }
+      const frame = Buffer.allocUnsafe(this.frameBytes);
+      combined.copy(frame, 0, offset, offset + this.frameBytes);
       offset += this.frameBytes;
 
       if (this.videoFrames.length >= this.maxFrames) {
@@ -389,19 +401,14 @@ export interface MasterEncoderStartOptions {
   hlsPlaylistPath: string;
   hlsSegmentPattern: string;
   hlsListSize: number;
-  hlsSegmentSeconds?: number;
-  outputMode?: "multi_ts" | "hls_only";
-  onMpegtsData?: (chunk: Buffer) => void;
+  encoderPreInputArgs: string[];
+  encoderPostFilterSuffix: string;
+  encoderArgs: string[];
   codecName: string;
-  bitrateKbps?: number;
-  hardware?: EncoderHardwareId;
-  speedPreset?: EncoderSpeedPreset;
-  cpuThreads?: number;
   audioKbps: number;
   useOverlayPipe: boolean;
   overlayWidth?: number;
   overlayHeight?: number;
-  overlayFps?: number;
   onStats?: (stats: { fps?: string; bitrate?: string; speed?: string }) => void;
   onError?: (msg: string) => void;
   onClose?: (code: number | null, stderrTail: string) => void;
@@ -438,13 +445,8 @@ export class MasterSignalGenerator {
   private masterVideoIn: Writable | null = null;
   private masterAudioIn: Writable | null = null;
   private masterOverlayIn: Writable | null = null;
-  private masterCodec = "x264enc";
+  private masterCodec = "libx264";
   private masterUsesOverlay = false;
-  private statsCallback: ((stats: { fps?: string; bitrate?: string; speed?: string }) => void) | null = null;
-  private statsInterval: NodeJS.Timeout | null = null;
-  private statsBytesOut = 0;
-  private statsTicksBase = 0;
-  private statsStartedAt = 0;
 
   private clockTimer: NodeJS.Timeout | null = null;
   private nextTickAt = 0;
@@ -463,7 +465,7 @@ export class MasterSignalGenerator {
   private obsConnected = false;
 
   private overlayFrameProvider: (() => Buffer) | null = null;
-  private overlayEveryNTicks = 1;
+  private overlayEveryNTicks = 4;
   private overlayTickCounter = 0;
   private overlayInputWidth = 1920;
   private overlayInputHeight = 1080;
@@ -538,140 +540,181 @@ export class MasterSignalGenerator {
   public startMasterEncoder(opts: MasterEncoderStartOptions): boolean {
     this.stopMasterEncoder(true);
     this.configure(opts.width, opts.height, opts.fps, this.slateImagePath);
+    this.masterCodec = opts.codecName;
+    this.masterUsesOverlay = opts.useOverlayPipe;
 
-    const gst = detectGstreamerRuntime(false);
-    if (!gst.available) {
-      opts.onError?.(
-        "GStreamer (gst-launch-1.0) não está instalado neste ambiente. Suba no container Docker para gerar e enviar o feed ao vivo."
-      );
-      return false;
-    }
+    const segTime = Math.max(2, Math.min(4, opts.keyintSeconds));
+    const hlsListSize = Math.max(24, Math.round(opts.hlsListSize || 45));
+    const videoQueueSize = opts.width >= 1920 ? "64" : "48";
+    const postSuffix = opts.encoderPostFilterSuffix || ",format=yuv420p";
 
-    if (gst.missingRequired.length > 0) {
-      opts.onError?.(
-        `Plugins GStreamer obrigatórios ausentes: ${gst.missingRequired.join(", ")}`
-      );
-      return false;
-    }
-
-    const canOverlay =
-      opts.useOverlayPipe &&
-      Boolean(gst.plugins.find((p) => p.name === "pngdec")?.available) &&
-      Boolean(gst.plugins.find((p) => p.name === "compositor")?.available);
-
-    this.masterUsesOverlay = canOverlay;
-
-    const requestedOvFps =
-      opts.overlayFps && opts.overlayFps >= 1
-        ? Math.min(30, Math.round(opts.overlayFps))
-        : Math.min(30, opts.fps);
-    const targetOverlayFps = Math.max(1, Math.min(opts.fps, requestedOvFps));
+    const isCpuFullHd60 = opts.codecName === "libx264" && opts.width >= 1920 && opts.fps >= 50;
+    const targetOverlayFps = isCpuFullHd60 ? 10 : Math.max(2, Math.min(30, opts.fps));
     this.overlayEveryNTicks = Math.max(1, Math.round(opts.fps / targetOverlayFps));
+    const overlayPipeFps = Math.max(1, Math.round(opts.fps / this.overlayEveryNTicks));
     this.overlayTickCounter = 0;
 
     const ovW = opts.overlayWidth && opts.overlayWidth >= 16 ? Math.round(opts.overlayWidth) : opts.width;
     const ovH = opts.overlayHeight && opts.overlayHeight >= 16 ? Math.round(opts.overlayHeight) : opts.height;
     this.overlayInputWidth = ovW;
     this.overlayInputHeight = ovH;
-    const primeOverlayPng = canOverlay ? this.ensureBlankOverlayPng(ovW, ovH) : null;
+    const primeOverlayPng = opts.useOverlayPipe ? this.ensureBlankOverlayPng(ovW, ovH) : null;
 
-    const useMultiTs = opts.outputMode !== "hls_only" && typeof opts.onMpegtsData === "function";
+    const args: string[] = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-stats",
+      "-nostdin",
+      ...opts.encoderPreInputArgs,
+      // Input 0: Master raw yuv420p video bus
+      "-thread_queue_size",
+      videoQueueSize,
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "yuv420p",
+      "-s",
+      `${opts.width}x${opts.height}`,
+      "-r",
+      String(opts.fps),
+      "-i",
+      "pipe:0",
+      // Input 1: Master raw 48kHz stereo PCM audio bus (low probesize avoids startup pipe deadlock)
+      "-probesize",
+      "32",
+      "-analyzeduration",
+      "0",
+      "-thread_queue_size",
+      "256",
+      "-f",
+      "s16le",
+      "-ar",
+      String(SAMPLE_RATE),
+      "-ac",
+      String(CHANNELS),
+      "-i",
+      "pipe:3",
+    ];
 
-    const { args, encoderElement } = buildGstreamerMasterPipelineArgs({
-      width: opts.width,
-      height: opts.height,
-      fps: opts.fps,
-      bitrateKbps: opts.bitrateKbps || 4500,
-      audioKbps: opts.audioKbps,
-      keyintSeconds: opts.keyintSeconds,
-      hardware: opts.hardware || "auto",
-      speedPreset: opts.speedPreset || "ultrafast",
-      cpuThreads: opts.cpuThreads,
-      useOverlayPipe: canOverlay,
-      overlayWidth: ovW,
-      overlayHeight: ovH,
-      overlayFps: targetOverlayFps,
-      outputMode: useMultiTs ? "multi_ts" : "hls_only",
-      hlsPlaylistPath: opts.hlsPlaylistPath,
-      hlsSegmentPattern: opts.hlsSegmentPattern,
-      hlsSegmentSeconds: opts.hlsSegmentSeconds,
-      hlsListSize: opts.hlsListSize,
-    });
-    this.masterCodec = encoderElement;
+    if (opts.useOverlayPipe) {
+      // Input 2: Independent HTML/CDP PNG RGBA overlay layer (low probesize + exact lockstep rate)
+      args.push(
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-thread_queue_size",
+        "64",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-r",
+        String(overlayPipeFps),
+        "-i",
+        "pipe:4"
+      );
+      const needsScale = ovW !== opts.width || ovH !== opts.height;
+      const overlayChain = needsScale
+        ? `[2:v]scale=${opts.width}:${opts.height}:flags=fast_bilinear[ov];[0:v][ov]overlay=0:0:shortest=0:format=yuv420:eval=init${postSuffix}[vout]`
+        : `[0:v][2:v]overlay=0:0:shortest=0:format=yuv420:eval=init${postSuffix}[vout]`;
+      args.push("-filter_complex", overlayChain, "-map", "[vout]", "-map", "1:a:0");
+    } else {
+      args.push("-map", "0:v:0", "-map", "1:a:0");
+      const vf = postSuffix.replace(/^,/, "");
+      if (vf) args.push("-vf", vf);
+    }
 
-    const stdoutMode = useMultiTs ? "pipe" : "ignore";
-    const stdioConfig: any[] = canOverlay
-      ? ["pipe", stdoutMode, "pipe", "pipe", "pipe"]
-      : ["pipe", stdoutMode, "pipe", "pipe"];
+    // Single continuous HLS output with 1s segments and zero buffering latency
+    args.push(
+      "-vsync",
+      "cfr",
+      ...opts.encoderArgs,
+      "-c:a",
+      "aac",
+      "-b:a",
+      `${opts.audioKbps}k`,
+      "-ar",
+      String(SAMPLE_RATE),
+      "-ac",
+      String(CHANNELS),
+      "-flush_packets",
+      "1",
+      "-avioflags",
+      "direct",
+      "-f",
+      "hls",
+      "-hls_time",
+      String(segTime),
+      "-hls_list_size",
+      String(hlsListSize),
+      "-hls_delete_threshold",
+      "6",
+      "-hls_flags",
+      "delete_segments+independent_segments+program_date_time+omit_endlist",
+      "-hls_segment_filename",
+      opts.hlsSegmentPattern,
+      opts.hlsPlaylistPath
+    );
+
+    const stdioConfig: any[] = opts.useOverlayPipe
+      ? ["pipe", "ignore", "pipe", "pipe", "pipe"]
+      : ["pipe", "ignore", "pipe", "pipe"];
 
     try {
-      const proc = spawn("gst-launch-1.0", args, { stdio: stdioConfig });
+      const proc = spawn("ffmpeg", args, { stdio: stdioConfig });
       this.masterProc = proc;
       this.masterVideoIn = proc.stdin || null;
       this.masterAudioIn = (proc.stdio[3] as Writable) || null;
-      this.masterOverlayIn = canOverlay ? ((proc.stdio[4] as Writable) || null) : null;
-
-      this.statsCallback = opts.onStats || null;
-      this.statsBytesOut = 0;
-      this.statsTicksBase = this.clockTicks;
-      this.statsStartedAt = Date.now();
-      this.statsInterval = setInterval(() => {
-        if (!this.statsCallback) return;
-        const now = Date.now();
-        const dt = Math.max(0.25, (now - this.statsStartedAt) / 1000);
-        const tickDelta = this.clockTicks - this.statsTicksBase;
-        const actualFps = tickDelta / dt;
-        const speed = actualFps / Math.max(1, this.fps);
-        const kbps = Math.round(((this.statsBytesOut * 8) / 1000) / dt);
-        this.statsTicksBase = this.clockTicks;
-        this.statsBytesOut = 0;
-        this.statsStartedAt = now;
-        this.statsCallback({
-          fps: actualFps.toFixed(1),
-          bitrate: `${kbps}kbits/s`,
-          speed: `${speed.toFixed(3)}x`,
-        });
-      }, 1500);
-      this.statsInterval.unref?.();
-
-      if (useMultiTs && proc.stdout && opts.onMpegtsData) {
-        const onData = opts.onMpegtsData;
-        proc.stdout.on("data", (chunk: Buffer) => {
-          if (this.masterProc !== proc) return;
-          this.statsBytesOut += chunk.length;
-          onData(chunk);
-        });
-        proc.stdout.on("error", () => {});
-      }
+      this.masterOverlayIn = opts.useOverlayPipe ? ((proc.stdio[4] as Writable) || null) : null;
 
       this.masterVideoIn?.on("error", () => {});
       this.masterAudioIn?.on("error", () => {});
       this.masterOverlayIn?.on("error", () => {});
 
-      // Prime audio & overlay pipes immediately so GStreamer prerolls cleanly
+      // Prime audio and overlay pipes immediately so FFmpeg avformat_open_input completes in <5ms
       try {
         const primeAudioBytes = Math.ceil(SAMPLE_RATE / opts.fps) * BYTES_PER_SAMPLE_FRAME * 6;
         if (this.masterAudioIn && !this.masterAudioIn.destroyed) {
           this.masterAudioIn.write(Buffer.alloc(primeAudioBytes, 0));
         }
         if (this.masterOverlayIn && !this.masterOverlayIn.destroyed && primeOverlayPng) {
-          const initialOv = this.getSafeOverlayFrame();
-          this.masterOverlayIn.write(initialOv);
-          this.masterOverlayIn.write(initialOv);
+          this.masterOverlayIn.write(primeOverlayPng);
+          this.masterOverlayIn.write(primeOverlayPng);
         }
-      } catch {}
+      } catch {
+        // ignore startup pipe race
+      }
 
       const stderrHistory: string[] = [];
       proc.stderr?.on("data", (chunk: Buffer) => {
         if (this.masterProc !== proc) return;
         const text = chunk.toString("utf8");
+        const fpsMatch = text.match(/fps=\s*([\d.]+)/);
+        const brMatch = text.match(/bitrate=\s*([^\s]+)/);
+        const spMatch = text.match(/speed=\s*([^\s]+)/);
+        if (fpsMatch || brMatch || spMatch) {
+          opts.onStats?.({
+            fps: fpsMatch?.[1],
+            bitrate: brMatch?.[1],
+            speed: spMatch?.[1],
+          });
+        }
         for (const rawLine of text.split(/\r?\n/)) {
           const line = rawLine.trim();
-          if (!line || /pipeline is prerolling|redistribute latency/i.test(line)) continue;
+          if (
+            !line ||
+            /^frame=\s*\d+/.test(line) ||
+            /Guessed Channel Layout/i.test(line) ||
+            /not enough frames to estimate rate/i.test(line)
+          ) {
+            continue;
+          }
           stderrHistory.push(line);
           if (stderrHistory.length > 12) stderrHistory.shift();
         }
-        if (/error|failed|not-negotiated|no element/i.test(text)) {
+        if (/error|failed|cannot|invalid|unsupported/i.test(text) && !/queue blocking/i.test(text)) {
           const msg = (stderrHistory.slice(-2).join(" | ") || text.trim()).slice(0, 240);
           opts.onError?.(msg);
         }
@@ -700,18 +743,13 @@ export class MasterSignalGenerator {
       this.startClock();
       return true;
     } catch (err: any) {
-      opts.onError?.(err?.message || "Falha ao iniciar encoder mestre GStreamer");
+      opts.onError?.(err?.message || "Falha ao iniciar gerador mestre HLS");
       return false;
     }
   }
 
   public stopMasterEncoder(immediate = false) {
     this.stopClock();
-    if (this.statsInterval) {
-      clearInterval(this.statsInterval);
-      this.statsInterval = null;
-    }
-    this.statsCallback = null;
     const proc = this.masterProc;
     this.masterProc = null;
     this.masterVideoIn = null;
@@ -761,9 +799,9 @@ export class MasterSignalGenerator {
       if (!this.masterProc || !this.masterVideoIn || this.masterVideoIn.destroyed) return;
 
       const now = performance.now();
-      const maxVideoBackpressure = this.frameBytes * 6; // absorbs micro-jitter without inflating latency
+      const maxVideoBackpressure = this.frameBytes * 4; // ~12MB at 1080p60: keep latency low & RAM flat
       const maxAudioBackpressure = 256 * 1024;
-      const maxOverlayBackpressure = 6 * 1024 * 1024;
+      const maxOverlayBackpressure = 2 * 1024 * 1024;
 
       const videoBlocked = this.masterVideoIn.writableLength > maxVideoBackpressure;
       const audioBlocked = Boolean(
@@ -775,20 +813,18 @@ export class MasterSignalGenerator {
           this.masterOverlayIn.writableLength > maxOverlayBackpressure
       );
 
-      // Never drop main video/audio because of overlay backpressure — skip only that overlay frame!
       if (videoBlocked || audioBlocked) {
         this.droppedTicks += 1;
         this.nextTickAt = now + intervalMs;
       } else {
         const audioBytesNeeded = this.getAudioBytesForNextTick();
         const silentAudio = this.getSilentBuffer(audioBytesNeeded);
-        const maxHoldTicks = Math.max(30, this.fps * 3); // Hold last frame across up to 3s micro-jitter; hard-cut only on EOF/offline/real stall
+        const maxHoldTicks = Math.max(30, this.fps * 3);
 
         let videoFrame: Buffer = this.slateFrame;
         let audioChunk: Buffer = silentAudio;
         let nextLayer: ActiveSignalLayer = "offline";
 
-        // Layer priority: OBS Live > Active Media > Instant Hard Cut to Offline Slate
         if (this.obsConnected && this.obsQueue) {
           const obsRes = this.obsQueue.popVideoFrameOrHold(maxHoldTicks);
           if (obsRes) {
@@ -826,11 +862,11 @@ export class MasterSignalGenerator {
             this.masterAudioIn.write(audioChunk);
           }
           if (
+            !overlayBlocked &&
             this.masterOverlayIn &&
             !this.masterOverlayIn.destroyed &&
             this.masterOverlayIn.writable &&
-            !overlayBlocked &&
-            (this.overlayEveryNTicks === 1 || this.overlayTickCounter % this.overlayEveryNTicks === 0)
+            this.overlayTickCounter % this.overlayEveryNTicks === 0
           ) {
             this.masterOverlayIn.write(this.getSafeOverlayFrame());
           }
@@ -930,10 +966,8 @@ export class MasterSignalGenerator {
       "-loglevel",
       "warning",
       "-nostdin",
-      "-threads",
-      "1",
       "-thread_queue_size",
-      "256",
+      "512",
       "-fflags",
       "+genpts+discardcorrupt",
     ];

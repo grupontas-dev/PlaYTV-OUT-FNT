@@ -135,16 +135,6 @@ export interface PlayoutConfig {
   renderBufferSeconds?: number;
   encoderHardware?: "auto" | "cpu" | "nvenc" | "qsv" | "amf" | "vaapi" | "videotoolbox";
   encoderPreset?: "ultrafast" | "veryfast" | "fast" | "medium";
-  encoderCpuThreads?: number; // 0 = auto (reserves 1 core)
-  outputMode?: "multi_ts" | "hls_only";
-  hlsSegmentSeconds?: 2 | 4 | 6 | 10;
-  hlsListSize?: number;
-  ringBufferMb?: number;
-  overlayCompositorEnabled?: boolean;
-  overlayCaptureFps?: number;
-  overlayCaptureWidth?: number; // 0/undefined = auto (1280 cap on CPU Linux)
-  vtxEngineInitialized?: boolean;
-  vtxOverlay30Initialized?: boolean;
   rtmpPushUrl?: string;
   rtmpPushPreset?: "480p" | "720p" | "1080p";
   rtmpIngestEnabled?: boolean;
@@ -154,16 +144,7 @@ export interface PlayoutConfig {
   autoBroadcastOnBoot?: boolean;
   autoLaunchServices?: Record<string, boolean>;
   offlineSlateUpdatedAt?: number;
-
-  // Saídas Broadcast Multi-Protocolo (GStreamer / MCRFlow)
-  srtOutputEnabled?: boolean;
-  srtOutputMode?: "caller" | "listener";
-  srtOutputUri?: string;
-  srtLatencyMs?: number;
-  udpOutputEnabled?: boolean;
-  udpMulticastHost?: string;
-  udpMulticastPort?: number;
-  udpMulticastTtl?: number;
+  ffplayoutLiteInitialized?: boolean;
 
   // Sistema de Legendas (Forçadas/Músicas na Tela + CC no .m3u8)
   subtitlesBurnForced?: boolean;
@@ -385,56 +366,7 @@ export interface EncoderConfigSnapshot {
   activeCodec: string;
   speedPreset: "ultrafast" | "veryfast" | "fast" | "medium";
   renderBufferSeconds?: number;
-  cpuThreads?: number;
-  outputMode?: "multi_ts" | "hls_only";
-  hlsSegmentSeconds?: number;
-  hlsListSize?: number;
-  ringBufferMb?: number;
-  overlayCompositorEnabled?: boolean;
-  overlayCaptureFps?: number;
-  overlayCaptureWidth?: number;
-}
-
-export interface MpegtsHubStats {
-  active: boolean;
-  clients: number;
-  bytesIn: number;
-  bytesOut: number;
-  inputBitrateKbps: number;
-  ringBufferUsedBytes: number;
-  ringBufferCapBytes: number;
-  ringBufferMb: number;
-  hlsRemuxRunning: boolean;
-  hlsSegmentSeconds: number;
-  hlsListSize: number;
-  hlsLastError: string | null;
-  rtmpRelayRunning: boolean;
-  rtmpRelayUrl: string;
-  rtmpLastError: string | null;
-  patSeen: boolean;
-  pmtSeen: boolean;
-}
-
-export interface NormalizedEntry {
-  contentId: string;
-  title: string;
-  sourcePath: string;
-  outputPath: string;
-  status: "queued" | "running" | "done" | "error";
-  progress: number;
-  durationSec: number;
-  width: number;
-  height: number;
-  fps: number;
-  error?: string | null;
-  updatedAt: number;
-}
-
-export interface NormalizerStatus {
-  running: boolean;
-  currentId: string | null;
-  queueLength: number;
-  entries: NormalizedEntry[];
+  hlsDelaySeconds?: number;
 }
 
 export type AudienceSourceKind = "playout" | "obs_live" | "break" | "offline";
@@ -489,3 +421,61 @@ export interface AudienceStatsSnapshot {
   series: AudienceMinuteBucket[];
   programRanking: AudienceProgramStat[];
 }
+
+export interface PythonMediaReport {
+  cacheKey: string;
+  target: string;
+  analyzedAt: number;
+  analysisDurationMs: number;
+  quickScan: boolean;
+  formatName: string;
+  durationSeconds: number;
+  sizeBytes: number | null;
+  bitrateKbps: number | null;
+  videoCodec: string | null;
+  pixelFormat: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  audioCodec: string | null;
+  audioSampleRate: number | null;
+  audioChannels: number | null;
+  audioStreamsCount: number;
+  subtitleStreamsCount: number;
+  subtitleLanguages: string[];
+  integratedLufs: number | null;
+  loudnessRangeLu: number | null;
+  truePeakDbtp: number | null;
+  ebuR128Compliant: boolean;
+  recommendedGainDb: number | null;
+  blackFrameCount: number;
+  silenceCount: number;
+  decodeErrors: number;
+  errorSamples: string[];
+  integrityStatus: "ok" | "warning" | "error";
+  notes: string[];
+  breaks: number[];
+  introStart: number | null;
+  introEnd: number | null;
+  outroStart: number | null;
+  outroEnd: number | null;
+}
+
+export interface PythonLiveHealthReport {
+  url: string;
+  checkedAt: number;
+  analysisDurationMs: number;
+  segmentCount: number;
+  targetDurationSeconds: number | null;
+  mediaSequence: number | null;
+  bufferWindowSeconds: number;
+  startTimeOffsetSeconds: number | null;
+  delay15sReady: boolean;
+  videoCodec?: string | null;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  audioCodec?: string | null;
+  audioSampleRate?: number | null;
+}
+

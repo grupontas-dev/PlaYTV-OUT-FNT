@@ -1,13 +1,11 @@
 {
   "name": "playout-pro-desktop",
   "private": true,
-  "version": "9.0.0",
+  "version": "6.0.0",
   "type": "module",
   "main": "electron-main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
-    "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File ./instalar_windows.ps1 -Iniciar",
-    "iniciar": "cmd /c iniciar_playout.bat",
     "worker": "tsx data_worker.ts",
     "worker:prod": "node dist/data_worker.cjs",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild data_worker.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/data_worker.cjs",
