@@ -640,7 +640,7 @@ export class MasterSignalGenerator {
       // (feeds /live/stream.ts + zero-reencode HLS remux + optional RTMP relay)
       args.push(
         "-mpegts_flags",
-        "+resend_headers+pat_pmt_at_frames",
+        "+resend_headers",
         "-muxdelay",
         "0",
         "-muxpreload",
@@ -702,8 +702,9 @@ export class MasterSignalGenerator {
           this.masterAudioIn.write(Buffer.alloc(primeAudioBytes, 0));
         }
         if (this.masterOverlayIn && !this.masterOverlayIn.destroyed && primeOverlayPng) {
-          this.masterOverlayIn.write(primeOverlayPng);
-          this.masterOverlayIn.write(primeOverlayPng);
+          const initialOv = this.getSafeOverlayFrame();
+          this.masterOverlayIn.write(initialOv);
+          this.masterOverlayIn.write(initialOv);
         }
       } catch {
         // ignore startup pipe race
@@ -821,7 +822,7 @@ export class MasterSignalGenerator {
       if (!this.masterProc || !this.masterVideoIn || this.masterVideoIn.destroyed) return;
 
       const now = performance.now();
-      const maxVideoBackpressure = this.frameBytes * 4; // ~12MB at 1080p60: keep latency low & RAM flat
+      const maxVideoBackpressure = this.frameBytes * 6; // absorbs micro-jitter without inflating latency
       const maxAudioBackpressure = 256 * 1024;
       const maxOverlayBackpressure = 2 * 1024 * 1024;
 
@@ -989,8 +990,10 @@ export class MasterSignalGenerator {
       "-loglevel",
       "warning",
       "-nostdin",
+      "-threads",
+      "1",
       "-thread_queue_size",
-      "512",
+      "256",
       "-fflags",
       "+genpts+discardcorrupt",
     ];

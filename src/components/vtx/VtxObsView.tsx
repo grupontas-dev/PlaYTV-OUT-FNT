@@ -16,6 +16,7 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
   const [copied, setCopied] = useState<string | null>(null);
   const [rtmpOutUrl, setRtmpOutUrl] = useState("");
   const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const ingest = liveStatus?.ingest || {};
   const rtmp = liveStatus?.rtmp || {};
@@ -71,13 +72,20 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
     e.preventDefault();
     if (!rtmpOutUrl.trim()) return;
     setSaving(true);
+    setErrorMsg(null);
     try {
-      await fetch("/api/live/rtmp/start", {
+      const res = await fetch("/api/live/rtmp/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: rtmpOutUrl.trim() }),
+        body: JSON.stringify({ rtmpUrl: rtmpOutUrl.trim() }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setErrorMsg(err?.error || "Falha ao iniciar retransmissão RTMP.");
+      }
       onRefresh();
+    } catch {
+      setErrorMsg("Erro de rede ao conectar ao servidor.");
     } finally {
       setSaving(false);
     }
@@ -94,9 +102,15 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <div className="space-y-4">
+      {errorMsg && (
+        <div className="px-4 py-2.5 rounded-lg border border-rose-500/40 bg-rose-950/30 text-xs text-rose-300">
+          {errorMsg}
+        </div>
+      )}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
       {/* OBS RTMP Ingest */}
-      <section className="border border-[#222732] bg-[#12151B] rounded-lg divide-y divide-[#222732]">
+      <section className="vtx-panel rounded-xl divide-y divide-[#202530]">
         <div className="p-5 flex items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-100">Entrada ao vivo OBS Studio</h2>
@@ -121,12 +135,12 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
                 type="text"
                 readOnly
                 value={ingest.serverUrl || "rtmp://localhost:1935/live"}
-                className="flex-1 px-3 py-2 text-sm font-mono rounded-md bg-[#0B0D10] border border-[#222732] text-slate-200"
+                className="flex-1 px-3 py-2 text-sm font-mono vtx-input rounded-lg text-slate-200"
               />
               <button
                 type="button"
                 onClick={() => copy("server", ingest.serverUrl || "rtmp://localhost:1935/live")}
-                className="px-3 py-2 rounded-md border border-[#222732] hover:bg-[#181C24] text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 rounded-lg border border-[#262E40] bg-[#151922] hover:bg-[#1E2433] text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
               >
                 {copied === "server" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>Copiar</span>
@@ -141,12 +155,12 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
                 type={showKey ? "text" : "password"}
                 readOnly
                 value={ingest.streamKey || ""}
-                className="flex-1 px-3 py-2 text-sm font-mono rounded-md bg-[#0B0D10] border border-[#222732] text-slate-200"
+                className="flex-1 px-3 py-2 text-sm font-mono vtx-input rounded-lg text-slate-200"
               />
               <button
                 type="button"
                 onClick={() => setShowKey((s) => !s)}
-                className="px-3 py-2 rounded-md border border-[#222732] hover:bg-[#181C24] text-slate-300 cursor-pointer"
+                className="px-3 py-2 rounded-lg border border-[#262E40] bg-[#151922] hover:bg-[#1E2433] text-slate-300 cursor-pointer"
                 title={showKey ? "Ocultar chave" : "Mostrar chave"}
               >
                 {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -154,7 +168,7 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
               <button
                 type="button"
                 onClick={() => copy("key", ingest.streamKey || "")}
-                className="px-3 py-2 rounded-md border border-[#222732] hover:bg-[#181C24] text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 rounded-lg border border-[#262E40] bg-[#151922] hover:bg-[#1E2433] text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
               >
                 {copied === "key" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
@@ -162,7 +176,7 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
                 type="button"
                 disabled={saving}
                 onClick={regenerateKey}
-                className="px-3 py-2 rounded-md border border-[#222732] hover:bg-[#181C24] text-slate-300 cursor-pointer"
+                className="px-3 py-2 rounded-lg border border-[#262E40] bg-[#151922] hover:bg-[#1E2433] text-slate-300 cursor-pointer"
                 title="Gerar nova chave"
               >
                 <RefreshCw className="w-4 h-4" />
@@ -210,7 +224,7 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
               type="button"
               disabled={saving}
               onClick={() => switchMode("playout")}
-              className="px-3 py-1.5 rounded-md border border-[#222732] hover:bg-[#181C24] text-xs text-slate-200 cursor-pointer whitespace-nowrap"
+              className="px-3 py-1.5 rounded-lg border border-[#262E40] bg-[#151922] hover:bg-[#1E2433] text-xs text-slate-200 cursor-pointer whitespace-nowrap"
             >
               Voltar Playout
             </button>
@@ -219,7 +233,7 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
       </section>
 
       {/* External RTMP Output Relay (Zero-Reencode from Hub) */}
-      <section className="border border-[#222732] bg-[#12151B] rounded-lg divide-y divide-[#222732]">
+      <section className="vtx-panel rounded-2xl divide-y divide-white/[0.06]">
         <div className="p-5 flex items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-100">Saída simultânea RTMP</h2>
@@ -242,7 +256,7 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
               value={rtmpOutUrl}
               onChange={(e) => setRtmpOutUrl(e.target.value)}
               placeholder="rtmp://a.rtmp.youtube.com/live2/sua-chave"
-              className="w-full px-3 py-2 text-sm font-mono rounded-md bg-[#0B0D10] border border-[#222732] text-slate-200 placeholder:text-slate-600"
+              className="w-full px-3 py-2 text-sm font-mono vtx-input rounded-lg text-slate-200 placeholder:text-slate-600"
             />
           </div>
 
@@ -279,6 +293,7 @@ export default function VtxObsView({ liveStatus, onRefresh }: VtxObsViewProps) {
           <div className="font-mono text-slate-400">Saída CBR · Keyframe 2s · Áudio 48 kHz · Perfil main/high</div>
         </div>
       </section>
+      </div>
     </div>
   );
 }

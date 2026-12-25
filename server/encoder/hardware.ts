@@ -654,7 +654,13 @@ export function buildVideoEncoderSpec(params: {
 
   const safeParams = sanitizeEncodeParams(params);
   const hostCores = Math.max(1, os.cpus().length || 2);
-  const defaultThreads = params.isSlate ? 2 : hostCores >= 3 ? Math.max(1, Math.min(8, hostCores - 1)) : 0;
+  const defaultThreads = params.isSlate
+    ? 1
+    : hostCores >= 4
+      ? Math.max(2, Math.min(6, hostCores - 2))
+      : hostCores >= 2
+        ? hostCores - 1
+        : 1;
   const cpuThreads = params.cpuThreads && params.cpuThreads > 0 ? params.cpuThreads : defaultThreads;
   const candidates = getProfileCandidates(
     chosen,

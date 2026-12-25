@@ -500,6 +500,9 @@ export default function OverlaysHtml() {
             backdrop-filter: none !important;
             -webkit-backdrop-filter: none !important;
           }
+          .animate-pulse, .animate-ping, .animate-bounce {
+            animation: none !important;
+          }
         `;
         document.head.appendChild(el);
       }
@@ -655,8 +658,8 @@ export default function OverlaysHtml() {
               ) : (
                 <div className="flex items-center gap-3 px-5 py-2.5 rounded-full bg-slate-950/65 border border-white/15 shadow-[0_6px_20px_rgba(0,0,0,0.45)]">
                   <span
-                    className="w-3 h-3 rounded-full animate-pulse shrink-0"
-                    style={{ backgroundColor: wmColor, boxShadow: `0 0 12px ${wmColor}` }}
+                    className="w-3 h-3 rounded-full shrink-0"
+                    style={{ backgroundColor: wmColor }}
                   />
                   <span className="text-lg font-black tracking-[0.18em] uppercase font-mono text-white/95 whitespace-nowrap">
                     {wmText}

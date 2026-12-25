@@ -39,6 +39,7 @@ import { PlayoutConfig } from "../types.js";
 import TmdbImporterModal from "./TmdbImporterModal.js";
 import VideoBreaksEditor from "./VideoBreaksEditor.js";
 import BatchBreakDetectorModal from "./BatchBreakDetectorModal.js";
+import ClassIndBadge from "./vtx/ClassIndBadge.js";
 
 interface FileExplorerProps {
   onRefresh?: () => void;
@@ -132,12 +133,12 @@ function CheckboxControl({
         onToggle(e);
       }}
       onMouseDown={(e) => e.stopPropagation()}
-      className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0 focus:outline-none focus:ring-2 focus:ring-indigo-400/60 ${
+      className={`w-5 h-5 rounded-md border flex items-center justify-center transition-all cursor-pointer shrink-0 focus:outline-none focus:ring-2 focus:ring-rose-500/50 ${
         checked
-          ? "bg-indigo-600 border-indigo-400 text-white shadow-sm"
+          ? "bg-rose-600 border-rose-400/80 text-white shadow-[0_0_10px_rgba(225,29,72,0.35)]"
           : indeterminate
-            ? "bg-indigo-600/25 border-indigo-400 text-indigo-200"
-            : "bg-[#0D0F13]/90 border-slate-500/80 text-transparent hover:border-indigo-400 hover:bg-[#191D24]"
+            ? "bg-rose-600/25 border-rose-400/70 text-rose-200"
+            : "bg-[#090B0E]/85 border-slate-500/70 text-transparent hover:border-rose-400 hover:bg-[#151922]"
       } ${className}`}
     >
       {checked ? (
@@ -1146,10 +1147,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
           style={{ paddingLeft: `${depth * 14 + 8}px` }}
           className={`group flex items-center justify-between py-1.5 pr-2 rounded-lg text-xs transition cursor-pointer border ${
             isActive
-              ? "bg-indigo-500/15 text-indigo-200 border-indigo-500/40 font-semibold"
+              ? "bg-rose-500/12 text-white border-rose-500/35 font-semibold"
               : isOver
-                ? "bg-indigo-950/70 border-dashed border-indigo-400 text-white"
-                : "hover:bg-[#191D24] text-slate-400 hover:text-slate-100 border-transparent"
+                ? "bg-rose-950/50 border-dashed border-rose-400 text-white"
+                : "hover:bg-[#181D29] text-slate-400 hover:text-slate-100 border-transparent"
           }`}
         >
           <div className="flex items-center gap-1.5 truncate min-w-0 flex-1 mr-1">
@@ -1168,7 +1169,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
 
             <Folder
               className={`w-3.5 h-3.5 shrink-0 ${
-                isActive ? "text-indigo-400 fill-indigo-400/20" : "text-amber-500/80 fill-amber-500/10"
+                isActive ? "text-rose-400 fill-rose-400/20" : "text-amber-400/85 fill-amber-400/15"
               }`}
             />
             <span className="truncate">{node.name}</span>
@@ -1176,7 +1177,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
 
           <div className="flex items-center gap-1 shrink-0">
             {node.itemsCount > 0 && (
-              <span className="text-[11px] font-mono text-slate-500 tabular-nums px-1">
+              <span className={`text-[11px] font-mono tabular-nums px-1 ${isActive ? "text-rose-200/80" : "text-slate-500"}`}>
                 {node.itemsCount}
               </span>
             )}
@@ -1189,7 +1190,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   handleOpenCreateModal(node.path);
                 }}
                 title="Criar subpasta"
-                className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-300 rounded cursor-pointer"
+                className="p-1 hover:bg-[#232A38] text-slate-400 hover:text-white rounded cursor-pointer"
               >
                 <Plus className="w-3 h-3" />
               </button>
@@ -1203,7 +1204,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                       setRenameNewName(node.name);
                     }}
                     title="Renomear pasta"
-                    className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
+                    className="p-1 hover:bg-[#232A38] text-slate-400 hover:text-white rounded cursor-pointer"
                   >
                     <Edit className="w-3 h-3" />
                   </button>
@@ -1225,7 +1226,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
         </div>
 
         {hasChildren && isExpanded && (
-          <div className="flex flex-col mt-0.5 border-l border-[#252A33] ml-3.5">
+          <div className="flex flex-col mt-0.5 border-l border-white/[0.07] ml-3.5">
             {node.children.map((child) => renderTreeItem(child, depth + 1))}
           </div>
         )}
@@ -1244,20 +1245,20 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
           style={{ paddingLeft: `${depth * 16 + 10}px` }}
           className={`flex items-center justify-between py-2 pr-3 rounded-lg text-xs transition cursor-pointer border ${
             isSelected
-              ? "bg-indigo-600 text-white font-semibold border-indigo-500"
-              : "hover:bg-[#191D24] text-slate-300 border-transparent"
+              ? "bg-rose-600 text-white font-semibold border-rose-500"
+              : "hover:bg-[#181D29] text-slate-300 border-transparent"
           }`}
         >
           <div className="flex items-center gap-2 truncate">
             <Folder className={`w-4 h-4 shrink-0 ${isSelected ? "text-white fill-white/20" : "text-amber-400"}`} />
             <span className="truncate">{node.name}</span>
           </div>
-          <span className={`text-[11px] font-mono tabular-nums ${isSelected ? "text-indigo-100" : "text-slate-500"}`}>
+          <span className={`text-[11px] font-mono tabular-nums ${isSelected ? "text-rose-100" : "text-slate-500"}`}>
             {node.totalItemsCount}
           </span>
         </div>
         {hasChildren && (
-          <div className="flex flex-col gap-0.5 mt-0.5 border-l border-[#252A33] ml-4">
+          <div className="flex flex-col gap-0.5 mt-0.5 border-l border-white/[0.07] ml-4">
             {node.children.map((child) => renderTreePicker(child, depth + 1))}
           </div>
         )}
@@ -1272,21 +1273,21 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
 
   return (
     <div
-      className="bg-[#0D0F13] border border-[#252A33] rounded-xl p-5 lg:p-6 flex flex-col gap-5 relative"
+      className="vtx-panel rounded-2xl p-5 lg:p-6 flex flex-col gap-5 relative"
       id="file-explorer-container"
     >
       {/* TOP HEADER */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-[#252A33] pb-4">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-lg bg-[#13161B] border border-[#252A33] flex items-center justify-center text-indigo-400 shrink-0">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-white/[0.07] pb-5">
+        <div className="flex items-center gap-3.5">
+          <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-rose-500/20 to-amber-500/10 border border-white/[0.08] flex items-center justify-center text-rose-400 shrink-0 shadow-inner">
             <FolderTree className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-slate-100 tracking-tight">
-              Explorador de Arquivos e Pastas
+            <h2 className="text-base font-semibold text-white tracking-tight">
+              Explorador de arquivos
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Organize diretórios, vincule links diretos, gerencie metadados TMDB e envie seleções para a grade.
+              Organize diretórios, envie vídeos, vincule metadados TMDB e adicione pastas direto na grade.
             </p>
           </div>
         </div>
@@ -1295,52 +1296,54 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
           <button
             type="button"
             onClick={() => handleOpenCreateModal(currentPath)}
-            className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+            className="bg-rose-600 hover:bg-rose-500 text-white font-semibold px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer shadow-[0_6px_18px_-8px_rgba(225,29,72,0.8)] whitespace-nowrap"
           >
             <FolderPlus className="w-4 h-4" />
-            <span>Nova Subpasta</span>
+            <span>Nova pasta</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowManualModal(true)}
-            className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
-          >
-            <LinkIcon className="w-4 h-4 text-sky-400" />
-            <span>Vincular Link / Disco</span>
-          </button>
-
-          <label className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer">
-            {uploadingFile ? <Loader2 className="w-4 h-4 animate-spin text-indigo-400" /> : <Plus className="w-4 h-4 text-indigo-400" />}
-            <span>{uploadingFile ? "Enviando..." : "Upload Vídeo"}</span>
+          <label className="bg-[#151922] hover:bg-[#1C2230] text-slate-100 border border-[#262E40] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap">
+            {uploadingFile ? <Loader2 className="w-4 h-4 animate-spin text-rose-400" /> : <Plus className="w-4 h-4 text-rose-400" />}
+            <span>{uploadingFile ? "Enviando..." : "Upload vídeo"}</span>
             <input type="file" accept="video/*" className="hidden" onChange={handleFileUpload} disabled={uploadingFile} />
           </label>
 
           <button
             type="button"
-            onClick={() => setShowBatchBreaksModal(true)}
-            className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+            onClick={() => handleAddFolderToPlaylist(currentPath, false)}
+            className="bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+            title="Adicionar todas as mídias desta pasta à grade"
           >
-            <Scissors className="w-4 h-4 text-amber-400" />
-            <span>Detectar Intervalos</span>
+            <Film className="w-4 h-4" />
+            <span>Pasta na grade</span>
+          </button>
+
+          <div className="hidden sm:block w-px h-5 bg-white/[0.08] mx-0.5" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={() => setShowManualModal(true)}
+            className="bg-[#151922] hover:bg-[#1C2230] text-slate-200 border border-[#262E40] font-medium px-3 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+          >
+            <LinkIcon className="w-3.5 h-3.5 text-sky-400" />
+            <span>Vincular link</span>
           </button>
 
           <button
             type="button"
-            onClick={() => handleAddFolderToPlaylist(currentPath, false)}
-            className="bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
-            title="Adicionar todas as mídias desta pasta à grade"
+            onClick={() => setShowBatchBreaksModal(true)}
+            className="bg-[#151922] hover:bg-[#1C2230] text-slate-200 border border-[#262E40] font-medium px-3 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
           >
-            <Film className="w-4 h-4" />
-            <span>Pasta na Grade</span>
+            <Scissors className="w-3.5 h-3.5 text-amber-400" />
+            <span>Intervalos</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowTmdbModal(true)}
-            className="bg-[#13161B] hover:bg-[#191D24] text-slate-200 border border-[#252A33] font-medium px-3.5 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+            className="bg-[#151922] hover:bg-[#1C2230] text-slate-200 border border-[#262E40] font-medium px-3 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
           >
-            <Sparkles className="w-4 h-4 text-amber-400" />
+            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
             <span>TMDB / Debrid</span>
           </button>
 
@@ -1348,23 +1351,23 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
             type="button"
             onClick={handleSyncDebrid}
             disabled={syncingDebrid}
-            className="bg-[#13161B] hover:bg-[#191D24] text-slate-300 border border-[#252A33] font-medium px-3 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+            className="bg-[#151922] hover:bg-[#1C2230] text-slate-300 border border-[#262E40] font-medium px-3 py-2 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncingDebrid ? "animate-spin text-indigo-400" : "text-slate-400"}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingDebrid ? "animate-spin text-rose-400" : "text-slate-400"}`} />
             <span>{syncingDebrid ? "Sincronizando..." : "Sync Debrid"}</span>
           </button>
         </div>
       </div>
 
       {/* BREADCRUMB & VIEW SWITCHER */}
-      <div className="bg-[#13161B] border border-[#252A33] rounded-xl px-3.5 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+      <div className="bg-[#0B0E14]/90 border border-white/[0.06] rounded-xl px-3.5 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 text-xs">
           {parentPath && (
             <button
               type="button"
               onClick={() => browseFolder(parentPath)}
               title="Subir um nível"
-              className="p-1.5 rounded-lg bg-[#0D0F13] hover:bg-[#191D24] text-slate-300 hover:text-white border border-[#252A33] transition mr-1 cursor-pointer"
+              className="p-1.5 rounded-lg bg-[#151922] hover:bg-[#1E2433] text-slate-300 hover:text-white border border-white/[0.06] transition mr-1 cursor-pointer"
             >
               <ArrowUp className="w-3.5 h-3.5" />
             </button>
@@ -1380,8 +1383,8 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   onClick={() => browseFolder(crumb.path)}
                   className={`px-2.5 py-1 rounded-md transition font-medium truncate max-w-[200px] cursor-pointer ${
                     isLast
-                      ? "bg-indigo-500/15 text-indigo-300 border border-indigo-500/30"
-                      : "hover:bg-[#191D24] text-slate-400 hover:text-slate-100"
+                      ? "bg-rose-500/15 text-rose-200 border border-rose-500/30"
+                      : "hover:bg-[#151922] text-slate-400 hover:text-slate-100"
                   }`}
                 >
                   {crumb.name}
@@ -1397,7 +1400,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               notify("info", `Caminho copiado: ${currentPath}`);
             }}
             title="Copiar caminho da pasta"
-            className="p-1.5 rounded-md hover:bg-[#191D24] text-slate-500 hover:text-slate-200 ml-1 cursor-pointer"
+            className="p-1.5 rounded-md hover:bg-[#151922] text-slate-500 hover:text-slate-200 ml-1 cursor-pointer"
           >
             <Copy className="w-3.5 h-3.5" />
           </button>
@@ -1412,13 +1415,13 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
             <span className="text-slate-200">{formatDuration(totalDurationInFolder)}</span>
           </div>
 
-          <div className="inline-flex rounded-lg border border-[#252A33] bg-[#0D0F13] p-0.5">
+          <div className="inline-flex rounded-lg border border-white/[0.07] bg-[#101319] p-0.5">
             <button
               type="button"
               onClick={() => setViewMode("grid")}
               className={`px-2.5 py-1 rounded-md text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
                 viewMode === "grid"
-                  ? "bg-indigo-600 text-white"
+                  ? "bg-rose-600 text-white"
                   : "text-slate-400 hover:text-slate-200"
               }`}
               title="Visualização em Grade"
@@ -1431,7 +1434,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               onClick={() => setViewMode("list")}
               className={`px-2.5 py-1 rounded-md text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
                 viewMode === "list"
-                  ? "bg-indigo-600 text-white"
+                  ? "bg-rose-600 text-white"
                   : "text-slate-400 hover:text-slate-200"
               }`}
               title="Visualização em Lista"
@@ -1446,19 +1449,19 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       {/* FILTER & SEARCH TOOLBAR */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="relative flex-1 min-w-[240px]">
-          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5 pointer-events-none" />
+          <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             placeholder="Buscar pasta ou mídia nesta visualização..."
-            className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 pl-9 pr-8 text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+            className="w-full vtx-input rounded-lg py-2 pl-10 pr-8 text-xs placeholder-slate-500"
           />
           {searchTerm && (
             <button
               type="button"
               onClick={() => setSearchTerm("")}
-              className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-200 cursor-pointer"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
               aria-label="Limpar busca"
             >
               <X className="w-3.5 h-3.5" />
@@ -1467,7 +1470,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="inline-flex items-center rounded-lg border border-[#252A33] bg-[#13161B] p-0.5 overflow-x-auto">
+          <div className="inline-flex items-center rounded-lg border border-white/[0.07] bg-[#0B0E14] p-0.5 overflow-x-auto">
             {["ALL", "Filme", "Série", "Anime", "Música"].map((cat) => (
               <button
                 key={cat}
@@ -1475,7 +1478,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                 onClick={() => setSelectedCategory(cat)}
                 className={`px-2.5 py-1 rounded-md text-xs font-medium transition whitespace-nowrap cursor-pointer ${
                   selectedCategory === cat
-                    ? "bg-indigo-600 text-white"
+                    ? "bg-[#232A3A] text-white"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
@@ -1487,10 +1490,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
           <button
             type="button"
             onClick={() => setShowPendingDurationOnly(!showPendingDurationOnly)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 border cursor-pointer tabular-nums ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 border cursor-pointer tabular-nums whitespace-nowrap ${
               showPendingDurationOnly
                 ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
-                : "bg-[#13161B] text-slate-400 border-[#252A33] hover:text-slate-200"
+                : "bg-[#0B0E14] text-slate-400 border-white/[0.07] hover:text-slate-200"
             }`}
           >
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
@@ -1500,13 +1503,13 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
           <select
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value)}
-            className="bg-[#13161B] border border-[#252A33] text-slate-200 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-indigo-500 cursor-pointer"
+            className="vtx-input text-xs rounded-lg px-3 py-1.5 cursor-pointer"
           >
             <option value="name-asc">Nome (A → Z)</option>
             <option value="name-desc">Nome (Z → A)</option>
-            <option value="duration-desc">Maior Duração</option>
-            <option value="duration-asc">Menor Duração</option>
-            <option value="date-desc">Mais Recentes</option>
+            <option value="duration-desc">Maior duração</option>
+            <option value="duration-asc">Menor duração</option>
+            <option value="date-desc">Mais recentes</option>
           </select>
         </div>
       </div>
@@ -1520,25 +1523,25 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       )}
 
       {/* MAIN TWO-PANEL WORKSPACE */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 min-h-[520px]">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-[540px]">
         {/* LEFT COLUMN: FOLDER TREE */}
-        <aside className="lg:col-span-3 bg-[#13161B] border border-[#252A33] rounded-xl p-3.5 flex flex-col gap-3">
-          <div className="flex items-center justify-between border-b border-[#252A33] pb-2.5">
-            <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase flex items-center gap-1.5">
-              <FolderTree className="w-3.5 h-3.5 text-indigo-400" />
+        <aside className="lg:col-span-3 bg-[#0B0E14]/75 border border-white/[0.06] rounded-xl p-3.5 flex flex-col gap-3">
+          <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
+            <span className="text-xs font-semibold text-slate-300 flex items-center gap-2">
+              <FolderTree className="w-3.5 h-3.5 text-rose-400" />
               <span>Diretórios</span>
             </span>
             <button
               type="button"
               onClick={() => handleOpenCreateModal("/")}
               title="Criar pasta na raiz"
-              className="p-1 hover:bg-[#191D24] rounded text-slate-400 hover:text-indigo-300 transition cursor-pointer"
+              className="p-1 hover:bg-[#1A202D] rounded-md text-slate-400 hover:text-white transition cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto max-h-[600px] pr-1 space-y-0.5">
+          <div className="flex-1 overflow-y-auto custom-scrollbar max-h-[620px] pr-1 space-y-0.5">
             {folderTree ? (
               renderTreeItem(folderTree)
             ) : (
@@ -1546,23 +1549,23 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
             )}
           </div>
 
-          <div className="border-t border-[#252A33] pt-3">
+          <div className="border-t border-white/[0.06] pt-3">
             <button
               type="button"
               onClick={() => handleOpenCreateModal(currentPath)}
-              className="w-full bg-[#0D0F13] hover:bg-[#191D24] text-indigo-300 border border-[#252A33] py-2 rounded-lg text-xs font-medium transition inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="w-full bg-[#151922] hover:bg-[#1C2230] text-slate-200 border border-[#262E40] py-2 rounded-lg text-xs font-medium transition inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Nova Subpasta Aqui</span>
+              <FolderPlus className="w-3.5 h-3.5 text-rose-400" />
+              <span>Nova subpasta aqui</span>
             </button>
           </div>
         </aside>
 
         {/* RIGHT COLUMN: CONTENT AREA */}
-        <section className="lg:col-span-9 flex flex-col gap-5 min-w-0">
+        <section className="lg:col-span-9 flex flex-col gap-6 min-w-0">
           {/* BULK ACTION BAR */}
           {selectedPaths.length > 0 && (
-            <div className="bg-[#161B26] border border-indigo-500/40 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-3">
+            <div className="bg-rose-950/35 border border-rose-500/40 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 text-slate-100">
                 <CheckboxControl
                   checked={true}
@@ -1570,7 +1573,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   onToggle={() => setSelectedPaths([])}
                 />
                 <div className="text-xs font-medium tabular-nums">
-                  <span className="text-indigo-300 font-semibold">{selectedPaths.length}</span>{" "}
+                  <span className="text-rose-300 font-semibold">{selectedPaths.length}</span>{" "}
                   selecionado(s)
                   <span className="text-slate-400 ml-1.5">
                     ({selectedFileCount} mídia{selectedFileCount === 1 ? "" : "s"}
@@ -1587,7 +1590,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   className="bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                 >
                   <ListPlus className="w-3.5 h-3.5" />
-                  <span>Adicionar à Grade</span>
+                  <span>Adicionar à grade</span>
                 </button>
 
                 <button
@@ -1601,14 +1604,14 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                     handleOpenMoveModal(targets);
                   }}
                   disabled={actionLoading}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  className="bg-[#1B2230] hover:bg-[#252E42] border border-white/10 text-white font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                 >
-                  <Move className="w-3.5 h-3.5" />
+                  <Move className="w-3.5 h-3.5 text-rose-400" />
                   <span>Mover...</span>
                 </button>
 
                 {selectedFileCount > 0 && (
-                  <div className="inline-flex items-center gap-1 bg-[#0D0F13] border border-[#252A33] rounded-lg px-2 py-1">
+                  <div className="inline-flex items-center gap-1 bg-[#0B0E14] border border-white/[0.08] rounded-lg px-2 py-1">
                     <Tag className="w-3.5 h-3.5 text-slate-400" />
                     <select
                       value={bulkCategoryValue}
@@ -1621,13 +1624,13 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                       aria-label="Alterar categoria dos arquivos selecionados"
                       className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer"
                     >
-                      <option value="" className="bg-[#13161B]">Alterar categoria...</option>
-                      <option value="Filme" className="bg-[#13161B]">Filme</option>
-                      <option value="Série" className="bg-[#13161B]">Série</option>
-                      <option value="Anime" className="bg-[#13161B]">Anime</option>
-                      <option value="Música" className="bg-[#13161B]">Música</option>
-                      <option value="Programa" className="bg-[#13161B]">Programa</option>
-                      <option value="Institucional" className="bg-[#13161B]">Institucional</option>
+                      <option value="" className="bg-[#101319]">Alterar categoria...</option>
+                      <option value="Filme" className="bg-[#101319]">Filme</option>
+                      <option value="Série" className="bg-[#101319]">Série</option>
+                      <option value="Anime" className="bg-[#101319]">Anime</option>
+                      <option value="Música" className="bg-[#101319]">Música</option>
+                      <option value="Programa" className="bg-[#101319]">Programa</option>
+                      <option value="Institucional" className="bg-[#101319]">Institucional</option>
                     </select>
                   </div>
                 )}
@@ -1637,10 +1640,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                     type="button"
                     onClick={handleBulkDetectDuration}
                     disabled={actionLoading}
-                    className="bg-[#13161B] hover:bg-[#191D24] border border-[#252A33] text-sky-300 font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                    className="bg-[#151922] hover:bg-[#1C2230] border border-white/[0.08] text-sky-300 font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Sondar Duração</span>
+                    <span>Sondar duração</span>
                   </button>
                 )}
 
@@ -1648,7 +1651,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   type="button"
                   onClick={requestBulkDelete}
                   disabled={actionLoading}
-                  className="bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  className="bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 font-medium px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Excluir</span>
@@ -1667,19 +1670,19 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
 
           {/* SUBFOLDERS SECTION */}
           <div>
-            <div className="flex items-center justify-between border-b border-[#252A33] pb-2.5 mb-3">
+            <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5 mb-3.5">
               <div className="flex items-center gap-2.5">
-                <Folder className="w-4 h-4 text-amber-400" />
-                <span className="text-xs font-semibold tracking-wider text-slate-300 uppercase tabular-nums">
+                <Folder className="w-4 h-4 text-amber-400 fill-amber-400/20" />
+                <span className="text-xs font-semibold text-slate-200 tabular-nums">
                   Subpastas ({filteredSubfolders.length})
                 </span>
                 {filteredSubfolders.length > 0 && (
                   <button
                     type="button"
                     onClick={handleToggleSelectAllSubfolders}
-                    className="text-xs text-indigo-400 hover:text-indigo-300 font-medium cursor-pointer"
+                    className="text-xs text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
                   >
-                    {allFoldersSelected ? "Desmarcar pastas" : "Selecionar pastas"}
+                    {allFoldersSelected ? "Desmarcar" : "Selecionar todas"}
                   </button>
                 )}
               </div>
@@ -1687,19 +1690,19 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               <button
                 type="button"
                 onClick={() => handleOpenCreateModal(currentPath)}
-                className="text-xs text-indigo-400 hover:text-indigo-300 inline-flex items-center gap-1 font-medium cursor-pointer"
+                className="text-xs text-slate-300 hover:text-white inline-flex items-center gap-1 font-medium cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Nova Subpasta</span>
+                <Plus className="w-3.5 h-3.5 text-rose-400" />
+                <span>Nova pasta</span>
               </button>
             </div>
 
             {filteredSubfolders.length === 0 ? (
-              <div className="p-4 rounded-xl border border-dashed border-[#252A33] text-center text-xs text-slate-500">
+              <div className="py-5 px-4 rounded-xl border border-dashed border-white/[0.08] text-center text-xs text-slate-500">
                 Nenhuma subpasta neste diretório.
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
                 {filteredSubfolders.map((subfolder) => {
                   const isSelected = selectedPaths.includes(subfolder.path);
                   const isDragOver = dragOverPath === subfolder.path;
@@ -1725,25 +1728,27 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                       onDragEnter={() => setDragOverPath(subfolder.path)}
                       onDragLeave={() => setDragOverPath(null)}
                       onDrop={(e) => handleDropOnFolder(e, subfolder.path)}
-                      className={`group p-3.5 rounded-xl border transition flex flex-col justify-between select-none ${
+                      className={`group p-4 rounded-xl border transition-all duration-200 flex flex-col justify-between select-none ${
                         isDragOver
-                          ? "bg-indigo-950/60 border-dashed border-indigo-400"
+                          ? "bg-rose-950/40 border-dashed border-rose-400"
                           : isSelected
-                            ? "bg-indigo-500/10 border-indigo-500/60"
-                            : "bg-[#13161B] hover:bg-[#191D24] border-[#252A33]"
+                            ? "bg-rose-500/10 border-rose-500/60"
+                            : "bg-[#131720] hover:bg-[#181D29] border-white/[0.07] hover:border-white/[0.14]"
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2.5">
                         <div
                           onClick={() => browseFolder(subfolder.path)}
-                          className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer"
+                          className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer"
                         >
-                          <Folder className="w-7 h-7 text-amber-400 fill-amber-400/15 shrink-0" />
+                          <div className="w-10 h-10 rounded-xl bg-amber-500/12 border border-amber-400/20 flex items-center justify-center shrink-0">
+                            <Folder className="w-5 h-5 text-amber-400 fill-amber-400/25" />
+                          </div>
                           <div className="min-w-0 flex-1">
-                            <h4 className="text-xs font-semibold text-slate-100 group-hover:text-indigo-300 truncate transition">
+                            <h4 className="text-sm font-semibold text-slate-100 group-hover:text-white truncate transition">
                               {subfolder.name}
                             </h4>
-                            <p className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                            <p className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
                               {subfolder.itemsCount} mídias · {subfolder.subfoldersCount} subpastas
                             </p>
                           </div>
@@ -1756,12 +1761,12 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         />
                       </div>
 
-                      <div className="mt-3 pt-2.5 border-t border-[#252A33]/70 flex items-center justify-between text-[11px] font-mono">
-                        <span className="text-slate-500 tabular-nums">
+                      <div className="mt-3.5 pt-2.5 border-t border-white/[0.06] flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-slate-400 tabular-nums">
                           {subfolder.totalDuration > 0 ? formatShortDuration(subfolder.totalDuration) : "Vazia"}
                         </span>
 
-                        <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100 transition">
+                        <div className="flex items-center gap-0.5 opacity-75 group-hover:opacity-100 transition">
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1769,7 +1774,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               handleOpenCreateModal(subfolder.path);
                             }}
                             title="Criar subpasta dentro"
-                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-300 rounded cursor-pointer"
+                            className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-white rounded-md cursor-pointer"
                           >
                             <Plus className="w-3.5 h-3.5" />
                           </button>
@@ -1780,7 +1785,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               handleAddFolderToPlaylist(subfolder.path, true);
                             }}
                             title="Adicionar pasta à grade"
-                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-emerald-400 rounded cursor-pointer"
+                            className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-emerald-400 rounded-md cursor-pointer"
                           >
                             <ListPlus className="w-3.5 h-3.5" />
                           </button>
@@ -1791,7 +1796,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               handleOpenMoveModal([{ path: subfolder.path, name: subfolder.name }]);
                             }}
                             title="Mover pasta"
-                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-400 rounded cursor-pointer"
+                            className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-rose-300 rounded-md cursor-pointer"
                           >
                             <Move className="w-3.5 h-3.5" />
                           </button>
@@ -1803,7 +1808,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               setRenameNewName(subfolder.name);
                             }}
                             title="Renomear pasta"
-                            className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
+                            className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-white rounded-md cursor-pointer"
                           >
                             <Edit className="w-3.5 h-3.5" />
                           </button>
@@ -1814,7 +1819,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               requestDeleteItem({ name: subfolder.name, path: subfolder.path, isFolder: true });
                             }}
                             title="Excluir pasta"
-                            className="p-1 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
+                            className="p-1.5 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded-md cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1829,17 +1834,17 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
 
           {/* MEDIA FILES SECTION */}
           <div>
-            <div className="flex items-center justify-between border-b border-[#252A33] pb-2.5 mb-3 gap-2 flex-wrap">
+            <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5 mb-3.5 gap-2 flex-wrap">
               <div className="flex items-center gap-2.5">
-                <Video className="w-4 h-4 text-indigo-400" />
-                <span className="text-xs font-semibold tracking-wider text-slate-300 uppercase tabular-nums">
+                <Video className="w-4 h-4 text-rose-400" />
+                <span className="text-xs font-semibold text-slate-200 tabular-nums">
                   Mídias ({filteredFiles.length})
                 </span>
                 {filteredFiles.length > 0 && (
                   <button
                     type="button"
                     onClick={handleToggleSelectAllFiles}
-                    className="text-xs text-indigo-400 hover:text-indigo-300 font-medium cursor-pointer"
+                    className="text-xs text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
                   >
                     {allFilesSelected ? "Desmarcar todas" : "Selecionar todas"}
                   </button>
@@ -1853,25 +1858,27 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                 className="text-xs text-slate-300 hover:text-white inline-flex items-center gap-1.5 font-medium cursor-pointer disabled:opacity-40"
                 title="Sondar duração de todas as mídias desta pasta com FFprobe"
               >
-                <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${actionLoading ? "animate-spin" : ""}`} />
-                <span>Sondar Duração (FFprobe)</span>
+                <RefreshCw className={`w-3.5 h-3.5 text-rose-400 ${actionLoading ? "animate-spin" : ""}`} />
+                <span>Sondar duração</span>
               </button>
             </div>
 
             {loading ? (
               <div className="py-16 text-center text-slate-400 text-xs flex flex-col items-center justify-center gap-2">
-                <Loader2 className="w-6 h-6 animate-spin text-indigo-400" />
+                <Loader2 className="w-6 h-6 animate-spin text-rose-500" />
                 <span>Carregando mídias...</span>
               </div>
             ) : filteredFiles.length === 0 ? (
-              <div className="p-10 rounded-xl border border-dashed border-[#252A33] text-center text-xs text-slate-500 flex flex-col items-center justify-center gap-2">
-                <Video className="w-8 h-8 text-slate-600" />
-                <span className="text-slate-300 font-medium">Nenhuma mídia encontrada nesta pasta</span>
-                <span>Use &ldquo;Vincular Link / Disco&rdquo;, envie um arquivo ou arraste mídias para cá.</span>
+              <div className="p-12 rounded-xl border border-dashed border-white/[0.09] text-center text-xs text-slate-500 flex flex-col items-center justify-center gap-2.5">
+                <div className="w-12 h-12 rounded-xl bg-[#151922] border border-white/[0.06] flex items-center justify-center text-slate-500">
+                  <Film className="w-6 h-6" />
+                </div>
+                <span className="text-sm text-slate-200 font-semibold">Nenhuma mídia nesta pasta</span>
+                <span className="max-w-sm">Envie um vídeo, vincule um link direto ou arraste arquivos para cá.</span>
               </div>
             ) : viewMode === "grid" ? (
-              /* GRID VIEW */
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
+              /* CINEMA 16:9 GRID VIEW */
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredFiles.map((file) => {
                   const isSelected = selectedPaths.includes(file.id);
 
@@ -1889,41 +1896,42 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                           })
                         );
                       }}
-                      className={`group rounded-xl border overflow-hidden flex flex-col justify-between transition ${
+                      className={`group rounded-xl border overflow-hidden flex flex-col justify-between transition-all duration-200 ${
                         isSelected
-                          ? "bg-indigo-500/10 border-indigo-500/70"
-                          : "bg-[#13161B] hover:bg-[#191D24] border-[#252A33]"
+                          ? "bg-rose-500/10 border-rose-500/70 shadow-[0_0_20px_-8px_rgba(225,29,72,0.55)]"
+                          : "bg-[#131720] hover:bg-[#171C27] border-white/[0.07] hover:border-white/[0.16] hover:-translate-y-0.5"
                       }`}
                     >
                       {/* Thumbnail Container */}
                       <div
                         onClick={() => setPreviewMedia(file)}
-                        className="relative aspect-video bg-[#090B0E] overflow-hidden flex items-center justify-center border-b border-[#252A33] cursor-pointer"
+                        className="relative aspect-video bg-[#090B0E] overflow-hidden flex items-center justify-center cursor-pointer"
                       >
                         {file.backdropUrl || file.posterUrl ? (
                           <img
                             src={file.backdropUrl || file.posterUrl}
                             alt={file.name}
-                            className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                            className="w-full h-full object-cover group-hover:scale-[1.04] transition duration-300"
                             referrerPolicy="no-referrer"
                           />
                         ) : (
-                          <div className="flex flex-col items-center justify-center text-slate-600 gap-1">
-                            <Video className="w-8 h-8" />
-                            <span className="text-[10px] font-mono uppercase">{file.ext || ".mp4"}</span>
+                          <div className="w-full h-full vtx-art-fallback flex flex-col items-center justify-center text-slate-500 gap-1.5 px-3 text-center">
+                            <Film className="w-7 h-7 text-slate-500/80" />
+                            <span className="text-[11px] font-mono text-slate-400">
+                              {file.ext || ".mp4"}
+                            </span>
                           </div>
                         )}
 
-                        {/* Top-Left Metadata Tags */}
-                        <div className="absolute top-2 left-2 z-20 flex items-center gap-1">
-                          <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-black/80 text-slate-100 border border-white/10 uppercase">
-                            {file.type || "Filme"}
-                          </span>
-                          {file.ratingTag && (
-                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-500 text-black">
-                              {file.ratingTag}
-                            </span>
-                          )}
+                        {/* Measured Scrim */}
+                        <div
+                          aria-hidden="true"
+                          className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-black/35 pointer-events-none"
+                        />
+
+                        {/* Top-Left Square ClassInd Seal + optional JSON link */}
+                        <div className="absolute top-2.5 left-2.5 z-20 flex items-center gap-1.5">
+                          <ClassIndBadge rating={file.ratingTag} />
                           {file.metadataJsonPath && (
                             <a
                               href={file.metadataJsonPath}
@@ -1931,16 +1939,16 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               rel="noopener noreferrer"
                               title="Metadados .JSON TMDB vinculados"
                               onClick={(e) => e.stopPropagation()}
-                              className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white inline-flex items-center gap-0.5"
+                              className="h-6 px-1.5 rounded-[4px] bg-black/75 hover:bg-rose-600 text-[10px] font-mono font-semibold text-white inline-flex items-center gap-1 border border-white/15 transition-colors"
                             >
                               <FileText className="w-2.5 h-2.5" />
-                              <span>.JSON</span>
+                              <span>JSON</span>
                             </a>
                           )}
                         </div>
 
-                        {/* Top-Right Working Checkbox (z-20 + stopPropagation so preview overlay never steals clicks) */}
-                        <div className="absolute top-2 right-2 z-20">
+                        {/* Top-Right Working Checkbox */}
+                        <div className="absolute top-2.5 right-2.5 z-20">
                           <CheckboxControl
                             checked={isSelected}
                             label={`Selecionar ${file.name}`}
@@ -1949,8 +1957,8 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         </div>
 
                         {/* Bottom-Right Duration */}
-                        <div className="absolute bottom-2 right-2 z-20 bg-black/80 px-2 py-0.5 rounded text-[11px] font-mono text-slate-100 border border-white/10 inline-flex items-center gap-1 tabular-nums">
-                          <Clock className="w-3 h-3 text-slate-400" />
+                        <div className="absolute bottom-2.5 right-2.5 z-20 text-[11px] font-mono font-medium text-white inline-flex items-center gap-1 tabular-nums drop-shadow">
+                          <Clock className="w-3 h-3 text-slate-300" />
                           <span>{formatShortDuration(file.duration)}</span>
                           {file.durationNeedsAttention && (
                             <AlertTriangle
@@ -1961,49 +1969,51 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         </div>
 
                         {/* Non-Blocking Center Play Hover Overlay */}
-                        <div className="absolute inset-0 z-10 bg-black/45 opacity-0 group-hover:opacity-100 transition flex items-center justify-center pointer-events-none">
-                          <div className="w-10 h-10 rounded-full bg-indigo-600 text-white flex items-center justify-center shadow-lg transform group-hover:scale-105 transition">
-                            <Play className="w-5 h-5 ml-0.5" />
+                        <div className="absolute inset-0 z-10 bg-black/35 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center pointer-events-none">
+                          <div className="w-11 h-11 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-[0_8px_24px_rgba(225,29,72,0.55)] transform scale-95 group-hover:scale-100 transition-transform duration-200">
+                            <Play className="w-5 h-5 ml-0.5 fill-current" />
                           </div>
                         </div>
                       </div>
 
                       {/* Card Body */}
-                      <div className="p-3 flex flex-col justify-between flex-1 gap-2">
-                        <div>
+                      <div className="p-3.5 flex flex-col justify-between flex-1 gap-2.5">
+                        <div className="min-w-0">
                           <h4
                             onClick={() => setPreviewMedia(file)}
-                            className="text-xs font-semibold text-slate-100 truncate hover:text-indigo-300 transition cursor-pointer"
+                            className="text-sm font-semibold text-slate-100 truncate hover:text-white transition cursor-pointer"
                             title={file.name}
                           >
                             {file.name}
                           </h4>
+                          <p className="text-[11px] text-slate-400 mt-1 truncate">
+                            <span>{file.type || "Filme"}</span>
+                            <span aria-hidden="true" className="mx-1.5 text-slate-600">·</span>
+                            <span className="font-mono">{file.ext || ".mp4"}</span>
+                          </p>
                           {file.description && (
-                            <p className="text-[11px] text-slate-400 line-clamp-2 mt-1 leading-relaxed">
+                            <p className="text-[11px] text-slate-500 line-clamp-2 mt-1.5 leading-relaxed">
                               {file.description}
                             </p>
                           )}
                         </div>
 
-                        <div className="pt-2 border-t border-[#252A33]/70 flex items-center justify-between">
-                          <span className="text-[11px] font-mono text-slate-500 truncate max-w-[90px]">
-                            {file.ext || ".mp4"}
-                          </span>
+                        <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleBulkAddToPlaylist([file.id])}
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer"
+                          >
+                            <ListPlus className="w-3.5 h-3.5" />
+                            <span>Grade</span>
+                          </button>
 
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleBulkAddToPlaylist([file.id])}
-                              title="Adicionar à grade"
-                              className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-emerald-400 rounded cursor-pointer"
-                            >
-                              <ListPlus className="w-3.5 h-3.5" />
-                            </button>
+                          <div className="flex items-center gap-0.5">
                             <button
                               type="button"
                               onClick={() => handleStartEditMedia(file)}
                               title="Editar metadados e cortes"
-                              className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
+                              className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-white rounded-md cursor-pointer"
                             >
                               <Edit className="w-3.5 h-3.5" />
                             </button>
@@ -2011,7 +2021,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               type="button"
                               onClick={() => handleOpenMoveModal([{ path: file.id, name: file.name }])}
                               title="Mover arquivo"
-                              className="p-1 hover:bg-[#252A33] text-slate-400 hover:text-indigo-400 rounded cursor-pointer"
+                              className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-rose-300 rounded-md cursor-pointer"
                             >
                               <Move className="w-3.5 h-3.5" />
                             </button>
@@ -2019,7 +2029,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               type="button"
                               onClick={() => requestDeleteItem({ name: file.name, path: file.id, isFolder: false })}
                               title="Excluir mídia"
-                              className="p-1 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
+                              className="p-1.5 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded-md cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -2032,8 +2042,8 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               </div>
             ) : (
               /* LIST / TABLE VIEW */
-              <div className="bg-[#13161B] border border-[#252A33] rounded-xl overflow-hidden divide-y divide-[#252A33]">
-                <div className="grid grid-cols-12 px-4 py-2.5 bg-[#0D0F13] text-[11px] font-semibold text-slate-400 uppercase tracking-wider items-center">
+              <div className="bg-[#0B0E14]/90 border border-white/[0.07] rounded-xl overflow-hidden divide-y divide-white/[0.05]">
+                <div className="grid grid-cols-12 px-4 py-3 bg-[#101319] text-xs font-medium text-slate-400 items-center">
                   <div className="col-span-1 flex items-center">
                     <CheckboxControl
                       checked={allFilesSelected}
@@ -2042,7 +2052,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                       onToggle={() => handleToggleSelectAllFiles()}
                     />
                   </div>
-                  <div className="col-span-6">Título da Mídia</div>
+                  <div className="col-span-6">Mídia</div>
                   <div className="col-span-2">Categoria</div>
                   <div className="col-span-1 text-right">Duração</div>
                   <div className="col-span-2 text-right">Ações</div>
@@ -2066,7 +2076,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         );
                       }}
                       className={`grid grid-cols-12 px-4 py-2.5 items-center text-xs transition ${
-                        isSelected ? "bg-indigo-500/10 text-indigo-100" : "hover:bg-[#191D24] text-slate-200"
+                        isSelected ? "bg-rose-500/10 text-white" : "hover:bg-[#151A25] text-slate-200"
                       }`}
                     >
                       <div className="col-span-1 flex items-center">
@@ -2079,12 +2089,24 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
 
                       <div
                         onClick={() => setPreviewMedia(file)}
-                        className="col-span-6 flex items-center gap-2.5 truncate cursor-pointer pr-3"
+                        className="col-span-6 flex items-center gap-3 truncate cursor-pointer pr-3"
                       >
-                        <Video className="w-4 h-4 text-indigo-400 shrink-0" />
-                        <span className="font-medium truncate hover:text-indigo-300 transition">
+                        <div className="w-12 aspect-video rounded bg-[#090B0E] border border-white/[0.06] overflow-hidden shrink-0 hidden sm:flex items-center justify-center">
+                          {file.backdropUrl || file.posterUrl ? (
+                            <img
+                              src={file.backdropUrl || file.posterUrl}
+                              alt={file.name}
+                              className="w-full h-full object-cover"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            <Film className="w-3.5 h-3.5 text-slate-500" />
+                          )}
+                        </div>
+                        <span className="font-medium truncate hover:text-white transition">
                           {file.name}
                         </span>
+                        <ClassIndBadge rating={file.ratingTag} />
                         {file.metadataJsonPath && (
                           <a
                             href={file.metadataJsonPath}
@@ -2092,10 +2114,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                             rel="noopener noreferrer"
                             title="Arquivo de metadados .JSON TMDB"
                             onClick={(e) => e.stopPropagation()}
-                            className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white inline-flex items-center gap-0.5 shrink-0"
+                            className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-600/90 hover:bg-rose-500 text-white inline-flex items-center gap-0.5 shrink-0"
                           >
                             <FileText className="w-2.5 h-2.5" />
-                            <span>.JSON</span>
+                            <span>JSON</span>
                           </a>
                         )}
                         {file.durationNeedsAttention && (
@@ -2112,12 +2134,12 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         {formatShortDuration(file.duration)}
                       </div>
 
-                      <div className="col-span-2 flex items-center justify-end gap-1">
+                      <div className="col-span-2 flex items-center justify-end gap-0.5">
                         <button
                           type="button"
                           onClick={() => handleBulkAddToPlaylist([file.id])}
                           title="Adicionar à grade"
-                          className="p-1.5 hover:bg-[#252A33] text-slate-400 hover:text-emerald-400 rounded cursor-pointer"
+                          className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-emerald-400 rounded-md cursor-pointer"
                         >
                           <ListPlus className="w-3.5 h-3.5" />
                         </button>
@@ -2125,7 +2147,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                           type="button"
                           onClick={() => handleStartEditMedia(file)}
                           title="Editar"
-                          className="p-1.5 hover:bg-[#252A33] text-slate-400 hover:text-white rounded cursor-pointer"
+                          className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-white rounded-md cursor-pointer"
                         >
                           <Edit className="w-3.5 h-3.5" />
                         </button>
@@ -2133,7 +2155,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                           type="button"
                           onClick={() => handleOpenMoveModal([{ path: file.id, name: file.name }])}
                           title="Mover"
-                          className="p-1.5 hover:bg-[#252A33] text-slate-400 hover:text-indigo-400 rounded cursor-pointer"
+                          className="p-1.5 hover:bg-[#242B3B] text-slate-400 hover:text-rose-300 rounded-md cursor-pointer"
                         >
                           <Move className="w-3.5 h-3.5" />
                         </button>
@@ -2141,7 +2163,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                           type="button"
                           onClick={() => requestDeleteItem({ name: file.name, path: file.id, isFolder: false })}
                           title="Excluir"
-                          className="p-1.5 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded cursor-pointer"
+                          className="p-1.5 hover:bg-rose-950/70 text-slate-500 hover:text-rose-400 rounded-md cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -2160,7 +2182,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       {/* ========================================================= */}
       {confirmDialog && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
+          <div className="bg-[#101319] border border-[#1F2532] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
             <div className="flex items-start gap-3">
               <div className="w-9 h-9 rounded-lg bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0">
                 <AlertTriangle className="w-5 h-5" />
@@ -2171,12 +2193,12 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-[#252A33]">
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#1F2532]">
               <button
                 type="button"
                 onClick={() => setConfirmDialog(null)}
                 disabled={actionLoading}
-                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-[#191D24] cursor-pointer"
+                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-[#191F2C] cursor-pointer"
               >
                 Cancelar
               </button>
@@ -2198,10 +2220,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       {/* ========================================================= */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#252A33] pb-3">
+          <div className="bg-[#101319] border border-[#1F2532] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-[#1F2532] pb-3">
               <div className="flex items-center gap-2">
-                <FolderPlus className="w-5 h-5 text-indigo-400" />
+                <FolderPlus className="w-5 h-5 text-rose-400" />
                 <h4 className="text-sm font-semibold text-white">Criar Nova Subpasta</h4>
               </div>
               <button
@@ -2213,8 +2235,8 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               </button>
             </div>
 
-            <div className="text-xs font-mono text-slate-400 bg-[#0D0F13] p-2.5 rounded-lg border border-[#252A33]">
-              Pasta pai: <strong className="text-indigo-300">{createParentPath}</strong>
+            <div className="text-xs font-mono text-slate-400 bg-[#0B0E14] p-2.5 rounded-lg border border-[#1F2532]">
+              Pasta pai: <strong className="text-rose-300">{createParentPath}</strong>
             </div>
 
             <form onSubmit={handleCreateFolderSubmit} className="space-y-4">
@@ -2227,7 +2249,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
                   placeholder="Ex: Temporada 01, Filmes Ação..."
-                  className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none"
+                  className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none"
                   required
                   autoFocus
                 />
@@ -2237,14 +2259,14 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
-                  className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                  className="hover:bg-[#191F2C] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={actionLoading}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
+                  className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                 >
                   {actionLoading ? "Criando..." : "Criar Subpasta"}
                 </button>
@@ -2259,10 +2281,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       {/* ========================================================= */}
       {showMoveModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-lg shadow-2xl space-y-4 flex flex-col max-h-[85vh]">
-            <div className="flex items-center justify-between border-b border-[#252A33] pb-3 shrink-0">
+          <div className="bg-[#101319] border border-[#1F2532] rounded-xl p-6 w-full max-w-lg shadow-2xl space-y-4 flex flex-col max-h-[85vh]">
+            <div className="flex items-center justify-between border-b border-[#1F2532] pb-3 shrink-0">
               <div className="flex items-center gap-2">
-                <Move className="w-5 h-5 text-indigo-400" />
+                <Move className="w-5 h-5 text-rose-400" />
                 <h4 className="text-sm font-semibold text-white">
                   Mover {movingTargets.length} item(ns)
                 </h4>
@@ -2280,7 +2302,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               Selecione a pasta de destino na árvore abaixo:
             </p>
 
-            <div className="flex-1 overflow-y-auto bg-[#0D0F13] p-3 rounded-xl border border-[#252A33] min-h-[260px]">
+            <div className="flex-1 overflow-y-auto bg-[#0B0E14] p-3 rounded-xl border border-[#1F2532] min-h-[260px]">
               {folderTree ? (
                 renderTreePicker(folderTree)
               ) : (
@@ -2288,15 +2310,15 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               )}
             </div>
 
-            <div className="bg-indigo-500/10 border border-indigo-500/30 p-2.5 rounded-lg text-xs font-mono text-indigo-200 shrink-0">
+            <div className="bg-rose-500/10 border border-rose-500/35 p-2.5 rounded-lg text-xs font-mono text-rose-200 shrink-0">
               Destino: <strong>{selectedDestinationPath}</strong>
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-[#252A33] shrink-0">
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#1F2532] shrink-0">
               <button
                 type="button"
                 onClick={() => setShowMoveModal(false)}
-                className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                className="hover:bg-[#191F2C] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
               >
                 Cancelar
               </button>
@@ -2304,7 +2326,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                 type="button"
                 onClick={handleExecuteMove}
                 disabled={actionLoading}
-                className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-5 py-2 rounded-lg text-xs transition cursor-pointer"
+                className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-5 py-2 rounded-lg text-xs transition cursor-pointer"
               >
                 {actionLoading ? "Movendo..." : `Mover para "${selectedDestinationPath}"`}
               </button>
@@ -2318,7 +2340,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       {/* ========================================================= */}
       {renamingItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
+          <div className="bg-[#101319] border border-[#1F2532] rounded-xl p-6 w-full max-w-md shadow-2xl space-y-4">
             <h4 className="text-sm font-semibold text-white">Renomear Item</h4>
             <form onSubmit={handleRenameSubmit} className="space-y-4">
               <input
@@ -2326,7 +2348,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                 value={renameNewName}
                 onChange={(e) => setRenameNewName(e.target.value)}
                 placeholder="Novo nome"
-                className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none"
+                className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2.5 px-3 text-xs text-white focus:outline-none"
                 required
                 autoFocus
               />
@@ -2334,14 +2356,14 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                 <button
                   type="button"
                   onClick={() => setRenamingItem(null)}
-                  className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                  className="hover:bg-[#191F2C] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={actionLoading}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
+                  className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                 >
                   {actionLoading ? "Salvando..." : "Salvar"}
                 </button>
@@ -2356,10 +2378,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       {/* ========================================================= */}
       {previewMedia && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-5 w-full max-w-3xl shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#252A33] pb-3">
+          <div className="bg-[#101319] border border-[#1F2532] rounded-xl p-5 w-full max-w-3xl shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-[#1F2532] pb-3">
               <div className="flex items-center gap-2.5 truncate">
-                <Video className="w-5 h-5 text-indigo-400 shrink-0" />
+                <Video className="w-5 h-5 text-rose-400 shrink-0" />
                 <h4 className="text-sm font-semibold text-white truncate">{previewMedia.name}</h4>
               </div>
               <button
@@ -2371,7 +2393,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               </button>
             </div>
 
-            <div className="relative aspect-video bg-black rounded-lg overflow-hidden border border-[#252A33]">
+            <div className="relative aspect-video bg-black rounded-lg overflow-hidden border border-[#1F2532]">
               <video
                 src={previewMedia.originalUrl || `/api/media/stream-local?path=${encodeURIComponent(previewMedia.path)}`}
                 controls
@@ -2387,7 +2409,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                 </span>
                 <span>·</span>
                 <span>
-                  Categoria: <strong className="text-indigo-300">{previewMedia.type || "Filme"}</strong>
+                  Categoria: <strong className="text-rose-300">{previewMedia.type || "Filme"}</strong>
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -2406,7 +2428,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                     setPreviewMedia(null);
                     void handleStartEditMedia(itemToEdit);
                   }}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs transition cursor-pointer"
+                  className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-3 py-1.5 rounded-lg text-xs transition cursor-pointer"
                 >
                   Editar Metadados & Cortes
                 </button>
@@ -2421,8 +2443,8 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
       {/* ========================================================= */}
       {showManualModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl p-6 w-full max-w-lg shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#252A33] pb-3">
+          <div className="bg-[#101319] border border-[#1F2532] rounded-xl p-6 w-full max-w-lg shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-[#1F2532] pb-3">
               <h4 className="text-sm font-semibold text-white flex items-center gap-2">
                 <LinkIcon className="w-4 h-4 text-sky-400" />
                 <span>Vincular Caminho de Disco / Link</span>
@@ -2436,7 +2458,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               </button>
             </div>
 
-            <div className="bg-[#0D0F13] border border-[#252A33] p-3 rounded-lg text-xs text-slate-300 leading-relaxed">
+            <div className="bg-[#0B0E14] border border-[#1F2532] p-3 rounded-lg text-xs text-slate-300 leading-relaxed">
               Cole o caminho absoluto no disco (ex:{" "}
               <code className="font-mono text-sky-300">/var/media/video.mp4</code>) ou URL direta HTTP/M3U8 sem duplicar arquivos.
             </div>
@@ -2455,7 +2477,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   value={manualTitle}
                   onChange={(e) => setManualTitle(e.target.value)}
                   placeholder="Ex: Episódio 01, Documentário..."
-                  className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
+                  className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
                   required
                   autoFocus
                 />
@@ -2468,7 +2490,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   value={manualUrl}
                   onChange={(e) => setManualUrl(e.target.value)}
                   placeholder="Ex: /var/media/video.mp4 ou https://servidor/video.mp4"
-                  className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white font-mono focus:outline-none"
+                  className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2.5 px-3 text-white font-mono focus:outline-none"
                   required
                 />
               </div>
@@ -2479,7 +2501,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                   <select
                     value={manualType}
                     onChange={(e) => setManualType(e.target.value)}
-                    className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
+                    className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2.5 px-3 text-white focus:outline-none"
                   >
                     <option value="Filme">Filme</option>
                     <option value="Série">Série</option>
@@ -2497,24 +2519,24 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                     value={manualDurationInput}
                     onChange={(e) => setManualDurationInput(e.target.value)}
                     placeholder="Ex: 10:00 ou 600"
-                    className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2.5 px-3 text-white font-mono focus:outline-none"
+                    className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2.5 px-3 text-white font-mono focus:outline-none"
                     required
                   />
                 </div>
               </div>
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-[#252A33]">
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#1F2532]">
                 <button
                   type="button"
                   onClick={() => setShowManualModal(false)}
-                  className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                  className="hover:bg-[#191F2C] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={addingManualLink}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
+                  className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                 >
                   {addingManualLink ? "Registrando..." : "Adicionar à Pasta"}
                 </button>
@@ -2549,11 +2571,11 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
 
       {/* INLINE MEDIA EDITOR */}
       {editingMedia && (
-        <div className="mt-4 border-t border-[#252A33] pt-6 w-full" id="editing-media-section">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl w-full overflow-hidden flex flex-col">
-            <div className="flex items-center justify-between border-b border-[#252A33] px-5 py-3.5 bg-[#0D0F13]">
+        <div className="mt-4 border-t border-[#1F2532] pt-6 w-full" id="editing-media-section">
+          <div className="bg-[#101319] border border-[#1F2532] rounded-xl w-full overflow-hidden flex flex-col">
+            <div className="flex items-center justify-between border-b border-[#1F2532] px-5 py-3.5 bg-[#0B0E14]">
               <div className="flex items-center gap-2.5">
-                <Video className="w-4 h-4 text-indigo-400" />
+                <Video className="w-4 h-4 text-rose-400" />
                 <h4 className="text-sm font-semibold text-slate-100">
                   Editor de Propriedades da Mídia
                 </h4>
@@ -2561,7 +2583,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
               <button
                 type="button"
                 onClick={() => setEditingMedia(null)}
-                className="text-slate-400 hover:text-white transition p-1.5 hover:bg-[#191D24] rounded-lg cursor-pointer"
+                className="text-slate-400 hover:text-white transition p-1.5 hover:bg-[#191F2C] rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2570,19 +2592,19 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
             <div className="p-5 space-y-5">
               {isEditingBreaks ? (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between bg-[#0D0F13] p-3 rounded-lg border border-[#252A33]">
+                  <div className="flex items-center justify-between bg-[#0B0E14] p-3 rounded-lg border border-[#1F2532]">
                     <span className="text-xs text-slate-300">
                       Intervalos comerciais de: <strong className="text-emerald-400">{editingMedia.title}</strong>
                     </span>
                     <button
                       type="button"
                       onClick={() => setIsEditingBreaks(false)}
-                      className="text-xs bg-[#191D24] hover:bg-[#252A33] text-slate-200 px-3 py-1.5 rounded-lg font-medium transition border border-[#252A33] cursor-pointer"
+                      className="text-xs bg-[#151922] hover:bg-[#1E2433] text-slate-200 px-3 py-1.5 rounded-lg font-medium transition border border-[#1F2532] cursor-pointer"
                     >
                       Voltar ao Formulário
                     </button>
                   </div>
-                  <div className="bg-[#0D0F13] p-4 rounded-xl border border-[#252A33]">
+                  <div className="bg-[#0B0E14] p-4 rounded-xl border border-[#1F2532]">
                     <VideoBreaksEditor
                       content={editingMedia}
                       onRefresh={async () => {
@@ -2608,14 +2630,14 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                           value={editingMediaForm.title}
                           onChange={(e) => setEditingMediaForm({ ...editingMediaForm, title: e.target.value })}
                           placeholder="Digite o título da mídia"
-                          className="flex-1 bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                          className="flex-1 bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                           required
                         />
                         <button
                           type="button"
                           onClick={handleSearchTmdbForMedia}
                           disabled={searchingTmdb}
-                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer"
+                          className="px-4 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           {searchingTmdb ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
                           <span>Buscar TMDB</span>
@@ -2623,11 +2645,11 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                       </div>
 
                       {tmdbSearchResults.length > 0 && (
-                        <div className="mt-3 bg-[#0D0F13] border border-[#252A33] rounded-xl overflow-hidden max-h-60 overflow-y-auto divide-y divide-[#252A33]">
+                        <div className="mt-3 bg-[#0B0E14] border border-[#1F2532] rounded-xl overflow-hidden max-h-60 overflow-y-auto divide-y divide-[#1F2532]">
                           {tmdbSearchResults.map((result) => (
                             <div
                               key={result.id}
-                              className="p-2.5 flex items-start justify-between gap-3 hover:bg-[#191D24] transition cursor-pointer"
+                              className="p-2.5 flex items-start justify-between gap-3 hover:bg-[#191F2C] transition cursor-pointer"
                               onClick={() => handleSelectTmdbResult(result)}
                             >
                               <div className="flex-1 min-w-0">
@@ -2636,7 +2658,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                                   {result.year} · Nota {result.rating}/10
                                 </p>
                               </div>
-                              <span className="text-xs text-indigo-400 font-medium">Aplicar</span>
+                              <span className="text-xs text-rose-400 font-medium">Aplicar</span>
                             </div>
                           ))}
                         </div>
@@ -2648,7 +2670,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                       <select
                         value={editingMediaForm.type}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, type: e.target.value })}
-                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                        className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                       >
                         <option value="Filme">Filme</option>
                         <option value="Série">Série</option>
@@ -2666,7 +2688,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                       <select
                         value={editingMediaForm.ratingTag}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, ratingTag: e.target.value })}
-                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                        className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                       >
                         <option value="">Livre para todos (L)</option>
                         <option value="10">10 Anos</option>
@@ -2685,7 +2707,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         type="text"
                         value={editingMediaForm.url}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, url: e.target.value })}
-                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono"
+                        className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono"
                         required
                       />
                     </div>
@@ -2696,7 +2718,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         type="number"
                         value={editingMediaForm.duration}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, duration: Number(e.target.value) })}
-                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono tabular-nums"
+                        className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none font-mono tabular-nums"
                         required
                       />
                     </div>
@@ -2710,12 +2732,12 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         value={editingMediaForm.backdropUrl}
                         onChange={(e) => setEditingMediaForm({ ...editingMediaForm, backdropUrl: e.target.value })}
                         placeholder="https://..."
-                        className="w-full bg-[#0D0F13] border border-[#252A33] focus:border-indigo-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
+                        className="w-full bg-[#0B0E14] border border-[#1F2532] focus:border-rose-500 rounded-lg py-2 px-3 text-xs text-white focus:outline-none"
                       />
                     </div>
                   </div>
 
-                  <div className="bg-[#0D0F13] p-4 rounded-xl border border-[#252A33] space-y-3">
+                  <div className="bg-[#0B0E14] p-4 rounded-xl border border-[#1F2532] space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h5 className="text-xs font-semibold text-white flex items-center gap-1.5">
@@ -2730,7 +2752,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                         type="button"
                         onClick={() => void handleInspectMediaSubtitles()}
                         disabled={inspectingSubs}
-                        className="px-3 py-1.5 rounded-lg bg-[#191D24] hover:bg-[#252A33] border border-[#252A33] text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="px-3 py-1.5 rounded-lg bg-[#151922] hover:bg-[#1E2433] border border-[#1F2532] text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         {inspectingSubs ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5 text-emerald-400" />}
                         <span>{inspectingSubs ? "Analisando..." : "Detectar Faixas"}</span>
@@ -2748,7 +2770,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                               subtitleMode: e.target.value as any,
                             })
                           }
-                          className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-1.5 px-2.5 text-xs text-white focus:outline-none"
+                          className="w-full bg-[#101319] border border-[#1F2532] focus:border-rose-500 rounded-lg py-1.5 px-2.5 text-xs text-white focus:outline-none"
                         >
                           <option value="auto">Automático (padrão do canal)</option>
                           <option value="burn_forced">Queimar Forçadas/Músicas + CC no .m3u8</option>
@@ -2765,7 +2787,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                           value={editingMediaForm.subtitleUrl}
                           onChange={(e) => setEditingMediaForm({ ...editingMediaForm, subtitleUrl: e.target.value })}
                           placeholder="/uploads/musica_forced.ass"
-                          className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-1.5 px-2.5 text-xs text-white font-mono focus:outline-none"
+                          className="w-full bg-[#101319] border border-[#1F2532] focus:border-rose-500 rounded-lg py-1.5 px-2.5 text-xs text-white font-mono focus:outline-none"
                         />
                       </div>
 
@@ -2776,13 +2798,13 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                           value={editingMediaForm.subtitleCcUrl}
                           onChange={(e) => setEditingMediaForm({ ...editingMediaForm, subtitleCcUrl: e.target.value })}
                           placeholder="/uploads/filme.cc.srt"
-                          className="w-full bg-[#13161B] border border-[#252A33] focus:border-indigo-500 rounded-lg py-1.5 px-2.5 text-xs text-white font-mono focus:outline-none"
+                          className="w-full bg-[#101319] border border-[#1F2532] focus:border-rose-500 rounded-lg py-1.5 px-2.5 text-xs text-white font-mono focus:outline-none"
                         />
                       </div>
                     </div>
 
                     {detectedSubTracks !== null && (
-                      <div className="pt-2 border-t border-[#252A33]/70 space-y-1.5">
+                      <div className="pt-2 border-t border-[#1F2532]/70 space-y-1.5">
                         {detectedSubTracks.length === 0 ? (
                           <p className="text-[11px] text-slate-500">
                             Nenhuma faixa de legenda embutida ou arquivo .srt/.ass adjacente detectado nesta mídia.
@@ -2799,8 +2821,8 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                                     isBurn
                                       ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-300"
                                       : isCc
-                                        ? "bg-indigo-500/10 border-indigo-500/40 text-indigo-300"
-                                        : "bg-[#13161B] border-[#252A33] text-slate-400"
+                                        ? "bg-rose-500/10 border-rose-500/40 text-rose-300"
+                                        : "bg-[#101319] border-[#1F2532] text-slate-400"
                                   }`}
                                 >
                                   {tr.label}
@@ -2814,10 +2836,10 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                     )}
                   </div>
 
-                  <div className="bg-[#0D0F13] p-4 rounded-xl border border-[#252A33] flex items-center justify-between">
+                  <div className="bg-[#0B0E14] p-4 rounded-xl border border-[#1F2532] flex items-center justify-between">
                     <div>
                       <h5 className="text-xs font-semibold text-white flex items-center gap-1.5">
-                        <Scissors className="w-3.5 h-3.5 text-indigo-400" />
+                        <Scissors className="w-3.5 h-3.5 text-rose-400" />
                         <span>Intervalos Comerciais & Capítulos</span>
                       </h5>
                       <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
@@ -2827,24 +2849,24 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
                     <button
                       type="button"
                       onClick={() => setIsEditingBreaks(true)}
-                      className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
+                      className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                     >
                       Abrir Editor de Cortes
                     </button>
                   </div>
 
-                  <div className="flex justify-end gap-2 pt-4 border-t border-[#252A33]">
+                  <div className="flex justify-end gap-2 pt-4 border-t border-[#1F2532]">
                     <button
                       type="button"
                       onClick={() => setEditingMedia(null)}
-                      className="hover:bg-[#191D24] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                      className="hover:bg-[#191F2C] text-slate-300 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
                     >
                       Cancelar
                     </button>
                     <button
                       type="submit"
                       disabled={actionLoading}
-                      className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-5 py-2 rounded-lg text-xs transition cursor-pointer"
+                      className="bg-rose-600 hover:bg-rose-500 text-white font-medium px-5 py-2 rounded-lg text-xs transition cursor-pointer"
                     >
                       {actionLoading ? "Salvando..." : "Salvar Alterações"}
                     </button>
@@ -2871,7 +2893,7 @@ export default function FileExplorer({ onRefresh, config, initialFolder }: FileE
             return (
               <div
                 key={t.id}
-                className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg bg-[#13161B] border border-[#252A33] text-slate-100 shadow-xl"
+                className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg bg-[#101319] border border-[#1F2532] text-slate-100 shadow-xl"
               >
                 <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${iconColor}`} />
                 <p className="text-xs leading-snug flex-1">{t.message}</p>

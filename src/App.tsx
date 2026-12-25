@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from "react";
-import { X, CheckCircle2, AlertCircle, Info, Menu } from "lucide-react";
+import { X, CheckCircle2, AlertCircle, Info, Menu, Play, Square } from "lucide-react";
 import type {
   Content,
   Asset,
@@ -76,6 +76,23 @@ function detectOverlayMode(): boolean {
   return (
     window.location.pathname === "/live" ||
     (params.get("overlay") === "true" && params.get("compositor") === "true")
+  );
+}
+
+function VtxMark() {
+  return (
+    <svg
+      width="22"
+      height="22"
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <rect width="24" height="24" rx="6" fill="#E11D48" />
+      <path d="M5.5 7.5L10.2 16.5L14.2 7.5" stroke="#FFFFFF" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M16.5 7.5L18.5 7.5M17.5 7.5V16.5" stroke="#FFFFFF" strokeWidth="2.3" strokeLinecap="round" />
+    </svg>
   );
 }
 
@@ -211,13 +228,13 @@ export default function App() {
   };
 
   const buildVersionText =
-    typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "6.0.0 • dev";
+    typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "7.0.0 • dev";
 
   return (
-    <div className="min-h-screen bg-[#0B0D10] text-slate-100 flex flex-col font-sans">
+    <div className="min-h-screen bg-[#0B0D11] text-slate-100 flex flex-col font-sans">
       {/* Top Bar Contract: [VTX] — [5 single-line nav links] — [1 primary action] */}
-      <header className="sticky top-0 z-30 h-14 px-4 lg:px-8 bg-[#0B0D10]/95 backdrop-blur border-b border-[#222732] flex items-center justify-between gap-8 shrink-0">
-        {/* Zone 1: Brand Wordmark */}
+      <header className="sticky top-0 z-30 h-14 px-4 lg:px-8 bg-[#0B0D11]/95 backdrop-blur border-b border-[#202530] flex items-center justify-between gap-8 shrink-0">
+        {/* Zone 1: Brand Mark */}
         <a
           href="#monitor"
           onClick={(e) => {
@@ -225,13 +242,14 @@ export default function App() {
             setActiveNav("monitor");
             setMobileMenuOpen(false);
           }}
-          className="text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 hover:opacity-90 transition-opacity"
         >
-          VTX
+          <VtxMark />
+          <span>VTX</span>
         </a>
 
         {/* Zone 2: 5 concise single-line navigation links */}
-        <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
+        <nav className="hidden md:flex items-center gap-8 h-full text-sm font-medium">
           {NAV_ITEMS.map((item) => {
             const active = activeNav === item.id;
             return (
@@ -239,13 +257,17 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveNav(item.id)}
-                className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
-                  active
-                    ? "border-rose-600 text-slate-100"
-                    : "border-transparent text-slate-400 hover:text-slate-100"
+                className={`relative h-full px-1 inline-flex items-center whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  active ? "text-white" : "text-slate-400 hover:text-slate-100"
                 }`}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 right-0 bottom-0 h-[2px] bg-rose-600"
+                  />
+                )}
               </button>
             );
           })}
@@ -257,19 +279,24 @@ export default function App() {
             type="button"
             disabled={togglingBroadcast}
             onClick={handleToggleBroadcast}
-            className={`px-4 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-60 ${
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-60 ${
               broadcastActive
-                ? "bg-[#181C24] border border-[#2C3342] text-slate-100 hover:bg-[#222836]"
+                ? "bg-[#171B23] border border-[#2A3140] text-slate-100 hover:bg-[#1E232E]"
                 : "bg-rose-600 hover:bg-rose-500 text-white"
             }`}
           >
-            {broadcastActive ? "Parar sinal" : "Iniciar sinal"}
+            {broadcastActive ? (
+              <Square className="w-3 h-3 fill-rose-500 text-rose-500" />
+            ) : (
+              <Play className="w-3 h-3 fill-current" />
+            )}
+            <span>{broadcastActive ? "Parar sinal" : "Iniciar sinal"}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setMobileMenuOpen((v) => !v)}
-            className="md:hidden p-1.5 rounded-md text-slate-300 hover:bg-[#181C24] cursor-pointer"
+            className="md:hidden p-2 rounded-lg text-slate-300 hover:bg-[#151922] cursor-pointer"
             aria-label="Menu"
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -279,7 +306,7 @@ export default function App() {
 
       {/* Mobile Nav Drawer */}
       {mobileMenuOpen && (
-        <div className="md:hidden border-b border-[#222732] bg-[#12151B] px-4 py-2 flex flex-col gap-1">
+        <div className="md:hidden border-b border-[#1F2532] bg-[#101319]/98 backdrop-blur px-4 py-2.5 flex flex-col gap-1">
           {NAV_ITEMS.map((item) => {
             const active = activeNav === item.id;
             return (
@@ -290,8 +317,8 @@ export default function App() {
                   setActiveNav(item.id);
                   setMobileMenuOpen(false);
                 }}
-                className={`text-left px-3 py-2 rounded-md text-sm font-medium cursor-pointer ${
-                  active ? "bg-[#1C212C] text-white" : "text-slate-400 hover:text-slate-100"
+                className={`text-left px-3.5 py-2.5 rounded-lg text-sm font-medium cursor-pointer transition-colors ${
+                  active ? "bg-rose-600/15 text-white border border-rose-500/30" : "text-slate-400 hover:text-slate-100 hover:bg-[#151922]"
                 }`}
               >
                 {item.label}
@@ -302,10 +329,12 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 lg:px-8 py-6">
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 lg:px-8 py-7">
         <Suspense
           fallback={
-            <div className="py-16 text-center text-sm text-slate-500">Carregando...</div>
+            <div className="py-20 flex items-center justify-center">
+              <div className="text-sm text-slate-500">Carregando módulo...</div>
+            </div>
           }
         >
           {activeNav === "monitor" && (
@@ -352,13 +381,13 @@ export default function App() {
         </Suspense>
       </main>
 
-      {/* Minimal Versioned Footer (auto-stamped with build day & time) */}
-      <footer className="h-9 px-4 lg:px-8 border-t border-[#222732] bg-[#0B0D10] flex items-center justify-between text-[11px] font-mono text-slate-500 shrink-0">
+      {/* Quiet Versioned Footer (auto-stamped with build day & time) */}
+      <footer className="h-9 px-4 lg:px-8 border-t border-[#202530] bg-[#0B0D11] flex items-center justify-between text-[11px] font-mono text-slate-500 shrink-0">
         <span>VTX</span>
         <span className="tabular-nums text-slate-400">v{buildVersionText}</span>
       </footer>
 
-      {/* Minimalist Toasts */}
+      {/* Toasts */}
       <div className="fixed bottom-12 right-4 z-[9999] flex flex-col gap-2 pointer-events-none max-w-sm w-full px-4 sm:px-0">
         {toasts.map((toast) => {
           const Icon =
@@ -376,7 +405,7 @@ export default function App() {
           return (
             <div
               key={toast.id}
-              className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-md bg-[#12151B] border border-[#222732] text-slate-100 shadow-lg"
+              className="pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-xl vtx-panel-elevated text-slate-100"
             >
               <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${color}`} />
               <p className="text-sm leading-snug flex-1">{toast.message}</p>

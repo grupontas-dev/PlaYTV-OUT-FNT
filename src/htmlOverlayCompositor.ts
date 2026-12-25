@@ -606,22 +606,30 @@ export class HtmlOverlayCompositor {
       url: `http://127.0.0.1:${this.port}/?overlay=true&compositor=true`
     });
 
-    await new Promise((r) => setTimeout(r, 900));
-
-    // Grab first frame immediately so FFmpeg initializes cleanly at WxH RGBA
-    try {
-      const shot = await this.sendCdp("Page.captureScreenshot", {
-        format: "png",
-        fromSurface: true,
-        optimizeForSpeed: true
-      });
-      if (shot?.data) {
-        const buf = Buffer.from(shot.data, "base64");
-        if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
-          this.latestPng = buf;
+    // Wait briefly and retry initial capture until React mounts /api/overlays so latestPng is never stuck at 68B
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await new Promise((r) => setTimeout(r, attempt === 0 ? 500 : 350));
+      try {
+        const shot = await this.sendCdp("Page.captureScreenshot", {
+          format: "png",
+          fromSurface: true,
+          captureBeyondViewport: false,
+          optimizeForSpeed: true
+        });
+        if (shot?.data) {
+          const buf = Buffer.from(shot.data, "base64");
+          if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
+            this.latestPng = buf;
+            this.latestPngHash = this.computeFastHash(buf);
+            this.lastFrameAt = performance.now();
+            this.lastError = null;
+            if (buf.length > 1024) break;
+          }
         }
+      } catch {
+        break;
       }
-    } catch {}
+    }
   }
 
   private stopPollingLoop() {
@@ -650,22 +658,22 @@ export class HtmlOverlayCompositor {
   }
 
   private recordAcceptedFrame(buf: Buffer) {
-    const sig = this.computeFastHash(buf);
-    if (sig === this.latestPngHash) {
-      this.lastFrameAt = performance.now();
-      return;
-    }
-    this.latestPngHash = sig;
-    this.latestPng = buf;
+    const now = performance.now();
+    this.lastFrameAt = now;
     this.lastError = null;
-    this.lastFrameAt = performance.now();
     this.frameCounter++;
-    const now = this.lastFrameAt;
     if (now - this.lastFpsTick >= 1000) {
       this.actualFps = Number(((this.frameCounter * 1000) / (now - this.lastFpsTick)).toFixed(1));
       this.frameCounter = 0;
       this.lastFpsTick = now;
     }
+
+    const sig = this.computeFastHash(buf);
+    if (sig === this.latestPngHash) {
+      return;
+    }
+    this.latestPngHash = sig;
+    this.latestPng = buf;
   }
 
   private getScreencastDimensions(): { maxWidth: number; maxHeight: number } {
@@ -757,7 +765,11 @@ export class HtmlOverlayCompositor {
 
   private async applyCaptureMode() {
     if (!this.running || !this.isActive()) return;
-    if (this.idleMode) {
+    const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
+    const isCpuLinux = process.platform === "linux" && !forceLinuxGpu;
+    // On CPU-only Linux, Page.startScreencast spins at 60Hz on any CSS/marquee repaint and saturates all cores.
+    // Paced screenshot capture keeps Chromium under ~15% CPU while honoring targetFps cleanly.
+    if (this.idleMode || isCpuLinux) {
       await this.stopScreencastQuietly();
       this.captureMode = "screenshot";
       this.startCaptureLoop();
@@ -776,7 +788,7 @@ export class HtmlOverlayCompositor {
       if (!this.running || this.screencastActive) return;
       const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
       const isCpuLinux = process.platform === "linux" && !forceLinuxGpu;
-      const effectiveFps = this.idleMode ? 0.25 : isCpuLinux ? Math.min(6, this.targetFps) : Math.min(15, this.targetFps);
+      const effectiveFps = this.idleMode ? 0.35 : isCpuLinux ? Math.min(8, this.targetFps) : Math.min(15, this.targetFps);
       const intervalMs = 1000 / Math.max(0.2, effectiveFps);
       nextTickAt += intervalMs;
 

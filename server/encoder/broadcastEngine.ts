@@ -935,9 +935,9 @@ export class BroadcastEngine {
     const targetRatio = (width / Math.max(1, height)).toFixed(4);
     const ultraWideThreshold = Math.max(1.9, (width / Math.max(1, height)) * 1.07).toFixed(4);
     return [
-      "scale=w='trunc(iw*sar/2)*2':h=ih",
+      "scale=w='trunc(iw*sar/2)*2':h=ih:flags=fast_bilinear",
       "setsar=1",
-      `scale=w='if(gt(a,${ultraWideThreshold}),-2,if(gt(a,${targetRatio}),${width},-2))':h='if(gt(a,${ultraWideThreshold}),${height},if(gt(a,${targetRatio}),-2,${height}))'`,
+      `scale=w='if(gt(a,${ultraWideThreshold}),-2,if(gt(a,${targetRatio}),${width},-2))':h='if(gt(a,${ultraWideThreshold}),${height},if(gt(a,${targetRatio}),-2,${height}))':flags=fast_bilinear`,
       `crop=w='min(iw,${width})':h='min(ih,${height})':x='(iw-min(iw,${width}))/2':y='(ih-min(ih,${height}))/2'`,
       `pad=${width}:${height}:(${width}-iw)/2:(${height}-ih)/2:color=0x0D0F12`,
       "setsar=1",
@@ -2809,8 +2809,12 @@ export class BroadcastEngine {
         res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
         return;
       }
-      const { rtmpUrl, preset } = req.body || {};
-      const candidateUrl = (typeof rtmpUrl === "string" && rtmpUrl.trim()) || this.deps.db.getConfig().rtmpPushUrl || "";
+      const { rtmpUrl, url, preset } = req.body || {};
+      const candidateUrl =
+        (typeof rtmpUrl === "string" && rtmpUrl.trim()) ||
+        (typeof url === "string" && url.trim()) ||
+        this.deps.db.getConfig().rtmpPushUrl ||
+        "";
       if (!this.isValidRtmpDestination(candidateUrl)) {
         res.status(400).json({ error: "URL RTMP inválida. Use rtmp://servidor/app/chave ou rtmps://..." });
         return;
@@ -2855,8 +2859,9 @@ export class BroadcastEngine {
     });
 
     app.post("/api/live/alert", (req, res) => {
-      const { message } = req.body || {};
-      this.activeLiveAlertText = typeof message === "string" ? message.trim().slice(0, 220) : "";
+      const { message, text } = req.body || {};
+      const raw = typeof message === "string" ? message : typeof text === "string" ? text : "";
+      this.activeLiveAlertText = raw.trim().slice(0, 220);
       this.overlayCompositor.setIdleMode(false);
       res.json({ success: true, liveAlertText: this.activeLiveAlertText });
     });
