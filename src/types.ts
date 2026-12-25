@@ -135,6 +135,15 @@ export interface PlayoutConfig {
   renderBufferSeconds?: number;
   encoderHardware?: "auto" | "cpu" | "nvenc" | "qsv" | "amf" | "vaapi" | "videotoolbox";
   encoderPreset?: "ultrafast" | "veryfast" | "fast" | "medium";
+  encoderCpuThreads?: number; // 0 = auto (reserves 1 core)
+  outputMode?: "multi_ts" | "hls_only";
+  hlsSegmentSeconds?: 2 | 4 | 6 | 10;
+  hlsListSize?: number;
+  ringBufferMb?: number;
+  overlayCompositorEnabled?: boolean;
+  overlayCaptureFps?: number;
+  overlayCaptureWidth?: number; // 0/undefined = auto (1280 cap on CPU Linux)
+  vtxEngineInitialized?: boolean;
   rtmpPushUrl?: string;
   rtmpPushPreset?: "480p" | "720p" | "1080p";
   rtmpIngestEnabled?: boolean;
@@ -365,6 +374,56 @@ export interface EncoderConfigSnapshot {
   activeCodec: string;
   speedPreset: "ultrafast" | "veryfast" | "fast" | "medium";
   renderBufferSeconds?: number;
+  cpuThreads?: number;
+  outputMode?: "multi_ts" | "hls_only";
+  hlsSegmentSeconds?: number;
+  hlsListSize?: number;
+  ringBufferMb?: number;
+  overlayCompositorEnabled?: boolean;
+  overlayCaptureFps?: number;
+  overlayCaptureWidth?: number;
+}
+
+export interface MpegtsHubStats {
+  active: boolean;
+  clients: number;
+  bytesIn: number;
+  bytesOut: number;
+  inputBitrateKbps: number;
+  ringBufferUsedBytes: number;
+  ringBufferCapBytes: number;
+  ringBufferMb: number;
+  hlsRemuxRunning: boolean;
+  hlsSegmentSeconds: number;
+  hlsListSize: number;
+  hlsLastError: string | null;
+  rtmpRelayRunning: boolean;
+  rtmpRelayUrl: string;
+  rtmpLastError: string | null;
+  patSeen: boolean;
+  pmtSeen: boolean;
+}
+
+export interface NormalizedEntry {
+  contentId: string;
+  title: string;
+  sourcePath: string;
+  outputPath: string;
+  status: "queued" | "running" | "done" | "error";
+  progress: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  error?: string | null;
+  updatedAt: number;
+}
+
+export interface NormalizerStatus {
+  running: boolean;
+  currentId: string | null;
+  queueLength: number;
+  entries: NormalizedEntry[];
 }
 
 export type AudienceSourceKind = "playout" | "obs_live" | "break" | "offline";

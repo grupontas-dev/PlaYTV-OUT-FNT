@@ -382,6 +382,9 @@ export interface MasterEncoderStartOptions {
   hlsPlaylistPath: string;
   hlsSegmentPattern: string;
   hlsListSize: number;
+  hlsSegmentSeconds?: number;
+  outputMode?: "multi_ts" | "hls_only";
+  onMpegtsData?: (chunk: Buffer) => void;
   encoderPreInputArgs: string[];
   encoderPostFilterSuffix: string;
   encoderArgs: string[];
@@ -390,6 +393,7 @@ export interface MasterEncoderStartOptions {
   useOverlayPipe: boolean;
   overlayWidth?: number;
   overlayHeight?: number;
+  overlayFps?: number;
   onStats?: (stats: { fps?: string; bitrate?: string; speed?: string }) => void;
   onError?: (msg: string) => void;
   onClose?: (code: number | null, stderrTail: string) => void;
@@ -527,9 +531,10 @@ export class MasterSignalGenerator {
     const videoQueueSize = "64";
     const postSuffix = opts.encoderPostFilterSuffix || ",format=yuv420p";
 
-    // Derive lockstep overlay pipe framerate so CPU libx264 sustains full 1080p60fps without stalling
+    // Derive lockstep overlay pipe framerate (honors live-configured overlayFps!)
     const isCpuFullHd60 = opts.codecName === "libx264" && opts.width >= 1920 && opts.fps >= 50;
-    const targetOverlayFps = isCpuFullHd60 ? 10 : Math.max(2, Math.min(30, opts.fps));
+    const requestedOvFps = opts.overlayFps && opts.overlayFps >= 1 ? Math.min(30, Math.round(opts.overlayFps)) : isCpuFullHd60 ? 8 : Math.min(10, opts.fps);
+    const targetOverlayFps = Math.max(1, Math.min(opts.fps, requestedOvFps));
     this.overlayEveryNTicks = Math.max(1, Math.round(opts.fps / targetOverlayFps));
     const overlayPipeFps = Math.max(1, Math.round(opts.fps / this.overlayEveryNTicks));
     this.overlayTickCounter = 0;
@@ -610,7 +615,10 @@ export class MasterSignalGenerator {
       if (vf) args.push("-vf", vf);
     }
 
-    // Single continuous HLS output with 10s segments and zero discontinuities
+    const useMultiTs = opts.outputMode !== "hls_only" && typeof opts.onMpegtsData === "function";
+    const hlsSegSec = Math.max(2, Math.min(10, Math.round(opts.hlsSegmentSeconds || 4)));
+    const hlsList = Math.max(3, Math.min(12, Math.round(opts.hlsListSize || 6)));
+
     args.push(
       "-vsync",
       "cfr",
@@ -624,27 +632,48 @@ export class MasterSignalGenerator {
       "-ac",
       String(CHANNELS),
       "-flush_packets",
-      "1",
-      "-avioflags",
-      "direct",
-      "-f",
-      "hls",
-      "-hls_time",
-      "10",
-      "-hls_list_size",
-      "6",
-      "-hls_delete_threshold",
-      "4",
-      "-hls_flags",
-      "delete_segments+independent_segments+program_date_time+omit_endlist",
-      "-hls_segment_filename",
-      opts.hlsSegmentPattern,
-      opts.hlsPlaylistPath
+      "1"
     );
 
+    if (useMultiTs) {
+      // Single continuous MPEG-TS stream piped directly to in-memory fan-out hub
+      // (feeds /live/stream.ts + zero-reencode HLS remux + optional RTMP relay)
+      args.push(
+        "-mpegts_flags",
+        "+resend_headers+pat_pmt_at_frames",
+        "-muxdelay",
+        "0",
+        "-muxpreload",
+        "0",
+        "-f",
+        "mpegts",
+        "pipe:1"
+      );
+    } else {
+      // Legacy direct HLS output
+      args.push(
+        "-avioflags",
+        "direct",
+        "-f",
+        "hls",
+        "-hls_time",
+        String(hlsSegSec),
+        "-hls_list_size",
+        String(hlsList),
+        "-hls_delete_threshold",
+        "4",
+        "-hls_flags",
+        "delete_segments+independent_segments+program_date_time+omit_endlist",
+        "-hls_segment_filename",
+        opts.hlsSegmentPattern,
+        opts.hlsPlaylistPath
+      );
+    }
+
+    const stdoutMode = useMultiTs ? "pipe" : "ignore";
     const stdioConfig: any[] = opts.useOverlayPipe
-      ? ["pipe", "ignore", "pipe", "pipe", "pipe"]
-      : ["pipe", "ignore", "pipe", "pipe"];
+      ? ["pipe", stdoutMode, "pipe", "pipe", "pipe"]
+      : ["pipe", stdoutMode, "pipe", "pipe"];
 
     try {
       const proc = spawn("ffmpeg", args, { stdio: stdioConfig });
@@ -652,6 +681,15 @@ export class MasterSignalGenerator {
       this.masterVideoIn = proc.stdin || null;
       this.masterAudioIn = (proc.stdio[3] as Writable) || null;
       this.masterOverlayIn = opts.useOverlayPipe ? ((proc.stdio[4] as Writable) || null) : null;
+
+      if (useMultiTs && proc.stdout && opts.onMpegtsData) {
+        const onData = opts.onMpegtsData;
+        proc.stdout.on("data", (chunk: Buffer) => {
+          if (this.masterProc !== proc) return;
+          onData(chunk);
+        });
+        proc.stdout.on("error", () => {});
+      }
 
       this.masterVideoIn?.on("error", () => {});
       this.masterAudioIn?.on("error", () => {});

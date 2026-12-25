@@ -1935,7 +1935,7 @@ async function startServer() {
   });
   onPlayoutTransitionCallback = () => broadcastEngine.notifyPlayoutTransition();
   onPlayoutSeekCallback = (seconds?: number) => broadcastEngine.notifyPlayoutSeek(seconds);
-  broadcastEngine.init();
+  broadcastEngine.init(true);
 
   const serviceLauncher = new ServiceLauncher({
     app,
@@ -9570,11 +9570,11 @@ Retorne sua resposta estritamente no seguinte formato JSON.
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`[SPLX Playout Server] rodando na porta ${PORT}`);
-    console.log(`[Broadcast Engine FFmpeg + Chromium] ativo e monitorando a grade 24/7`);
-    console.log(`[Overlays Dinâmicos API] disponível em http://localhost:${PORT}/api/overlays`);
-    broadcastEngine.startCompositorDelayed();
-    console.log(`[Sincronização & Metadados] Execute "npm run worker" (desenvolvimento) ou "npm run worker:prod" (produção) em outro CMD/Terminal separado para processamento de análise e sincronização contínua.`);
+    console.log(`[VTX Server] rodando na porta ${PORT}`);
+    setTimeout(() => {
+      broadcastEngine.startBroadcastServices();
+      broadcastEngine.startCompositorDelayed();
+    }, 1500);
   });
 }
 

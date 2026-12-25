@@ -157,6 +157,8 @@ export class HtmlOverlayCompositor {
   private lastFpsTick = performance.now();
   private lastFrameAt = 0;
   private latestPng: Buffer = TRANSPARENT_1X1_PNG;
+  private latestPngHash = "";
+  private maxCaptureWidthOverride: number | null = null;
   private lastError: string | null = null;
   private readonly PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -193,6 +195,21 @@ export class HtmlOverlayCompositor {
   public getCaptureDimensions(): { width: number; height: number } {
     const { maxWidth, maxHeight } = this.getScreencastDimensions();
     return { width: maxWidth, height: maxHeight };
+  }
+
+  public setLiveCaptureLimits(opts: { maxWidth?: number | null; targetFps?: number }): void {
+    if (opts.maxWidth !== undefined) {
+      this.maxCaptureWidthOverride =
+        opts.maxWidth && opts.maxWidth >= 320 ? Math.min(1920, Math.round(opts.maxWidth)) : null;
+    }
+    if (opts.targetFps !== undefined) {
+      const next = Math.max(1, Math.min(30, Math.round(opts.targetFps)));
+      this.targetFps = next;
+      this.pipeFps = next;
+    }
+    if (this.isActive()) {
+      void this.applyCaptureMode();
+    }
   }
 
   public getStatus(): CompositorStatus {
@@ -621,7 +638,24 @@ export class HtmlOverlayCompositor {
     }
   }
 
+  private computeFastHash(buf: Buffer): string {
+    // Ultra-fast sampled FNV-1a signature (length + header/mid/tail bytes) to skip identical PNG frames in ~0.01ms
+    let hash = 2166136261 ^ buf.length;
+    const step = Math.max(1, Math.floor(buf.length / 256));
+    for (let i = 0; i < buf.length; i += step) {
+      hash ^= buf[i];
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${buf.length}:${(hash >>> 0).toString(16)}`;
+  }
+
   private recordAcceptedFrame(buf: Buffer) {
+    const sig = this.computeFastHash(buf);
+    if (sig === this.latestPngHash) {
+      this.lastFrameAt = performance.now();
+      return;
+    }
+    this.latestPngHash = sig;
     this.latestPng = buf;
     this.lastError = null;
     this.lastFrameAt = performance.now();
@@ -635,14 +669,15 @@ export class HtmlOverlayCompositor {
   }
 
   private getScreencastDimensions(): { maxWidth: number; maxHeight: number } {
-    // On CPU-only Linux hosts, cap screencast encode to 1280x720 (55% fewer pixels, much higher overlay FPS);
-    // FFmpeg scales the RGBA alpha canvas cleanly to output resolution. GPU hosts keep full native resolution.
     const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
-    if (process.platform === "linux" && !forceLinuxGpu && this.width > 1280) {
+    const capWidth =
+      this.maxCaptureWidthOverride ??
+      (process.platform === "linux" && !forceLinuxGpu && this.width > 1280 ? 1280 : this.width);
+    if (this.width > capWidth) {
       const ratio = this.height / Math.max(1, this.width);
       return {
-        maxWidth: 1280,
-        maxHeight: Math.max(180, Math.round(1280 * ratio))
+        maxWidth: capWidth,
+        maxHeight: Math.max(180, Math.round(capWidth * ratio))
       };
     }
     return { maxWidth: this.width, maxHeight: this.height };

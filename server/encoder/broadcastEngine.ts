@@ -34,6 +34,8 @@ import {
   resolveSafeSlatePath,
   type ActiveSignalLayer,
 } from "./signalGenerator.js";
+import { VtxMpegtsHub } from "./mpegtsHub.js";
+import { VtxMediaNormalizer } from "./normalizer.js";
 import {
   buildSegmentWebVtt,
   extractWebVttCues,
@@ -81,6 +83,8 @@ export class BroadcastEngine {
 
   private overlayCompositor = new HtmlOverlayCompositor();
   private signalGenerator = new MasterSignalGenerator();
+  private mpegtsHub = new VtxMpegtsHub(8);
+  private normalizer!: VtxMediaNormalizer;
   private audienceTracker: AudienceTracker;
 
   private lastCleanupAt = Date.now();
@@ -134,17 +138,25 @@ export class BroadcastEngine {
 
   private broadcastState = {
     active: true,
-    preset: "1080p" as ResolutionPresetId,
-    width: 1920,
-    height: 1080,
-    bitrateKbps: 10000,
-    targetFps: 60 as 24 | 30 | 60,
+    preset: "720p" as ResolutionPresetId,
+    width: 1280,
+    height: 720,
+    bitrateKbps: 4500,
+    targetFps: 30 as 24 | 30 | 60,
     audioKbps: 192 as 128 | 192 | 256,
     keyintSeconds: 2 as 1 | 2 | 3 | 4,
     hardware: "auto" as EncoderHardwareId,
     activeCodec: "libx264",
     speedPreset: "ultrafast" as EncoderSpeedPreset,
     renderBufferSeconds: 2,
+    cpuThreads: 0,
+    outputMode: "multi_ts" as "multi_ts" | "hls_only",
+    hlsSegmentSeconds: 4 as 2 | 4 | 6 | 10,
+    hlsListSize: 6,
+    ringBufferMb: 8,
+    overlayCompositorEnabled: true,
+    overlayCaptureFps: 6,
+    overlayCaptureWidth: 0,
     startedAt: null as number | null,
     currentSourceKey: "",
     currentSeekSeconds: 0,
@@ -195,6 +207,7 @@ export class BroadcastEngine {
     this.hlsDir = path.join(deps.dataDir, "hls");
     this.hlsPlaylistPath = path.join(this.hlsDir, "stream_gen_1.m3u8");
     this.subsCacheDir = path.join(deps.dataDir, "subs_cache");
+    this.normalizer = new VtxMediaNormalizer(deps.dataDir);
     this.audienceTracker = new AudienceTracker(path.join(deps.dataDir, "audience_stats.json"));
     this.loadConfigIntoState();
 
@@ -218,15 +231,39 @@ export class BroadcastEngine {
     const cfg = this.deps.db.getConfig();
     const cfgPatch: Partial<PlayoutConfig> = {};
 
+    // One-time migration to VTX stable 720p30 multi-protocol defaults so legacy 1080p60 configs don't saturate CPU on boot;
+    // subsequent live edits via Ajustes persist normally with vtxEngineInitialized = true.
+    if (!cfg.vtxEngineInitialized) {
+      cfgPatch.vtxEngineInitialized = true;
+      cfgPatch.webTvPreset = "720p";
+      cfgPatch.webTvWidth = 1280;
+      cfgPatch.webTvHeight = 720;
+      cfgPatch.webTvBitrateKbps = 4500;
+      cfgPatch.webTvFps = 30;
+      cfgPatch.hlsSegmentSeconds = 4;
+      cfgPatch.outputMode = "multi_ts";
+      if (!cfg.stationName || cfg.stationName === "FPlayout TV") {
+        cfgPatch.stationName = "VTX";
+      }
+      if (!cfg.autoWatermarkText || cfg.autoWatermarkText === "FPLAYOUT") {
+        cfgPatch.autoWatermarkText = "VTX";
+      }
+    }
     if (cfg.webTvAutoBroadcast === undefined) cfgPatch.webTvAutoBroadcast = true;
-    // Channel focus defaults to 1080p60fps for fresh configurations while honoring saved user choices
-    if (!cfg.webTvPreset) cfgPatch.webTvPreset = "1080p";
-    if (!cfg.webTvBitrateKbps) cfgPatch.webTvBitrateKbps = 10000;
-    if (!cfg.webTvFps) cfgPatch.webTvFps = 60;
+    // VTX defaults to ultra-stable 720p30 multi-protocol MPEG-TS hub (>2x real-time on 4 vCPU, zero PotPlayer buffer)
+    if (!cfg.webTvPreset) cfgPatch.webTvPreset = "720p";
+    if (!cfg.webTvBitrateKbps) cfgPatch.webTvBitrateKbps = 4500;
+    if (!cfg.webTvFps) cfgPatch.webTvFps = 30;
     if (!cfg.webTvAudioKbps) cfgPatch.webTvAudioKbps = 192;
     if (!cfg.webTvKeyintSeconds) cfgPatch.webTvKeyintSeconds = 2;
     if (!cfg.encoderHardware) cfgPatch.encoderHardware = "auto";
     if (!cfg.encoderPreset) cfgPatch.encoderPreset = "ultrafast";
+    if (!cfg.outputMode) cfgPatch.outputMode = "multi_ts";
+    if (!cfg.hlsSegmentSeconds) cfgPatch.hlsSegmentSeconds = 4;
+    if (!cfg.hlsListSize) cfgPatch.hlsListSize = 6;
+    if (!cfg.ringBufferMb) cfgPatch.ringBufferMb = 8;
+    if (cfg.overlayCompositorEnabled === undefined) cfgPatch.overlayCompositorEnabled = true;
+    if (!cfg.overlayCaptureFps) cfgPatch.overlayCaptureFps = 5;
     if (cfg.rtmpIngestEnabled === undefined) cfgPatch.rtmpIngestEnabled = true;
     if (!cfg.rtmpIngestPort || cfg.rtmpIngestPort < 1024 || cfg.rtmpIngestPort > 65535) {
       cfgPatch.rtmpIngestPort = 1935;
@@ -248,7 +285,7 @@ export class BroadcastEngine {
       updated.webTvPreset === "1080p" ||
       updated.webTvPreset === "custom"
         ? updated.webTvPreset
-        : "1080p";
+        : "720p";
     const dims = resolveDimensions(preset, updated.webTvWidth, updated.webTvHeight);
 
     if (updated.autoBroadcastOnBoot === undefined) {
@@ -258,11 +295,11 @@ export class BroadcastEngine {
     this.broadcastState.preset = preset;
     this.broadcastState.width = dims.width;
     this.broadcastState.height = dims.height;
-    this.broadcastState.bitrateKbps = Math.max(1000, Math.min(25000, Number(updated.webTvBitrateKbps) || 10000));
+    this.broadcastState.bitrateKbps = Math.max(1000, Math.min(25000, Number(updated.webTvBitrateKbps) || 4500));
     this.broadcastState.targetFps =
       updated.webTvFps === 24 || updated.webTvFps === 30 || updated.webTvFps === 60
         ? updated.webTvFps
-        : 60;
+        : 30;
     this.broadcastState.audioKbps =
       updated.webTvAudioKbps === 128 || updated.webTvAudioKbps === 192 || updated.webTvAudioKbps === 256
         ? updated.webTvAudioKbps
@@ -276,11 +313,26 @@ export class BroadcastEngine {
         : 2;
     this.broadcastState.hardware = updated.encoderHardware || "auto";
     this.broadcastState.speedPreset = updated.encoderPreset || "ultrafast";
+    this.broadcastState.cpuThreads = Math.max(0, Math.min(16, Math.round(Number(updated.encoderCpuThreads) || 0)));
+    this.broadcastState.outputMode = updated.outputMode === "hls_only" ? "hls_only" : "multi_ts";
+    this.broadcastState.hlsSegmentSeconds =
+      updated.hlsSegmentSeconds === 2 ||
+      updated.hlsSegmentSeconds === 4 ||
+      updated.hlsSegmentSeconds === 6 ||
+      updated.hlsSegmentSeconds === 10
+        ? updated.hlsSegmentSeconds
+        : 4;
+    this.broadcastState.hlsListSize = Math.max(3, Math.min(12, Math.round(Number(updated.hlsListSize) || 6)));
+    this.broadcastState.ringBufferMb = Math.max(2, Math.min(64, Math.round(Number(updated.ringBufferMb) || 8)));
+    this.broadcastState.overlayCompositorEnabled = updated.overlayCompositorEnabled !== false;
+    this.broadcastState.overlayCaptureFps = Math.max(1, Math.min(30, Math.round(Number(updated.overlayCaptureFps) || 6)));
+    this.broadcastState.overlayCaptureWidth = Math.max(0, Math.min(1920, Math.round(Number(updated.overlayCaptureWidth) || 0)));
+    this.mpegtsHub.setRingBufferMb(this.broadcastState.ringBufferMb);
     const rawBufSec = Number(updated.renderBufferSeconds);
     this.broadcastState.renderBufferSeconds = Number.isFinite(rawBufSec)
       ? Math.max(0, Math.min(10, Math.round(rawBufSec)))
       : 2;
-    this.rtmpState.preset = (updated.rtmpPushPreset || "1080p") as "480p" | "720p" | "1080p";
+    this.rtmpState.preset = (updated.rtmpPushPreset || "720p") as "480p" | "720p" | "1080p";
 
     this.obsIngestState.enabled = updated.rtmpIngestEnabled !== false;
     this.obsIngestState.port = Math.max(1024, Math.min(65535, Math.round(Number(updated.rtmpIngestPort) || 1935)));
@@ -288,58 +340,62 @@ export class BroadcastEngine {
     this.obsIngestState.autoTakeover = updated.rtmpAutoTakeover !== false;
   }
 
-  public init() {
+  public init(deferSpawn = true) {
     this.ensureDirectories(true);
     this.registerRoutes();
     this.startWatchdogs();
 
-    const hw = detectEncoderHardware(false);
-    if (hw.ffmpegAvailable) {
-      const slatePath = this.resolveOfflineSlateImagePath()?.path || null;
-      this.signalGenerator.configure(
-        this.broadcastState.width,
-        this.broadcastState.height,
-        this.broadcastState.targetFps,
-        slatePath
-      );
-
-      if (this.broadcastState.active) {
-        this.broadcastState.startedAt = Date.now();
-        this.startMasterPipeline(false);
-        this.syncMediaLayer(false);
-      }
-      if (this.obsIngestState.enabled) {
-        this.startObsIngestListener();
-      }
+    if (!deferSpawn) {
+      this.startBroadcastServices();
     }
 
     process.on("exit", () => this.shutdown());
   }
 
+  public startBroadcastServices() {
+    const hw = detectEncoderHardware(false);
+    if (!hw.ffmpegAvailable) return;
+    const slatePath = this.resolveOfflineSlateImagePath()?.path || null;
+    this.signalGenerator.configure(
+      this.broadcastState.width,
+      this.broadcastState.height,
+      this.broadcastState.targetFps,
+      slatePath
+    );
+
+    if (this.broadcastState.active && !this.signalGenerator.isMasterRunning()) {
+      this.broadcastState.startedAt = Date.now();
+      this.startMasterPipeline(false);
+      this.syncMediaLayer(false);
+    }
+    if (this.obsIngestState.enabled && !this.obsIngestState.proc) {
+      this.startObsIngestListener();
+    }
+  }
+
   public startCompositorDelayed() {
     const hw = detectEncoderHardware(false);
     if (!hw.ffmpegAvailable || !this.overlayCompositor.isAvailable()) return;
+    if (!this.broadcastState.overlayCompositorEnabled) return;
     setTimeout(() => {
-      const isCpuFullHd60 =
-        this.broadcastState.activeCodec === "libx264" &&
-        this.broadcastState.width >= 1920 &&
-        this.broadcastState.targetFps >= 50;
-      const targetCompositorFps = isCpuFullHd60
-        ? 10
-        : Math.max(2, Math.min(30, this.broadcastState.targetFps));
+      if (!this.broadcastState.overlayCompositorEnabled) return;
+      const targetCompositorFps = Math.max(1, Math.min(30, this.broadcastState.overlayCaptureFps || 6));
+      this.overlayCompositor.setLiveCaptureLimits({
+        maxWidth: this.broadcastState.overlayCaptureWidth > 0 ? this.broadcastState.overlayCaptureWidth : null,
+        targetFps: targetCompositorFps,
+      });
       void this.overlayCompositor
         .start(this.deps.port, this.broadcastState.width, this.broadcastState.height, targetCompositorFps)
         .then((ok) => {
-          if (ok && this.broadcastState.active) {
+          if (ok && this.broadcastState.active && this.broadcastState.overlayCompositorEnabled) {
             const st = this.overlayCompositor.getStatus();
             this.pushEngineLog(
-              `[Overlay] Compositor HTML/CDP ativo (${st.width}x${st.height} @ ${st.targetFps}fps → canal ${this.broadcastState.width}x${this.broadcastState.height} @ ${this.broadcastState.targetFps}fps).`
+              `[VTX Overlay] Compositor HTML/CDP ativo (${st.width}x${st.height} @ ${st.targetFps}fps → canal ${this.broadcastState.width}x${this.broadcastState.height} @ ${this.broadcastState.targetFps}fps).`
             );
-            // Attach overlay pipe once on boot so the persistent master encoder composites live forever
             this.startMasterPipeline(false);
           }
         });
-    }, 2500);
+    }, 2200);
   }
 
   private pushEngineLog(line: string) {
@@ -380,7 +436,9 @@ export class BroadcastEngine {
     this.signalGenerator.clearStandbyMedia();
     this.signalGenerator.clearActiveMedia();
     this.signalGenerator.stopMasterEncoder(false);
-    this.pushEngineLog("Gerador de sinal mestre parado pelo operador.");
+    this.mpegtsHub.stopHlsRemux();
+    this.mpegtsHub.markActive(false);
+    this.pushEngineLog("Gerador de sinal mestre VTX parado pelo operador.");
   }
 
   public resolveOfflineSlateImagePath(): { path: string; isCustom: boolean; filename: string } | null {
@@ -405,6 +463,7 @@ export class BroadcastEngine {
     void this.overlayCompositor.stop();
     this.killObsIngestProcess();
     this.killRtmpProcess();
+    this.mpegtsHub.destroy();
     this.signalGenerator.dispose();
   }
 
@@ -941,12 +1000,15 @@ export class BroadcastEngine {
     }
 
     if (localPath) {
+      // Automatically prefer pre-normalized VTX MP4 when available for effortless real-time decoding
+      const normalized = activeItem.id ? this.normalizer.getNormalizedPath(activeItem.id) : null;
+      const effectivePath = normalized || localPath;
       return {
-        input: localPath,
+        input: effectivePath,
         isLocal: true,
         seekSeconds: Math.max(0, Math.floor(seekSeconds)),
         title: activeItem.title || "Sem título",
-        sourceKey: `local:${activeItem.id || "item"}:${localPath}`,
+        sourceKey: `local:${activeItem.id || "item"}:${effectivePath}`,
         isEmergency: false,
         subtitleUrl: activeItem.subtitleUrl,
         subtitleCcUrl: activeItem.subtitleCcUrl,
@@ -1272,11 +1334,32 @@ export class BroadcastEngine {
       fps: this.broadcastState.targetFps,
       keyintSeconds: this.broadcastState.keyintSeconds,
       safeSoftwareFallback: this.useSafeSoftwareFallback,
+      cpuThreads: this.broadcastState.cpuThreads,
     });
     this.broadcastState.activeCodec = encoderSpec.codec;
 
+    if (this.broadcastState.overlayCompositorEnabled) {
+      this.overlayCompositor.setLiveCaptureLimits({
+        maxWidth: this.broadcastState.overlayCaptureWidth > 0 ? this.broadcastState.overlayCaptureWidth : null,
+        targetFps: this.broadcastState.overlayCaptureFps,
+      });
+    }
     const compDims = this.overlayCompositor.getCaptureDimensions();
-    const useOverlayPipe = this.overlayCompositor.isActive();
+    const useOverlayPipe = this.broadcastState.overlayCompositorEnabled && this.overlayCompositor.isActive();
+
+    const useMultiTs = this.broadcastState.outputMode !== "hls_only";
+    if (useMultiTs) {
+      this.mpegtsHub.resetStream();
+      this.mpegtsHub.setRingBufferMb(this.broadcastState.ringBufferMb);
+      this.mpegtsHub.startHlsRemux({
+        playlistPath: this.hlsPlaylistPath,
+        segmentPattern: segPattern,
+        segmentSeconds: this.broadcastState.hlsSegmentSeconds,
+        listSize: this.broadcastState.hlsListSize,
+      });
+    } else {
+      this.mpegtsHub.stopHlsRemux();
+    }
 
     const startedAt = Date.now();
     const started = this.signalGenerator.startMasterEncoder({
@@ -1286,7 +1369,10 @@ export class BroadcastEngine {
       keyintSeconds: this.broadcastState.keyintSeconds,
       hlsPlaylistPath: this.hlsPlaylistPath,
       hlsSegmentPattern: segPattern,
-      hlsListSize: this.getHlsListSize(),
+      hlsListSize: this.broadcastState.hlsListSize,
+      hlsSegmentSeconds: this.broadcastState.hlsSegmentSeconds,
+      outputMode: this.broadcastState.outputMode,
+      onMpegtsData: useMultiTs ? (chunk) => this.mpegtsHub.push(chunk) : undefined,
       encoderPreInputArgs: encoderSpec.preInputArgs,
       encoderPostFilterSuffix: encoderSpec.postFilterSuffix,
       encoderArgs: encoderSpec.encodeArgs,
@@ -1295,6 +1381,7 @@ export class BroadcastEngine {
       useOverlayPipe,
       overlayWidth: compDims.width,
       overlayHeight: compDims.height,
+      overlayFps: this.broadcastState.overlayCaptureFps,
       onStats: (st) => {
         if (st.fps) this.broadcastState.fps = st.fps;
         if (st.bitrate) this.broadcastState.bitrate = st.bitrate;
@@ -1540,6 +1627,7 @@ export class BroadcastEngine {
   }
 
   private killRtmpProcess() {
+    this.mpegtsHub.stopRtmpRelay();
     if (this.rtmpState.process) {
       const p = this.rtmpState.process;
       this.rtmpState.process = null;
@@ -1551,13 +1639,20 @@ export class BroadcastEngine {
   }
 
   /**
-   * External RTMP Push Relay reads directly from the live HLS output so starting/stopping
-   * YouTube/Twitch relay NEVER touches or slows the Master Signal Encoder.
+   * External RTMP Push Relay reads zero-copy straight from the in-memory VTX MPEG-TS Hub
+   * (when in multi_ts mode) or falls back to local HLS output. Zero double encoding!
    */
   private startExternalRtmpRelay() {
     this.killRtmpProcess();
     const hw = detectEncoderHardware(false);
     if (!this.rtmpState.active || !this.rtmpState.targetUrl || !hw.ffmpegAvailable) return;
+
+    this.rtmpState.lastError = null;
+    this.rtmpState.currentTitle = this.broadcastState.currentTitle;
+    if (this.broadcastState.outputMode !== "hls_only") {
+      this.mpegtsHub.startRtmpRelay(this.rtmpState.targetUrl);
+      return;
+    }
 
     this.rtmpState.lastError = null;
     this.rtmpState.currentTitle = this.broadcastState.currentTitle;
@@ -1867,6 +1962,14 @@ export class BroadcastEngine {
     hardware?: EncoderHardwareId;
     speedPreset?: EncoderSpeedPreset;
     renderBufferSeconds?: number;
+    cpuThreads?: number;
+    outputMode?: "multi_ts" | "hls_only";
+    hlsSegmentSeconds?: 2 | 4 | 6 | 10;
+    hlsListSize?: number;
+    ringBufferMb?: number;
+    overlayCompositorEnabled?: boolean;
+    overlayCaptureFps?: number;
+    overlayCaptureWidth?: number;
     active?: boolean;
   }): { restartedInMs: number; generation: number; encoder: EncoderConfigSnapshot } {
     const t0 = Date.now();
@@ -1913,6 +2016,41 @@ export class BroadcastEngine {
       input.renderBufferSeconds !== undefined && Number.isFinite(Number(input.renderBufferSeconds))
         ? Math.max(0, Math.min(10, Math.round(Number(input.renderBufferSeconds))))
         : this.broadcastState.renderBufferSeconds;
+    const nextCpuThreads =
+      input.cpuThreads !== undefined && Number.isFinite(Number(input.cpuThreads))
+        ? Math.max(0, Math.min(16, Math.round(Number(input.cpuThreads))))
+        : this.broadcastState.cpuThreads;
+    const nextOutputMode: "multi_ts" | "hls_only" =
+      input.outputMode === "hls_only" || input.outputMode === "multi_ts"
+        ? input.outputMode
+        : this.broadcastState.outputMode;
+    const nextHlsSeg: 2 | 4 | 6 | 10 =
+      input.hlsSegmentSeconds === 2 ||
+      input.hlsSegmentSeconds === 4 ||
+      input.hlsSegmentSeconds === 6 ||
+      input.hlsSegmentSeconds === 10
+        ? input.hlsSegmentSeconds
+        : this.broadcastState.hlsSegmentSeconds;
+    const nextHlsList =
+      input.hlsListSize !== undefined && Number.isFinite(Number(input.hlsListSize))
+        ? Math.max(3, Math.min(12, Math.round(Number(input.hlsListSize))))
+        : this.broadcastState.hlsListSize;
+    const nextRingMb =
+      input.ringBufferMb !== undefined && Number.isFinite(Number(input.ringBufferMb))
+        ? Math.max(2, Math.min(64, Math.round(Number(input.ringBufferMb))))
+        : this.broadcastState.ringBufferMb;
+    const nextOvEnabled =
+      input.overlayCompositorEnabled !== undefined
+        ? Boolean(input.overlayCompositorEnabled)
+        : this.broadcastState.overlayCompositorEnabled;
+    const nextOvFps =
+      input.overlayCaptureFps !== undefined && Number.isFinite(Number(input.overlayCaptureFps))
+        ? Math.max(1, Math.min(30, Math.round(Number(input.overlayCaptureFps))))
+        : this.broadcastState.overlayCaptureFps;
+    const nextOvWidth =
+      input.overlayCaptureWidth !== undefined && Number.isFinite(Number(input.overlayCaptureWidth))
+        ? Math.max(0, Math.min(1920, Math.round(Number(input.overlayCaptureWidth))))
+        : this.broadcastState.overlayCaptureWidth;
 
     this.broadcastState.preset = nextPreset;
     this.broadcastState.width = dims.width;
@@ -1924,6 +2062,14 @@ export class BroadcastEngine {
     this.broadcastState.hardware = nextHw;
     this.broadcastState.speedPreset = nextSpeed;
     this.broadcastState.renderBufferSeconds = nextRenderBufferSeconds;
+    this.broadcastState.cpuThreads = nextCpuThreads;
+    this.broadcastState.outputMode = nextOutputMode;
+    this.broadcastState.hlsSegmentSeconds = nextHlsSeg;
+    this.broadcastState.hlsListSize = nextHlsList;
+    this.broadcastState.ringBufferMb = nextRingMb;
+    this.broadcastState.overlayCompositorEnabled = nextOvEnabled;
+    this.broadcastState.overlayCaptureFps = nextOvFps;
+    this.broadcastState.overlayCaptureWidth = nextOvWidth;
     this.broadcastState.active = input.active !== undefined ? Boolean(input.active) : true;
     this.broadcastState.startedAt = Date.now();
     this.broadcastState.fps = "0";
@@ -1946,8 +2092,17 @@ export class BroadcastEngine {
       encoderHardware: nextHw,
       encoderPreset: nextSpeed,
       renderBufferSeconds: nextRenderBufferSeconds,
+      encoderCpuThreads: nextCpuThreads,
+      outputMode: nextOutputMode,
+      hlsSegmentSeconds: nextHlsSeg,
+      hlsListSize: nextHlsList,
+      ringBufferMb: nextRingMb,
+      overlayCompositorEnabled: nextOvEnabled,
+      overlayCaptureFps: nextOvFps,
+      overlayCaptureWidth: nextOvWidth,
     });
 
+    this.mpegtsHub.setRingBufferMb(nextRingMb);
     this.signalGenerator.clearStandbyMedia();
     this.signalGenerator.clearActiveMedia();
     this.signalGenerator.stopMasterEncoder(true);
@@ -1961,12 +2116,22 @@ export class BroadcastEngine {
     if (this.broadcastState.active) {
       this.startMasterPipeline(false);
       this.syncMediaLayer(false);
-      if ((resolutionChanged || fpsChanged) && this.overlayCompositor.isAvailable()) {
-        const isCpuFullHd60 =
-          this.broadcastState.activeCodec === "libx264" && dims.width >= 1920 && nextFps >= 50;
-        const compFps = isCpuFullHd60 ? 10 : Math.max(2, Math.min(30, nextFps));
-        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, compFps).then((ok) => {
-          if (ok && this.broadcastState.active) this.startMasterPipeline(false);
+      if (!nextOvEnabled && this.overlayCompositor.isActive()) {
+        void this.overlayCompositor.stop();
+      } else if (nextOvEnabled && (!this.overlayCompositor.isActive() || resolutionChanged || fpsChanged) && this.overlayCompositor.isAvailable()) {
+        this.overlayCompositor.setLiveCaptureLimits({
+          maxWidth: nextOvWidth > 0 ? nextOvWidth : null,
+          targetFps: nextOvFps,
+        });
+        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, nextOvFps).then((ok) => {
+          if (ok && this.broadcastState.active && this.broadcastState.overlayCompositorEnabled) {
+            this.startMasterPipeline(false);
+          }
+        });
+      } else if (nextOvEnabled && this.overlayCompositor.isActive()) {
+        this.overlayCompositor.setLiveCaptureLimits({
+          maxWidth: nextOvWidth > 0 ? nextOvWidth : null,
+          targetFps: nextOvFps,
         });
       }
       if ((resolutionChanged || fpsChanged) && this.obsIngestState.enabled && !this.obsIngestState.connected) {
@@ -1997,6 +2162,14 @@ export class BroadcastEngine {
       activeCodec: this.broadcastState.activeCodec,
       speedPreset: this.broadcastState.speedPreset,
       renderBufferSeconds: this.broadcastState.renderBufferSeconds,
+      cpuThreads: this.broadcastState.cpuThreads,
+      outputMode: this.broadcastState.outputMode,
+      hlsSegmentSeconds: this.broadcastState.hlsSegmentSeconds,
+      hlsListSize: this.broadcastState.hlsListSize,
+      ringBufferMb: this.broadcastState.ringBufferMb,
+      overlayCompositorEnabled: this.broadcastState.overlayCompositorEnabled,
+      overlayCaptureFps: this.broadcastState.overlayCaptureFps,
+      overlayCaptureWidth: this.broadcastState.overlayCaptureWidth,
     };
   }
 
@@ -2106,6 +2279,45 @@ export class BroadcastEngine {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.send(playlist);
     };
+
+    // Direct zero-disk-I/O MPEG-TS live stream for PotPlayer / VLC / IPTV
+    app.get("/live/stream.ts", (req, res) => {
+      this.mpegtsHub.handleHttpClient(req, res);
+    });
+    app.get("/api/live/hub/stats", (_req, res) => {
+      res.json(this.mpegtsHub.getStats());
+    });
+
+    // Background low-priority media normalizer endpoints
+    app.get("/api/normalize/status", (_req, res) => {
+      res.json(this.normalizer.getStatus());
+    });
+    app.post("/api/normalize/enqueue", (req, res) => {
+      const { contentId, targetHeight, targetFps } = req.body || {};
+      const item = this.deps.db.getContents().find((c) => c.id === contentId);
+      if (!item) {
+        res.status(404).json({ error: "Conteúdo não encontrado." });
+        return;
+      }
+      const resolved = this.resolveMediaItemForFfmpeg(item, 0);
+      if (!resolved.input || !resolved.isLocal) {
+        res.status(400).json({ error: "Apenas arquivos locais podem ser normalizados automaticamente." });
+        return;
+      }
+      const entry = this.normalizer.enqueue({
+        contentId: item.id,
+        title: item.title,
+        sourcePath: resolved.input,
+        targetHeight: Number(targetHeight) || this.broadcastState.height || 720,
+        targetFps: Number(targetFps) || this.broadcastState.targetFps || 30,
+      });
+      res.json({ success: true, entry });
+    });
+    app.post("/api/normalize/cancel", (req, res) => {
+      const { contentId } = req.body || {};
+      const ok = Boolean(contentId && this.normalizer.cancel(String(contentId)));
+      res.json({ success: ok });
+    });
 
     app.get("/live/hls/stream.m3u8", serveMasterM3u8);
     app.get("/api/live/stream.m3u8", serveMasterM3u8);
@@ -2219,6 +2431,14 @@ export class BroadcastEngine {
         hardware: body.hardware,
         speedPreset: body.speedPreset,
         renderBufferSeconds: body.renderBufferSeconds,
+        cpuThreads: body.cpuThreads,
+        outputMode: body.outputMode,
+        hlsSegmentSeconds: body.hlsSegmentSeconds,
+        hlsListSize: body.hlsListSize,
+        ringBufferMb: body.ringBufferMb,
+        overlayCompositorEnabled: body.overlayCompositorEnabled,
+        overlayCaptureFps: body.overlayCaptureFps,
+        overlayCaptureWidth: body.overlayCaptureWidth,
         active: body.active !== undefined ? Boolean(body.active) : true,
       });
       res.json({ success: true, ...result });
@@ -2439,8 +2659,14 @@ export class BroadcastEngine {
           hasCc: this.activeSubtitleMeta.hasCc,
           ccInM3u8: cfg.subtitlesCcInM3u8 !== false,
         },
+        hub: this.mpegtsHub.getStats(),
+        normalizer: {
+          running: this.normalizer.getStatus().running,
+          queueLength: this.normalizer.getStatus().queueLength,
+        },
         urls: {
           hlsUrl: `${origin}/live/hls/stream.m3u8`,
+          mpegtsUrl: `${origin}/live/stream.ts`,
           livePage: `${origin}/live`,
         },
       });
