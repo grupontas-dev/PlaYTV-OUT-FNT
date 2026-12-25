@@ -97,9 +97,13 @@ export class RawFrameQueue {
     let offset = 0;
 
     while (offset + this.frameBytes <= combined.length) {
-      // Allocate an exact standalone frame copy so combined buffer can be GC'd immediately
-      const frame = Buffer.allocUnsafe(this.frameBytes);
-      combined.copy(frame, 0, offset, offset + this.frameBytes);
+      let frame: Buffer;
+      if (this.videoRemainder.length === 0 && offset === 0 && chunk.length === this.frameBytes) {
+        frame = chunk;
+      } else {
+        frame = Buffer.allocUnsafe(this.frameBytes);
+        combined.copy(frame, 0, offset, offset + this.frameBytes);
+      }
       offset += this.frameBytes;
 
       if (this.videoFrames.length >= this.maxFrames) {
@@ -388,9 +392,6 @@ export interface MasterEncoderStartOptions {
   hlsSegmentSeconds?: number;
   outputMode?: "multi_ts" | "hls_only";
   onMpegtsData?: (chunk: Buffer) => void;
-  encoderPreInputArgs: string[];
-  encoderPostFilterSuffix: string;
-  encoderArgs: string[];
   codecName: string;
   bitrateKbps?: number;
   hardware?: EncoderHardwareId;
@@ -462,7 +463,7 @@ export class MasterSignalGenerator {
   private obsConnected = false;
 
   private overlayFrameProvider: (() => Buffer) | null = null;
-  private overlayEveryNTicks = 4;
+  private overlayEveryNTicks = 1;
   private overlayTickCounter = 0;
   private overlayInputWidth = 1920;
   private overlayInputHeight = 1080;
@@ -560,13 +561,10 @@ export class MasterSignalGenerator {
 
     this.masterUsesOverlay = canOverlay;
 
-    const isCpuFullHd60 = opts.width >= 1920 && opts.fps >= 50;
     const requestedOvFps =
       opts.overlayFps && opts.overlayFps >= 1
         ? Math.min(30, Math.round(opts.overlayFps))
-        : isCpuFullHd60
-          ? 4
-          : Math.min(6, opts.fps);
+        : Math.min(30, opts.fps);
     const targetOverlayFps = Math.max(1, Math.min(opts.fps, requestedOvFps));
     this.overlayEveryNTicks = Math.max(1, Math.round(opts.fps / targetOverlayFps));
     this.overlayTickCounter = 0;
@@ -765,7 +763,7 @@ export class MasterSignalGenerator {
       const now = performance.now();
       const maxVideoBackpressure = this.frameBytes * 6; // absorbs micro-jitter without inflating latency
       const maxAudioBackpressure = 256 * 1024;
-      const maxOverlayBackpressure = 2 * 1024 * 1024;
+      const maxOverlayBackpressure = 6 * 1024 * 1024;
 
       const videoBlocked = this.masterVideoIn.writableLength > maxVideoBackpressure;
       const audioBlocked = Boolean(
@@ -777,8 +775,8 @@ export class MasterSignalGenerator {
           this.masterOverlayIn.writableLength > maxOverlayBackpressure
       );
 
-      if (videoBlocked || audioBlocked || overlayBlocked) {
-        // Skip video, audio, and overlay together so A/V/overlay lockstep stays exact even on CPU-bound hosts
+      // Never drop main video/audio because of overlay backpressure — skip only that overlay frame!
+      if (videoBlocked || audioBlocked) {
         this.droppedTicks += 1;
         this.nextTickAt = now + intervalMs;
       } else {
@@ -831,7 +829,8 @@ export class MasterSignalGenerator {
             this.masterOverlayIn &&
             !this.masterOverlayIn.destroyed &&
             this.masterOverlayIn.writable &&
-            this.overlayTickCounter % this.overlayEveryNTicks === 0
+            !overlayBlocked &&
+            (this.overlayEveryNTicks === 1 || this.overlayTickCounter % this.overlayEveryNTicks === 0)
           ) {
             this.masterOverlayIn.write(this.getSafeOverlayFrame());
           }

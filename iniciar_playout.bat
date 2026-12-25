@@ -1,36 +1,48 @@
 @echo off
 chcp 65001 >nul
-title FPlayout MCR - Servidor de Playout ^& Transmissao
+title VTX Playout - Servidor de Playout ^& Transmissão GStreamer
 color 0A
 
 set "AUTOSTART_MODE=0"
 if /i "%~1"=="--autostart" set "AUTOSTART_MODE=1"
 
-:: 1. Verificação de Privilégios de Administrador (ignora prompt UAC se já estiver em autostart como SYSTEM)
+:: 1. Verificação de Privilégios de Administrador
 if "%AUTOSTART_MODE%"=="0" (
     net session >nul 2>&1
     if %errorLevel% neq 0 (
-        echo [!] Solicitando permissões de Administrador para abrir porta no firewall...
+        echo [!] Solicitando permissões de Administrador para abrir portas no firewall...
         powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
         exit /b
     )
 )
 
-:: 2. Abrir porta no Firewall
-echo [-] Configurando Firewall do Windows para permitir conexoes na porta 3000...
-netsh advfirewall firewall add rule name="FPlayout" dir=in action=allow protocol=TCP localport=3000 >nul 2>&1
+:: 2. Abrir portas no Firewall
+echo [-] Configurando Firewall do Windows para conexões nas portas 3000, 1935 e 8890...
+netsh advfirewall firewall add rule name="VTX Playout (3000)" dir=in action=allow protocol=TCP localport=3000 >nul 2>&1
+netsh advfirewall firewall add rule name="VTX MediaMTX (1935)" dir=in action=allow protocol=TCP localport=1935 >nul 2>&1
+netsh advfirewall firewall add rule name="VTX SRT (8890)" dir=in action=allow protocol=UDP localport=8890 >nul 2>&1
 
 cd /d "%~dp0"
 
-:: Garante que caminhos comuns de instalacao estejam presentes no PATH desta sessao
-set "PATH=%PATH%;C:\Program Files\nodejs;C:\ffmpeg\bin;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;C:\Program Files\Python311;C:\Program Files\Python311\Scripts;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts"
+:: Garante caminhos do GStreamer, FFmpeg, MediaMTX, Node e Python no PATH
+set "PATH=%PATH%;C:\Program Files\nodejs;C:\gstreamer\1.0\msvc_x86_64\bin;C:\ffmpeg\bin;%~dp0bin;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts"
 set "NODE_ENV=production"
+set "MEDIAMTX_RTMP_URL=rtmp://127.0.0.1:1935/live"
+
+:: Inicia MediaMTX em segundo plano caso o executavel exista e nao esteja rodando
+if exist "%~dp0bin\mediamtx.exe" (
+    tasklist /FI "IMAGENAME eq mediamtx.exe" 2>nul | find /I /N "mediamtx.exe" >nul
+    if %errorLevel% neq 0 (
+        echo [-] Iniciando servidor RTMP MediaMTX (porta 1935)...
+        start "VTX MediaMTX" /min "%~dp0bin\mediamtx.exe"
+    )
+)
 
 :INICIAR
 if "%AUTOSTART_MODE%"=="0" cls
 echo ==============================================================================
-echo                      FPLAYOUT MCR - ESTUDIO DE TRANSMISSAO
-echo                      Sinal Linear, Automação e Integracao OBS
+echo                      VTX PLAYOUT - ESTUDIO DE TRANSMISSAO
+echo                GStreamer 1.0 + MediaMTX + FFmpeg + Timeline 24/7
 echo ==============================================================================
 echo.
 

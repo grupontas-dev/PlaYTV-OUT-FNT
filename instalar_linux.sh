@@ -25,24 +25,28 @@ fi
 cd "$APP_DIR"
 
 # 1. Detecção de gerenciador de pacotes e instalação de pacotes base
-echo "[1/5] Instalando pacotes do sistema (FFmpeg, Chromium, Python3, Fontes)..."
+echo "[1/5] Instalando pacotes do sistema (GStreamer 1.0, FFmpeg, Chromium, Python3, Fontes)..."
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y curl ca-certificates gnupg git ffmpeg python3 python3-pip fonts-dejavu-core fonts-liberation || true
+  apt-get install -y curl ca-certificates gnupg git ffmpeg python3 python3-pip fonts-dejavu-core fonts-liberation \
+    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+    gstreamer1.0-plugins-ugly gstreamer1.0-libav || true
   if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1; then
     apt-get install -y chromium || apt-get install -y chromium-browser || true
   fi
 elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y curl ca-certificates gnupg2 git ffmpeg python3 python3-pip chromium dejavu-sans-fonts liberation-fonts || true
+  dnf install -y curl ca-certificates gnupg2 git ffmpeg python3 python3-pip chromium dejavu-sans-fonts liberation-fonts \
+    gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugins-ugly-free gstreamer1-libav || true
 elif command -v yum >/dev/null 2>&1; then
-  yum install -y curl ca-certificates git ffmpeg python3 python3-pip chromium || true
+  yum install -y curl ca-certificates git ffmpeg python3 python3-pip chromium gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good || true
 elif command -v pacman >/dev/null 2>&1; then
-  pacman -Sy --noconfirm curl ca-certificates git ffmpeg python python-pip chromium ttf-dejavu ttf-liberation || true
+  pacman -Sy --noconfirm curl ca-certificates git ffmpeg python python-pip chromium ttf-dejavu ttf-liberation \
+    gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav || true
 else
-  echo "[!] Gerenciador de pacotes não reconhecido. Certifique-se de ter curl, ffmpeg, chromium e python3."
+  echo "[!] Gerenciador de pacotes não reconhecido. Certifique-se de ter gstreamer1.0, ffmpeg, chromium e python3."
 fi
-echo "  [OK] Pacotes base verificados."
+echo "  [OK] Pacotes base e GStreamer verificados."
 echo ""
 
 # 2. Instalação do Node.js 22 LTS

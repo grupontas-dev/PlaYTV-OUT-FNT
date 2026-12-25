@@ -301,26 +301,35 @@ export function buildGstreamerMasterPipelineArgs(
   if (opts.useOverlayPipe) {
     const ovW = Math.max(16, Math.round(opts.overlayWidth || safeW));
     const ovH = Math.max(16, Math.round(opts.overlayHeight || safeH));
-    args.push("videoconvert", "!", "comp.sink_0");
+    const frameLatencyNs = Math.round(1_000_000_000 / Math.max(1, safeFps));
+    const needsScale = ovW !== safeW || ovH !== safeH;
 
-    // Overlay alpha PNG pipe from Chromium compositor (fd=4)
+    // Feed raw I420 straight into compositor sink_0 (avoids extra full-frame videoconvert)
+    args.push("comp.sink_0");
+
+    // Overlay alpha PNG pipe from Chromium compositor (fd=4) — lockstep low-latency queue
     args.push(
       "fdsrc", "fd=4", "do-timestamp=true", "!",
       "pngparse", "!",
       "pngdec", "!",
-      "videoscale", "!",
-      `video/x-raw,width=${safeW},height=${safeH}`, "!",
-      "videoconvert", "!",
-      "queue", "max-size-buffers=4", "leaky=downstream", "!",
+      ...(needsScale
+        ? ["videoscale", "method=bilinear", "!", `video/x-raw,width=${safeW},height=${safeH}`, "!"]
+        : []),
+      "queue", "max-size-buffers=2", "leaky=downstream", "!",
       "comp.sink_1",
-      "compositor", "name=comp", "background=black", "sink_0::zorder=0", "sink_1::zorder=1",
-      "!", "videoconvert", "!"
+      "compositor",
+      "name=comp",
+      "background=black",
+      "ignore-inactive-pads=true",
+      `latency=${frameLatencyNs}`,
+      "sink_0::zorder=0",
+      "sink_1::zorder=1",
+      "!",
+      "videoconvert", "!",
+      "video/x-raw,format=I420", "!"
     );
-    // Keep ovW/ovH referenced cleanly for debug visibility
-    void ovW;
-    void ovH;
   } else {
-    args.push("videoconvert", "!");
+    args.push("video/x-raw,format=I420", "!");
   }
 
   // Video H.264 encoder stage

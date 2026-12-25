@@ -2230,29 +2230,45 @@ async function startServer() {
       return;
     }
     try {
-      const url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(query)}&language=pt-BR&page=1`;
+      const url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(query)}&language=pt-BR&page=1&include_adult=false`;
       const data = await fetchAndSafeParseJson(url, `TMDB Search ${query}`);
       const rawResults = Array.isArray(data?.results) ? data.results : [];
       const results = rawResults
         .filter((r: any) => (searchType === "multi" ? r.media_type === "movie" || r.media_type === "tv" : true))
-        .slice(0, 12)
+        .slice(0, 16)
         .map((r: any) => {
           const mediaType: "movie" | "tv" = searchType === "multi" ? (r.media_type === "tv" ? "tv" : "movie") : (searchType as "movie" | "tv");
+          const isTv = mediaType === "tv";
           const releaseDate = String(r.release_date || r.first_air_date || "");
+          const releaseYear = releaseDate ? releaseDate.slice(0, 4) : "";
+          const posterUrl = r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : "";
+          const backdropUrl = r.backdrop_path ? `https://image.tmdb.org/t/p/w1280${r.backdrop_path}` : "";
+          const voteAverage = typeof r.vote_average === "number" ? Number(r.vote_average.toFixed(1)) : 0;
+          const title = String(r.title || r.name || r.original_title || r.original_name || "").trim();
+          const overview = String(r.overview || "").trim();
           return {
             id: String(r.id),
             mediaType,
-            title: String(r.title || r.name || "").trim(),
-            overview: String(r.overview || "").trim(),
-            releaseYear: releaseDate ? releaseDate.slice(0, 4) : "",
-            posterUrl: r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : "",
-            backdropUrl: r.backdrop_path ? `https://image.tmdb.org/t/p/w1280${r.backdrop_path}` : "",
-            voteAverage: typeof r.vote_average === "number" ? Number(r.vote_average.toFixed(1)) : undefined,
+            isTv,
+            type: isTv ? "Série" : "Filme",
+            title,
+            overview,
+            releaseYear,
+            year: releaseYear,
+            released: releaseYear,
+            posterUrl,
+            poster_path: posterUrl,
+            poster: posterUrl,
+            backdropUrl,
+            backdrop_path: backdropUrl,
+            backdrop: backdropUrl,
+            voteAverage,
+            rating: voteAverage,
           };
         });
-      res.json({ configured: true, results });
+      res.json({ success: true, configured: true, results });
     } catch (err: any) {
-      res.status(502).json({ configured: true, error: err?.message || "Falha ao consultar TMDb.", results: [] });
+      res.status(502).json({ success: false, configured: true, error: err?.message || "Falha ao consultar TMDb.", results: [] });
     }
   });
 
@@ -7215,63 +7231,6 @@ Retorne sua resposta estritamente no seguinte formato JSON.
       folderPath: item.folderPath || "/Filmes",
       streamUrl: item.url
     });
-  });
-
-  // 3. Search TV Shows & Movies in TMDB
-  app.get("/api/tmdb/search", async (req, res) => {
-    const { query } = req.query;
-    if (!query) {
-      res.status(400).json({ error: "O termo de busca (query) é obrigatório." });
-      return;
-    }
-
-    const config = db.getConfig();
-    const apiKey = process.env.TMDB_API_KEY || config.tmdbApiKey;
-
-    if (!apiKey) {
-      res.status(400).json({ 
-        error: "A API Key do TMDB não está configurada. Configure em .env ou usando o painel de mídias." 
-      });
-      return;
-    }
-
-    try {
-      console.log(`[TMDB Search] Buscando: "${query}"...`);
-      // Use search/multi to bring both Movies and TV Shows
-      const tmdbUrl = `https://api.themoviedb.org/3/search/multi?api_key=${apiKey}&query=${encodeURIComponent(String(query))}&language=pt-BR&page=1&include_adult=false`;
-      
-      const data = await fetchAndSafeParseJson(tmdbUrl, "TMDB Search Route");
-      const results = (data.results || []).map((item: any) => {
-        const isMovie = item.media_type === "movie";
-        const title = item.title || item.name || item.original_title || item.original_name;
-        const releaseDate = item.release_date || item.first_air_date || "";
-        const year = releaseDate ? releaseDate.split("-")[0] : "";
-        const rating = item.vote_average ? Number(item.vote_average.toFixed(1)) : 0;
-
-        const finalPoster = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : "";
-        const finalBackdrop = item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : "";
-
-        return {
-          id: item.id,
-          title,
-          type: isMovie ? "Filme" : "Série",
-          isTv: !isMovie,
-          year: year,
-          overview: item.overview || "Sem sinopse disponível.",
-          poster_path: finalPoster,
-          poster: finalPoster,
-          backdrop_path: finalBackdrop,
-          backdrop: finalBackdrop,
-          released: year,
-          rating
-        };
-      });
-
-      res.json({ success: true, results });
-    } catch (err: any) {
-      console.error("[TMDB Search Error] Falha na busca:", err.message);
-      res.status(500).json({ error: `Erro na busca do TMDB: ${err.message}` });
-    }
   });
 
   // 3.5. Get TMDB External IDs & Details (e.g. IMDB ID, seasons list)

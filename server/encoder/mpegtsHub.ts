@@ -217,7 +217,8 @@ export class VtxMpegtsHub {
       return;
     }
 
-    const aligned = Buffer.from(combined.subarray(offset, offset + usableBytes));
+    const isAlreadyAligned = this.remainder.length === 0 && offset === 0 && usableBytes === combined.length;
+    const aligned = isAlreadyAligned ? combined : Buffer.from(combined.subarray(offset, offset + usableBytes));
     const remStart = offset + usableBytes;
     this.remainder = remStart < combined.length ? Buffer.from(combined.subarray(remStart)) : Buffer.alloc(0);
 
@@ -264,7 +265,10 @@ export class VtxMpegtsHub {
       if (aligned[i] !== 0x47) continue;
       const pid = ((aligned[i + 1] & 0x1f) << 8) | aligned[i + 2];
       if (pid === 0x0000) {
-        this.lastPatPacket = Buffer.from(aligned.subarray(i, i + TS_PACKET_SIZE));
+        const pkt = aligned.subarray(i, i + TS_PACKET_SIZE);
+        if (!this.lastPatPacket || !this.lastPatPacket.equals(pkt)) {
+          this.lastPatPacket = Buffer.from(pkt);
+        }
         const pusi = (aligned[i + 1] & 0x40) !== 0;
         const afc = (aligned[i + 3] >> 4) & 0x03;
         if (pusi && (afc === 1 || afc === 3)) {
@@ -282,7 +286,10 @@ export class VtxMpegtsHub {
           }
         }
       } else if (this.pmtPid !== null && pid === this.pmtPid) {
-        this.lastPmtPacket = Buffer.from(aligned.subarray(i, i + TS_PACKET_SIZE));
+        const pkt = aligned.subarray(i, i + TS_PACKET_SIZE);
+        if (!this.lastPmtPacket || !this.lastPmtPacket.equals(pkt)) {
+          this.lastPmtPacket = Buffer.from(pkt);
+        }
       }
     }
   }

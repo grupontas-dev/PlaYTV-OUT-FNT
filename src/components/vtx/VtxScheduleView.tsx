@@ -81,7 +81,7 @@ export default function VtxScheduleView({
       {tab === "playlists" && <PlaylistsManager onRefresh={onRefresh} />}
       {tab === "rules" && <ProgramScheduler onCompiled={onRefresh} />}
       {tab === "breaks" && (
-        <AssetsLibrary assets={assets} onRefresh={onRefresh} onOpenGoogleAds={() => {}} />
+        <AssetsLibrary assets={assets} onRefresh={onRefresh} />
       )}
     </div>
   );

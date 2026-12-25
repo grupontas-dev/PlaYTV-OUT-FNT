@@ -19,7 +19,6 @@ import type {
 } from "../../src/types.js";
 import { HtmlOverlayCompositor } from "../../src/htmlOverlayCompositor.js";
 import {
-  buildVideoEncoderSpec,
   detectEncoderHardware,
   makeEvenDimension,
   markHardwareCodecFailed,
@@ -164,7 +163,7 @@ export class BroadcastEngine {
     hlsListSize: 10,
     ringBufferMb: 8,
     overlayCompositorEnabled: true,
-    overlayCaptureFps: 6,
+    overlayCaptureFps: 30,
     overlayCaptureWidth: 0,
     startedAt: null as number | null,
     currentSourceKey: "",
@@ -287,8 +286,14 @@ export class BroadcastEngine {
     if (!cfg.hlsSegmentSeconds) cfgPatch.hlsSegmentSeconds = 4;
     if (!cfg.hlsListSize) cfgPatch.hlsListSize = 10;
     if (!cfg.ringBufferMb) cfgPatch.ringBufferMb = 8;
+    if (!cfg.vtxOverlay30Initialized) {
+      cfgPatch.vtxOverlay30Initialized = true;
+      cfgPatch.overlayCompositorEnabled = true;
+      cfgPatch.overlayCaptureFps = 30;
+      if (!cfg.hlsListSize || cfg.hlsListSize < 10) cfgPatch.hlsListSize = 10;
+    }
     if (cfg.overlayCompositorEnabled === undefined) cfgPatch.overlayCompositorEnabled = true;
-    if (!cfg.overlayCaptureFps) cfgPatch.overlayCaptureFps = 5;
+    if (!cfg.overlayCaptureFps) cfgPatch.overlayCaptureFps = 30;
     if (cfg.rtmpIngestEnabled === undefined) cfgPatch.rtmpIngestEnabled = true;
     if (!cfg.rtmpIngestPort || cfg.rtmpIngestPort < 1024 || cfg.rtmpIngestPort > 65535) {
       cfgPatch.rtmpIngestPort = 1935;
@@ -350,7 +355,7 @@ export class BroadcastEngine {
     this.broadcastState.hlsListSize = Math.max(3, Math.min(20, Math.round(Number(updated.hlsListSize) || 10)));
     this.broadcastState.ringBufferMb = Math.max(2, Math.min(64, Math.round(Number(updated.ringBufferMb) || 8)));
     this.broadcastState.overlayCompositorEnabled = updated.overlayCompositorEnabled !== false;
-    this.broadcastState.overlayCaptureFps = Math.max(1, Math.min(30, Math.round(Number(updated.overlayCaptureFps) || 6)));
+    this.broadcastState.overlayCaptureFps = Math.max(1, Math.min(30, Math.round(Number(updated.overlayCaptureFps) || 30)));
     this.broadcastState.overlayCaptureWidth = Math.max(0, Math.min(1920, Math.round(Number(updated.overlayCaptureWidth) || 0)));
     this.mpegtsHub.setRingBufferMb(this.broadcastState.ringBufferMb);
     const rawBufSec = Number(updated.renderBufferSeconds);
@@ -432,7 +437,7 @@ export class BroadcastEngine {
     if (!this.broadcastState.overlayCompositorEnabled) return;
     setTimeout(() => {
       if (!this.broadcastState.overlayCompositorEnabled) return;
-      const targetCompositorFps = Math.max(1, Math.min(30, this.broadcastState.overlayCaptureFps || 6));
+      const targetCompositorFps = Math.max(1, Math.min(30, this.broadcastState.overlayCaptureFps || 30));
       this.overlayCompositor.setLiveCaptureLimits({
         maxWidth: this.broadcastState.overlayCaptureWidth > 0 ? this.broadcastState.overlayCaptureWidth : null,
         targetFps: targetCompositorFps,
@@ -1383,16 +1388,6 @@ export class BroadcastEngine {
       slatePath
     );
 
-    const encoderSpec = buildVideoEncoderSpec({
-      hardware: this.broadcastState.hardware,
-      speedPreset: this.broadcastState.speedPreset,
-      bitrateKbps: this.broadcastState.bitrateKbps,
-      isSlate: false,
-      fps: this.broadcastState.targetFps,
-      keyintSeconds: this.broadcastState.keyintSeconds,
-      safeSoftwareFallback: this.useSafeSoftwareFallback,
-      cpuThreads: this.broadcastState.cpuThreads,
-    });
     const activeGstEncoder = resolveGstreamerVideoEncoder(this.broadcastState.hardware, gst);
     this.broadcastState.activeCodec = activeGstEncoder;
 
@@ -1431,9 +1426,6 @@ export class BroadcastEngine {
       hlsSegmentSeconds: this.broadcastState.hlsSegmentSeconds,
       outputMode: this.broadcastState.outputMode,
       onMpegtsData: useMultiTs ? (chunk) => this.mpegtsHub.push(chunk) : undefined,
-      encoderPreInputArgs: encoderSpec.preInputArgs,
-      encoderPostFilterSuffix: encoderSpec.postFilterSuffix,
-      encoderArgs: encoderSpec.encodeArgs,
       codecName: activeGstEncoder,
       bitrateKbps: this.broadcastState.bitrateKbps,
       hardware: this.broadcastState.hardware,
@@ -1456,17 +1448,17 @@ export class BroadcastEngine {
       onClose: (code, stderrTail) => {
         if (!this.broadcastState.active) return;
         const ranMs = Date.now() - startedAt;
-        if (code !== 0 && code !== null && encoderSpec.codec !== "libx264") {
-          markHardwareCodecFailed(encoderSpec.codec, stderrTail);
+        if (code !== 0 && code !== null && activeGstEncoder !== "x264enc") {
+          markHardwareCodecFailed(activeGstEncoder, stderrTail);
           if (this.broadcastState.hardware !== "auto" && this.broadcastState.hardware !== "cpu") {
             this.broadcastState.hardware = "auto";
             this.deps.db.updateConfig({ encoderHardware: "auto" });
           }
-          this.pushEngineLog(`[Gerador Mestre] Fallback automático de ${encoderSpec.codec} para CPU libx264.`);
+          this.pushEngineLog(`[Gerador Mestre] Fallback automático de ${activeGstEncoder} para CPU x264enc.`);
         } else if (
           code !== 0 &&
           code !== null &&
-          encoderSpec.codec === "libx264" &&
+          activeGstEncoder === "x264enc" &&
           ranMs < 5000 &&
           !this.useSafeSoftwareFallback
         ) {
@@ -1485,8 +1477,8 @@ export class BroadcastEngine {
       if (!this.broadcastState.startedAt) this.broadcastState.startedAt = Date.now();
       this.broadcastState.lastError = null;
       this.pushEngineLog(
-        `[Sinal Mestre #${gen}] ${this.broadcastState.width}x${this.broadcastState.height} @ ${this.broadcastState.targetFps}fps · ${encoderSpec.codec} (${this.broadcastState.bitrateKbps}kbps) · Overlay: ${
-          useOverlayPipe ? "HTML/CDP ao vivo" : "aguardando compositor"
+        `[Sinal Mestre #${gen}] ${this.broadcastState.width}x${this.broadcastState.height} @ ${this.broadcastState.targetFps}fps · ${activeGstEncoder} (${this.broadcastState.bitrateKbps}kbps) · Overlay: ${
+          useOverlayPipe ? `HTML/CDP ${this.broadcastState.overlayCaptureFps}fps` : "aguardando compositor"
         }`
       );
     }
@@ -2026,7 +2018,7 @@ export class BroadcastEngine {
         : this.broadcastState.hlsSegmentSeconds;
     const nextHlsList =
       input.hlsListSize !== undefined && Number.isFinite(Number(input.hlsListSize))
-        ? Math.max(3, Math.min(12, Math.round(Number(input.hlsListSize))))
+        ? Math.max(3, Math.min(20, Math.round(Number(input.hlsListSize))))
         : this.broadcastState.hlsListSize;
     const nextRingMb =
       input.ringBufferMb !== undefined && Number.isFinite(Number(input.ringBufferMb))

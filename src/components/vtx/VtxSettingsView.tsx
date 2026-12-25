@@ -40,7 +40,7 @@ const PRESETS = [
   {
     id: "stable_720p30",
     label: "Estável 720p30",
-    desc: "Ideal para CPU. Mantém 30 fps contínuos com overlay HTML leve e zero travamento.",
+    desc: "Ideal para CPU. Mantém 30 fps contínuos com overlay HTML em 30 fps e zero travamento.",
     values: {
       preset: "720p",
       width: 1280,
@@ -51,10 +51,10 @@ const PRESETS = [
       keyintSeconds: 2,
       outputMode: "multi_ts",
       hlsSegmentSeconds: 4,
-      hlsListSize: 6,
+      hlsListSize: 10,
       ringBufferMb: 8,
       overlayCompositorEnabled: true,
-      overlayCaptureFps: 4,
+      overlayCaptureFps: 30,
       overlayCaptureWidth: 0,
     },
   },
@@ -72,10 +72,10 @@ const PRESETS = [
       keyintSeconds: 2,
       outputMode: "multi_ts",
       hlsSegmentSeconds: 4,
-      hlsListSize: 6,
+      hlsListSize: 10,
       ringBufferMb: 12,
       overlayCompositorEnabled: true,
-      overlayCaptureFps: 4,
+      overlayCaptureFps: 30,
       overlayCaptureWidth: 960,
     },
   },
@@ -93,10 +93,10 @@ const PRESETS = [
       keyintSeconds: 2,
       outputMode: "multi_ts",
       hlsSegmentSeconds: 6,
-      hlsListSize: 6,
+      hlsListSize: 10,
       ringBufferMb: 16,
       overlayCompositorEnabled: true,
-      overlayCaptureFps: 6,
+      overlayCaptureFps: 30,
       overlayCaptureWidth: 1280,
     },
   },
@@ -138,7 +138,7 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
     ringBufferMb: enc.ringBufferMb || config?.ringBufferMb || 8,
     overlayCompositorEnabled:
       enc.overlayCompositorEnabled ?? config?.overlayCompositorEnabled ?? true,
-    overlayCaptureFps: enc.overlayCaptureFps || config?.overlayCaptureFps || 4,
+    overlayCaptureFps: enc.overlayCaptureFps || config?.overlayCaptureFps || 30,
     overlayCaptureWidth: enc.overlayCaptureWidth ?? config?.overlayCaptureWidth ?? 0,
   });
 
@@ -751,7 +751,7 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
                 <input
                   type="range"
                   min={1}
-                  max={15}
+                  max={30}
                   step={1}
                   disabled={!form.overlayCompositorEnabled}
                   value={form.overlayCaptureFps}

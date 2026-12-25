@@ -144,6 +144,7 @@ export interface PlayoutConfig {
   overlayCaptureFps?: number;
   overlayCaptureWidth?: number; // 0/undefined = auto (1280 cap on CPU Linux)
   vtxEngineInitialized?: boolean;
+  vtxOverlay30Initialized?: boolean;
   rtmpPushUrl?: string;
   rtmpPushPreset?: "480p" | "720p" | "1080p";
   rtmpIngestEnabled?: boolean;
