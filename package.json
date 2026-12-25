@@ -1,7 +1,7 @@
 {
   "name": "playout-pro-desktop",
   "private": true,
-  "version": "7.0.0",
+  "version": "8.0.0",
   "type": "module",
   "main": "electron-main.cjs",
   "scripts": {

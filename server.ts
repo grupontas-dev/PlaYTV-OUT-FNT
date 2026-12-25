@@ -2064,6 +2064,7 @@ async function startServer() {
       description: string;
       category: string;
       rating: string;
+      iconUrl: string;
       isBreak: boolean;
       isLiveNow: boolean;
     }> = [];
@@ -2100,6 +2101,9 @@ async function startServer() {
       const categoryLabel = isBreak ? "Comercial" : contentItem?.type || (seriesItem ? "Série" : "Programa");
       const desc = isBreak ? "Intervalo comercial" : String(contentItem?.description || "").trim();
       const rating = !isBreak ? normalizeClassInd(contentItem?.ratingTag) : "";
+      const iconUrl = !isBreak
+        ? String(contentItem?.posterUrl || seriesItem?.posterUrl || contentItem?.backdropUrl || "").trim()
+        : "";
 
       programmes.push({
         startMs: cursorMs,
@@ -2111,6 +2115,7 @@ async function startServer() {
         description: desc,
         category: categoryLabel,
         rating,
+        iconUrl,
         isBreak,
         isLiveNow: cursorMs <= nowMs && nowMs < stopMs,
       });
@@ -2120,7 +2125,7 @@ async function startServer() {
 
     return {
       channel: {
-        id: "fplayout",
+        id: "vtx",
         name: channelName,
         logoUrl: cfg.autoWatermarkImageUrl || "",
       },
@@ -2130,16 +2135,17 @@ async function startServer() {
     };
   }
 
-  // Public XMLTV EPG guide — strictly hides internal series episode titles and Temp/Ep tags
-  app.get("/api/epg", (_req, res) => {
+  // Public XMLTV EPG guide (served at /epg.xml and /api/epg)
+  const serveXmltvEpg = (_req: express.Request, res: express.Response) => {
     const epg = buildPublicEpgSnapshot();
     const lines: string[] = [
       '<?xml version="1.0" encoding="UTF-8"?>',
-      '<tv generator-info-name="FPlayout">',
+      '<tv generator-info-name="VTX Playout">',
       `  <channel id="${escapeXml(epg.channel.id)}">`,
       `    <display-name>${escapeXml(epg.channel.name)}</display-name>`,
+      epg.channel.logoUrl ? `    <icon src="${escapeXml(epg.channel.logoUrl)}" />` : "",
       "  </channel>",
-    ];
+    ].filter(Boolean);
 
     for (const p of epg.programmes) {
       lines.push(`  <programme start="${formatXmltvDate(p.startMs)}" stop="${formatXmltvDate(p.stopMs)}" channel="${escapeXml(epg.channel.id)}">`);
@@ -2148,6 +2154,9 @@ async function startServer() {
         lines.push(`    <desc lang="pt">${escapeXml(p.description)}</desc>`);
       }
       lines.push(`    <category lang="pt">${escapeXml(p.category)}</category>`);
+      if (p.iconUrl && /^https?:\/\//i.test(p.iconUrl)) {
+        lines.push(`    <icon src="${escapeXml(p.iconUrl)}" />`);
+      }
       if (p.rating) {
         lines.push('    <rating system="BR">');
         lines.push(`      <value>${escapeXml(p.rating)}</value>`);
@@ -2160,7 +2169,9 @@ async function startServer() {
     res.setHeader("Content-Type", "application/xml; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.send(lines.join("\n"));
-  });
+  };
+  app.get("/api/epg", serveXmltvEpg);
+  app.get("/epg.xml", serveXmltvEpg);
 
   // Public JSON EPG guide (lightweight mirror of XMLTV, sanitized identically)
   app.get("/api/epg.json", (_req, res) => {
@@ -2174,6 +2185,7 @@ async function startServer() {
             title: epg.now.title,
             category: epg.now.category,
             rating: epg.now.rating,
+            iconUrl: epg.now.iconUrl,
             start: epg.now.startIso,
             stop: epg.now.stopIso,
             durationSeconds: epg.now.durationSeconds,
@@ -2187,28 +2199,121 @@ async function startServer() {
         description: p.description,
         category: p.category,
         rating: p.rating,
+        iconUrl: p.iconUrl,
         isBreak: p.isBreak,
         isLiveNow: p.isLiveNow,
       })),
     });
   });
 
+  // Safe TMDb backend proxy for Timeline 24/7 & Library metadata enrichment
+  app.get("/api/tmdb/status", (_req, res) => {
+    const key = (process.env.TMDB_API_KEY || db.getConfig().tmdbApiKey || "").trim();
+    res.json({ configured: Boolean(key) });
+  });
+
+  app.get("/api/tmdb/search", async (req, res) => {
+    const key = (process.env.TMDB_API_KEY || db.getConfig().tmdbApiKey || "").trim();
+    if (!key) {
+      res.status(503).json({
+        configured: false,
+        error: "Variável TMDB_API_KEY não configurada no servidor (.env).",
+        results: [],
+      });
+      return;
+    }
+    const query = String(req.query.query || "").trim();
+    const rawType = String(req.query.type || "multi").toLowerCase();
+    const searchType = rawType === "movie" || rawType === "tv" ? rawType : "multi";
+    if (!query || query.length < 2) {
+      res.json({ configured: true, results: [] });
+      return;
+    }
+    try {
+      const url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(query)}&language=pt-BR&page=1`;
+      const data = await fetchAndSafeParseJson(url, `TMDB Search ${query}`);
+      const rawResults = Array.isArray(data?.results) ? data.results : [];
+      const results = rawResults
+        .filter((r: any) => (searchType === "multi" ? r.media_type === "movie" || r.media_type === "tv" : true))
+        .slice(0, 12)
+        .map((r: any) => {
+          const mediaType: "movie" | "tv" = searchType === "multi" ? (r.media_type === "tv" ? "tv" : "movie") : (searchType as "movie" | "tv");
+          const releaseDate = String(r.release_date || r.first_air_date || "");
+          return {
+            id: String(r.id),
+            mediaType,
+            title: String(r.title || r.name || "").trim(),
+            overview: String(r.overview || "").trim(),
+            releaseYear: releaseDate ? releaseDate.slice(0, 4) : "",
+            posterUrl: r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : "",
+            backdropUrl: r.backdrop_path ? `https://image.tmdb.org/t/p/w1280${r.backdrop_path}` : "",
+            voteAverage: typeof r.vote_average === "number" ? Number(r.vote_average.toFixed(1)) : undefined,
+          };
+        });
+      res.json({ configured: true, results });
+    } catch (err: any) {
+      res.status(502).json({ configured: true, error: err?.message || "Falha ao consultar TMDb.", results: [] });
+    }
+  });
+
+  app.post("/api/contents/:id/tmdb-apply", async (req, res) => {
+    const key = (process.env.TMDB_API_KEY || db.getConfig().tmdbApiKey || "").trim();
+    if (!key) {
+      res.status(503).json({ error: "Variável TMDB_API_KEY não configurada no servidor (.env)." });
+      return;
+    }
+    const contentId = String(req.params.id || "");
+    const existing = db.getContents().find((c) => c.id === contentId);
+    if (!existing) {
+      res.status(404).json({ error: "Conteúdo não encontrado." });
+      return;
+    }
+    const { tmdbId, mediaType } = req.body || {};
+    const safeId = String(tmdbId || "").replace(/[^\d]/g, "");
+    const safeType: "movie" | "tv" = mediaType === "tv" ? "tv" : "movie";
+    if (!safeId) {
+      res.status(400).json({ error: "tmdbId inválido." });
+      return;
+    }
+    try {
+      const detailUrl = `https://api.themoviedb.org/3/${safeType}/${encodeURIComponent(safeId)}?api_key=${encodeURIComponent(key)}&language=pt-BR`;
+      const detail = await fetchAndSafeParseJson(detailUrl, `TMDB Apply ${safeType}/${safeId}`);
+      const ratingTag = (await fetchCertification(safeType, safeId, key)) || existing.ratingTag || "L";
+      const patch: Record<string, any> = {
+        tmdbId: safeId,
+        description: typeof detail?.overview === "string" && detail.overview.trim() ? detail.overview.trim() : existing.description,
+        posterUrl: detail?.poster_path ? `https://image.tmdb.org/t/p/w500${detail.poster_path}` : existing.posterUrl,
+        backdropUrl: detail?.backdrop_path ? `https://image.tmdb.org/t/p/w1280${detail.backdrop_path}` : existing.backdropUrl,
+        ratingTag,
+        tmdbRating: typeof detail?.vote_average === "number" ? Number(detail.vote_average.toFixed(1)) : existing.tmdbRating,
+      };
+      if (safeType === "movie" && Number(detail?.runtime) > 0 && (!existing.duration || existing.duration < 60)) {
+        patch.duration = Number(detail.runtime) * 60;
+      }
+      const updated = { ...existing, ...patch };
+      db.updateContent(updated);
+      res.json({ success: true, content: updated });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || "Falha ao aplicar metadados do TMDb." });
+    }
+  });
+
   // Ready-to-use IPTV .m3u playlist pointing to single continuous HLS stream + XMLTV EPG
   app.get("/api/live.m3u", (req, res) => {
     const cfg = db.getConfig();
     const baseUrl = getPublicBaseUrl(req);
-    const channelName = sanitizeM3uAttr(cfg.stationName || "FPlayout TV");
+    const channelName = sanitizeM3uAttr(cfg.stationName || "VTX");
     const logoUrl = cfg.autoWatermarkImageUrl && /^https?:\/\//i.test(cfg.autoWatermarkImageUrl)
       ? sanitizeM3uAttr(cfg.autoWatermarkImageUrl)
       : "";
-    const epgUrl = `${baseUrl}/api/epg`;
+    const epgUrl = `${baseUrl}/epg.xml`;
     const streamUrl = `${baseUrl}/live/hls/stream.m3u8`;
 
     const extinfParts = [
-      'tvg-id="fplayout"',
+      'tvg-id="vtx"',
       `tvg-name="${channelName}"`,
       logoUrl ? `tvg-logo="${logoUrl}"` : "",
-      'group-title="Web TV Ao Vivo"',
+      'group-title="VTX Ao Vivo"',
     ].filter(Boolean);
 
     const lines = [
@@ -2218,7 +2323,7 @@ async function startServer() {
       "",
     ];
     res.setHeader("Content-Type", "application/x-mpegurl; charset=utf-8");
-    res.setHeader("Content-Disposition", 'inline; filename="fplayout.m3u"');
+    res.setHeader("Content-Disposition", 'inline; filename="vtx.m3u"');
     res.setHeader("Cache-Control", "no-store");
     res.send(lines.join("\n"));
   });

@@ -28,7 +28,24 @@ import LiveHlsPlayer, { type LiveHlsPlayerHandle } from "../LiveHlsPlayer.js";
 import type { Content, NowPlayingState, PlayoutConfig, PlaylistScheduleItem, Series } from "../../types.js";
 
 export interface LiveStatusPayload {
+  gstreamerAvailable?: boolean;
+  gstreamerVersion?: string;
+  gstreamer?: {
+    available?: boolean;
+    version?: string;
+    recommendedEncoder?: string;
+    missingRequired?: string[];
+    note?: string;
+  };
+  worker?: {
+    mode?: "all" | "control" | "worker";
+    workerId?: string;
+    tokenConfigured?: boolean;
+    mediamtxUrl?: string;
+    obsTransport?: "rtmp_mediamtx" | "srt";
+  };
   ffmpegAvailable?: boolean;
+  ffmpegVersion?: string;
   generation: number;
   encoder?: {
     preset?: string;
@@ -97,6 +114,25 @@ export interface LiveStatusPayload {
     hlsRemuxRunning?: boolean;
     hlsSegmentSeconds?: number;
     rtmpRelayRunning?: boolean;
+    srtRunning?: boolean;
+    udpRunning?: boolean;
+  };
+  srt?: {
+    active?: boolean;
+    running?: boolean;
+    mode?: "caller" | "listener";
+    uri?: string;
+    uriMasked?: string;
+    latencyMs?: number;
+    lastError?: string | null;
+  };
+  udp?: {
+    active?: boolean;
+    running?: boolean;
+    host?: string;
+    port?: number;
+    ttl?: number;
+    lastError?: string | null;
   };
   normalizer?: {
     running?: boolean;
@@ -106,6 +142,8 @@ export interface LiveStatusPayload {
   urls?: {
     hlsUrl?: string;
     mpegtsUrl?: string;
+    epgUrl?: string;
+    epgJsonUrl?: string;
     livePage?: string;
   };
 }
@@ -155,6 +193,9 @@ export default function VtxMonitorView({
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const mpegtsUrl = liveStatus?.urls?.mpegtsUrl || `${origin}/live/stream.ts`;
   const hlsUrl = liveStatus?.urls?.hlsUrl || `${origin}/live/hls/stream.m3u8`;
+  const epgUrl = liveStatus?.urls?.epgUrl || `${origin}/epg.xml`;
+  const gstreamerMissing = liveStatus?.gstreamerAvailable === false;
+  const hlsWindow = liveStatus?.encoder?.hlsListSize || 10;
 
   const broadcastActive = Boolean(liveStatus?.broadcast?.active);
   const hlsReady = Boolean(liveStatus?.broadcast?.hlsReady);
@@ -309,6 +350,25 @@ export default function VtxMonitorView({
 
   return (
     <div className="space-y-5">
+      {gstreamerMissing && (
+        <div className="px-4 py-3 rounded-xl border border-amber-500/35 bg-amber-950/20 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 text-amber-200 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+            <span>
+              <strong>GStreamer 1.0 ausente neste ambiente.</strong> O feed ao vivo, HLS rolante, SRT e UDP operam no
+              container Docker com GStreamer; biblioteca FFmpeg, Timeline 24/7, TMDb e EPG XMLTV seguem ativos aqui.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigateSettings}
+            className="px-2.5 py-1 rounded-md border border-amber-500/40 text-amber-200 hover:bg-amber-500/10 shrink-0 cursor-pointer"
+          >
+            Ver diagnóstico
+          </button>
+        </div>
+      )}
+
       {/* Primary Monitor Split */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Dominant 16:9 Monitor */}
@@ -367,7 +427,7 @@ export default function VtxMonitorView({
                 disabled={busyAction !== null}
                 onClick={handleRestartEncoder}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#202530] bg-[#12151B] hover:bg-[#191E27] text-xs text-slate-200 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                title="Reiniciar encoder FFmpeg"
+                title="Reiniciar worker GStreamer"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
                 <span>Reiniciar</span>
@@ -384,39 +444,53 @@ export default function VtxMonitorView({
             </div>
           </div>
 
-          {/* Direct Signal URLs */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="vtx-panel rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3">
+          {/* Direct Signal & EPG URLs */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="vtx-panel rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2.5">
               <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-200">
-                  MPEG-TS direto <span className="text-emerald-400 font-normal">· PotPlayer / VLC</span>
+                <div className="text-xs font-medium text-slate-200 truncate">
+                  MPEG-TS <span className="text-emerald-400 font-normal">· VLC</span>
                 </div>
                 <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">{mpegtsUrl}</div>
               </div>
               <button
                 type="button"
                 onClick={() => copyText("ts", mpegtsUrl)}
-                className="px-2.5 py-1.5 rounded-md border border-[#252B38] bg-[#171B23] hover:bg-[#202530] text-xs text-slate-100 inline-flex items-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap transition-colors"
+                className="px-2 py-1.5 rounded-md border border-[#252B38] bg-[#171B23] hover:bg-[#202530] text-xs text-slate-100 inline-flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap transition-colors"
               >
                 {copiedKey === "ts" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedKey === "ts" ? "Copiado" : "Copiar"}</span>
               </button>
             </div>
 
-            <div className="vtx-panel rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="vtx-panel rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2.5">
               <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-200">
-                  HLS <span className="text-slate-400 font-normal">· {liveStatus?.hub?.hlsSegmentSeconds || liveStatus?.encoder?.hlsSegmentSeconds || 4}s Web / TV</span>
+                <div className="text-xs font-medium text-slate-200 truncate">
+                  HLS rolante <span className="text-slate-400 font-normal">· {hlsWindow} seg.</span>
                 </div>
                 <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">{hlsUrl}</div>
               </div>
               <button
                 type="button"
                 onClick={() => copyText("hls", hlsUrl)}
-                className="px-2.5 py-1.5 rounded-md border border-[#252B38] bg-[#171B23] hover:bg-[#202530] text-xs text-slate-100 inline-flex items-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap transition-colors"
+                className="px-2 py-1.5 rounded-md border border-[#252B38] bg-[#171B23] hover:bg-[#202530] text-xs text-slate-100 inline-flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap transition-colors"
               >
                 {copiedKey === "hls" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedKey === "hls" ? "Copiado" : "Copiar"}</span>
+              </button>
+            </div>
+
+            <div className="vtx-panel rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-slate-200 truncate">
+                  EPG XMLTV <span className="text-slate-400 font-normal">· Guia 24/7</span>
+                </div>
+                <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">{epgUrl}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText("epg", epgUrl)}
+                className="px-2 py-1.5 rounded-md border border-[#252B38] bg-[#171B23] hover:bg-[#202530] text-xs text-slate-100 inline-flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap transition-colors"
+              >
+                {copiedKey === "epg" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
@@ -477,6 +551,28 @@ export default function VtxMonitorView({
                   {liveStatus?.signalGenerator?.droppedTicks ?? 0} · {formatUptime(liveStatus?.broadcast?.uptimeSeconds || 0)}
                 </div>
               </div>
+            </div>
+
+            {/* Compact MCR Worker & Active Outputs */}
+            <div className="mt-3 pt-3 border-t border-[#202530] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+              <span className="text-slate-400 truncate">
+                Worker:{" "}
+                <strong className={liveStatus?.gstreamerAvailable ? "text-emerald-400" : "text-amber-400"}>
+                  {liveStatus?.worker?.workerId || "vtx-edge"}
+                </strong>{" "}
+                ({liveStatus?.worker?.mode || "all"})
+              </span>
+              <span className="text-slate-500">
+                {[
+                  liveStatus?.hub?.active ? "TS" : null,
+                  liveStatus?.hub?.hlsRemuxRunning ? "HLS" : null,
+                  liveStatus?.hub?.srtRunning || liveStatus?.srt?.active ? "SRT" : null,
+                  liveStatus?.hub?.udpRunning || liveStatus?.udp?.active ? "UDP" : null,
+                  liveStatus?.hub?.rtmpRelayRunning ? "RTMP" : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "Sem saída ativa"}
+              </span>
             </div>
           </div>
 

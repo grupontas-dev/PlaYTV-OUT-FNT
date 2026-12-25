@@ -7,6 +7,14 @@ import fs from "fs";
 import path from "path";
 import { spawn, type ChildProcess } from "child_process";
 import type { Request, Response } from "express";
+import {
+  buildGstreamerHlsRemuxArgs,
+  buildGstreamerRtmpOutputArgs,
+  buildGstreamerSrtOutputArgs,
+  buildGstreamerUdpMulticastArgs,
+  detectGstreamerRuntime,
+  maskStreamUri,
+} from "./gstreamer.js";
 
 export interface MpegtsHubStats {
   active: boolean;
@@ -24,6 +32,15 @@ export interface MpegtsHubStats {
   rtmpRelayRunning: boolean;
   rtmpRelayUrl: string;
   rtmpLastError: string | null;
+  srtRunning: boolean;
+  srtMode: "caller" | "listener";
+  srtUriMasked: string;
+  srtLatencyMs: number;
+  srtLastError: string | null;
+  udpRunning: boolean;
+  udpTarget: string;
+  udpTtl: number;
+  udpLastError: string | null;
   patSeen: boolean;
   pmtSeen: boolean;
 }
@@ -42,13 +59,15 @@ const MAX_CLIENT_BACKLOG_BYTES = 4 * 1024 * 1024;
 const PRE_ROLL_MAX_BYTES = 1.5 * 1024 * 1024;
 
 /**
- * Zero-copy in-memory MPEG-TS ring buffer & multi-protocol fan-out hub for VTX.
+ * Zero-copy in-memory MPEG-TS ring buffer & multi-protocol GStreamer fan-out hub for VTX.
  *
- * Receives a single continuous MPEG-TS stream from the master FFmpeg encoder
+ * Receives a single continuous MPEG-TS stream from the GStreamer master encoder
  * and fans it out simultaneously with zero video reencoding to:
  *  - Unlimited HTTP MPEG-TS clients (/live/stream.ts — instant play in PotPlayer/VLC)
- *  - Lightweight HLS remuxer (-c copy -> /live/hls/stream.m3u8)
- *  - Optional RTMP relay (-c copy -> rtmp://...)
+ *  - GStreamer rolling HLS remuxer (hlssink2, 10-segment rolling window -> /live/hls/)
+ *  - Optional GStreamer SRT output (srtsink caller/listener)
+ *  - Optional GStreamer UDP Multicast output (udpsink)
+ *  - Optional GStreamer RTMP Push relay (flvmux -> rtmpsink)
  */
 export class VtxMpegtsHub {
   private clients = new Map<number, HubClient>();
@@ -70,7 +89,7 @@ export class VtxMpegtsHub {
   private inputBitrateKbps = 0;
   private active = false;
 
-  // Lightweight HLS remux child (-c copy, <2% CPU)
+  // GStreamer rolling HLS remux child (hlssink2, zero re-encode)
   private hlsProc: ChildProcess | null = null;
   private hlsConfig: {
     playlistPath: string;
@@ -82,12 +101,26 @@ export class VtxMpegtsHub {
   private hlsRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private hlsWantRunning = false;
 
-  // Optional RTMP relay child (-c copy)
+  // GStreamer RTMP relay child (flvmux -> rtmpsink, zero re-encode)
   private rtmpProc: ChildProcess | null = null;
   private rtmpUrl = "";
   private rtmpLastError: string | null = null;
   private rtmpRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private rtmpWantRunning = false;
+
+  // GStreamer SRT output child (srtsink, zero re-encode)
+  private srtProc: ChildProcess | null = null;
+  private srtConfig: { uri: string; mode: "caller" | "listener"; latencyMs: number } | null = null;
+  private srtLastError: string | null = null;
+  private srtRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private srtWantRunning = false;
+
+  // GStreamer UDP Multicast output child (udpsink, zero re-encode)
+  private udpProc: ChildProcess | null = null;
+  private udpConfig: { host: string; port: number; ttl: number } | null = null;
+  private udpLastError: string | null = null;
+  private udpRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private udpWantRunning = false;
 
   private statsTimer: ReturnType<typeof setInterval>;
 
@@ -131,10 +164,29 @@ export class VtxMpegtsHub {
     this.lastPmtPacket = null;
   }
 
+  private writeToChild(proc: ChildProcess | null, aligned: Buffer): void {
+    if (proc?.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
+      if (proc.stdin.writableLength < MAX_CLIENT_BACKLOG_BYTES) {
+        try {
+          proc.stdin.write(aligned);
+        } catch {}
+      }
+    }
+  }
+
+  private primePsiTables(proc: ChildProcess): void {
+    if (this.lastPatPacket && this.lastPmtPacket) {
+      try {
+        proc.stdin?.write(this.lastPatPacket);
+        proc.stdin?.write(this.lastPmtPacket);
+      } catch {}
+    }
+  }
+
   /**
    * Push raw bytes from the master encoder's MPEG-TS stdout stream.
    * Aligns chunks to 188-byte TS packets, caches PAT/PMT tables, stores in RAM ring buffer,
-   * and fans out synchronously to HTTP clients + HLS remuxer + RTMP relay.
+   * and fans out synchronously to HTTP clients + GStreamer HLS/SRT/UDP/RTMP sinks.
    */
   public push(chunk: Buffer): void {
     if (!chunk || chunk.length === 0) return;
@@ -144,7 +196,6 @@ export class VtxMpegtsHub {
 
     const combined = this.remainder.length > 0 ? Buffer.concat([this.remainder, chunk]) : chunk;
 
-    // Locate first valid MPEG-TS sync byte (0x47)
     let offset = 0;
     while (offset + TS_PACKET_SIZE <= combined.length) {
       if (combined[offset] === 0x47) {
@@ -159,7 +210,10 @@ export class VtxMpegtsHub {
 
     const usableBytes = Math.floor((combined.length - offset) / TS_PACKET_SIZE) * TS_PACKET_SIZE;
     if (usableBytes <= 0) {
-      this.remainder = combined.length > TS_PACKET_SIZE * 4 ? combined.subarray(combined.length - TS_PACKET_SIZE) : Buffer.from(combined);
+      this.remainder =
+        combined.length > TS_PACKET_SIZE * 4
+          ? combined.subarray(combined.length - TS_PACKET_SIZE)
+          : Buffer.from(combined);
       return;
     }
 
@@ -167,31 +221,17 @@ export class VtxMpegtsHub {
     const remStart = offset + usableBytes;
     this.remainder = remStart < combined.length ? Buffer.from(combined.subarray(remStart)) : Buffer.alloc(0);
 
-    // Sniff PAT (PID 0x0000) and PMT packets so new HTTP clients sync immediately
     this.inspectPsiTables(aligned);
 
-    // Append to RAM ring buffer
     this.ringChunks.push(aligned);
     this.ringBytes += aligned.length;
     this.trimRingBuffer();
 
-    // Fan-out to HLS remuxer (-c copy)
-    if (this.hlsProc?.stdin && !this.hlsProc.stdin.destroyed && this.hlsProc.stdin.writable) {
-      if (this.hlsProc.stdin.writableLength < MAX_CLIENT_BACKLOG_BYTES) {
-        try {
-          this.hlsProc.stdin.write(aligned);
-        } catch {}
-      }
-    }
-
-    // Fan-out to external RTMP relay (-c copy)
-    if (this.rtmpProc?.stdin && !this.rtmpProc.stdin.destroyed && this.rtmpProc.stdin.writable) {
-      if (this.rtmpProc.stdin.writableLength < MAX_CLIENT_BACKLOG_BYTES) {
-        try {
-          this.rtmpProc.stdin.write(aligned);
-        } catch {}
-      }
-    }
+    // Zero-reencode fan-out to GStreamer sinks
+    this.writeToChild(this.hlsProc, aligned);
+    this.writeToChild(this.rtmpProc, aligned);
+    this.writeToChild(this.srtProc, aligned);
+    this.writeToChild(this.udpProc, aligned);
 
     // Fan-out to connected HTTP MPEG-TS clients (PotPlayer, VLC, IPTV)
     if (this.clients.size > 0) {
@@ -202,7 +242,6 @@ export class VtxMpegtsHub {
           continue;
         }
         if (res.writableLength > MAX_CLIENT_BACKLOG_BYTES) {
-          // Drop hopelessly stalled client so it cannot starve memory or live broadcast
           try {
             res.end();
           } catch {}
@@ -271,17 +310,14 @@ export class VtxMpegtsHub {
     return [...out, ...recent];
   }
 
-  /**
-   * Attach an HTTP response as a continuous MPEG-TS live viewer (PotPlayer / VLC / ffplay).
-   */
   public handleHttpClient(req: Request, res: Response): void {
     res.setHeader("Content-Type", "video/mp2t");
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Connection", "keep-alive");
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("X-Accel-Buffering", "no"); // Bypass Nginx proxy buffering
-    res.setHeader("X-VTX-Protocol", "MPEG-TS Direct");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.setHeader("X-VTX-Protocol", "MPEG-TS Direct (GStreamer)");
     res.flushHeaders?.();
 
     const id = this.nextClientId++;
@@ -290,7 +326,6 @@ export class VtxMpegtsHub {
     const client: HubClient = { id, res, connectedAt: Date.now(), bytesSent: 0, ip, userAgent };
     this.clients.set(id, client);
 
-    // Send instant PAT/PMT + pre-roll burst so PotPlayer starts immediately
     const preRoll = this.buildPreRollBuffer();
     for (const buf of preRoll) {
       if (res.writableEnded || res.destroyed) break;
@@ -312,9 +347,21 @@ export class VtxMpegtsHub {
     res.on("error", cleanup);
   }
 
-  /**
-   * Start or reconfigure the zero-reencode HLS remuxer (-c copy) fed by the ring buffer hub.
-   */
+  private stopProcess(
+    proc: ChildProcess | null,
+    timer: ReturnType<typeof setTimeout> | null
+  ): void {
+    if (timer) clearTimeout(timer);
+    if (!proc) return;
+    try {
+      proc.stdin?.end();
+    } catch {}
+    try {
+      proc.kill("SIGTERM");
+    } catch {}
+  }
+
+  // -------- GStreamer Rolling HLS Output (default 10 segments) --------
   public startHlsRemux(opts: {
     playlistPath: string;
     segmentPattern: string;
@@ -322,7 +369,7 @@ export class VtxMpegtsHub {
     listSize: number;
   }): void {
     const safeSeg = Math.max(2, Math.min(10, Math.round(opts.segmentSeconds || 4)));
-    const safeList = Math.max(3, Math.min(12, Math.round(opts.listSize || 6)));
+    const safeList = Math.max(3, Math.min(20, Math.round(opts.listSize || 10)));
     this.hlsConfig = {
       playlistPath: opts.playlistPath,
       segmentPattern: opts.segmentPattern,
@@ -336,66 +383,35 @@ export class VtxMpegtsHub {
 
   private spawnHlsRemuxProcess(): void {
     if (!this.hlsWantRunning || !this.hlsConfig) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!gst.available) {
+      this.hlsLastError = "GStreamer (gst-launch-1.0) ausente — disponível no container Docker.";
+      return;
+    }
+
     const cfg = this.hlsConfig;
     try {
       fs.mkdirSync(path.dirname(cfg.playlistPath), { recursive: true });
     } catch {}
 
-    const args = [
-      "-hide_banner",
-      "-loglevel",
-      "warning",
-      "-nostdin",
-      "-fflags",
-      "+genpts+discardcorrupt",
-      "-analyzeduration",
-      "1000000",
-      "-probesize",
-      "1048576",
-      "-f",
-      "mpegts",
-      "-i",
-      "pipe:0",
-      "-map",
-      "0:v:0",
-      "-map",
-      "0:a:0?",
-      "-c",
-      "copy",
-      "-f",
-      "hls",
-      "-hls_time",
-      String(cfg.segmentSeconds),
-      "-hls_list_size",
-      String(cfg.listSize),
-      "-hls_delete_threshold",
-      "4",
-      "-hls_flags",
-      "delete_segments+independent_segments+program_date_time+omit_endlist",
-      "-hls_segment_filename",
-      cfg.segmentPattern,
-      cfg.playlistPath,
-    ];
-
+    const args = buildGstreamerHlsRemuxArgs(cfg);
     try {
-      const proc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+      const proc = spawn("gst-launch-1.0", args, { stdio: ["pipe", "ignore", "pipe"] });
       this.hlsProc = proc;
       this.hlsLastError = null;
       proc.stdin?.on("error", () => {});
-
-      // Prime new remuxer with latest PAT/PMT so it parses streams instantaneously
-      if (this.lastPatPacket && this.lastPmtPacket) {
-        try {
-          proc.stdin?.write(this.lastPatPacket);
-          proc.stdin?.write(this.lastPmtPacket);
-        } catch {}
-      }
+      this.primePsiTables(proc);
 
       proc.stderr?.on("data", (buf: Buffer) => {
         const line = buf.toString("utf8").trim().split(/\r?\n/).pop() || "";
-        if (line && !/deprecated|non-monotonous/i.test(line)) {
+        if (line && !/pipeline is prerolling|redistribute latency/i.test(line)) {
           this.hlsLastError = line.slice(0, 180);
         }
+      });
+
+      proc.on("error", (err) => {
+        if (this.hlsProc === proc) this.hlsProc = null;
+        this.hlsLastError = err.message.slice(0, 180);
       });
 
       proc.on("close", (code) => {
@@ -403,30 +419,21 @@ export class VtxMpegtsHub {
         if (this.hlsWantRunning && code !== 0) {
           this.hlsRestartTimer = setTimeout(() => {
             if (this.hlsWantRunning && !this.hlsProc) this.spawnHlsRemuxProcess();
-          }, 800);
+          }, 1200);
         }
       });
     } catch (err: any) {
-      this.hlsLastError = err?.message || "Falha ao iniciar remux HLS";
+      this.hlsLastError = err?.message || "Falha ao iniciar remux HLS GStreamer";
       this.hlsProc = null;
     }
   }
 
   private stopHlsRemuxProcess(): void {
-    if (this.hlsRestartTimer) {
-      clearTimeout(this.hlsRestartTimer);
-      this.hlsRestartTimer = null;
-    }
     const p = this.hlsProc;
+    const t = this.hlsRestartTimer;
     this.hlsProc = null;
-    if (p) {
-      try {
-        p.stdin?.end();
-      } catch {}
-      try {
-        p.kill("SIGTERM");
-      } catch {}
-    }
+    this.hlsRestartTimer = null;
+    this.stopProcess(p, t);
   }
 
   public stopHlsRemux(): void {
@@ -434,9 +441,7 @@ export class VtxMpegtsHub {
     this.stopHlsRemuxProcess();
   }
 
-  /**
-   * Start zero-reencode RTMP relay (-c copy -> FLV) fed directly from the same MPEG-TS bus.
-   */
+  // -------- GStreamer RTMP Push Output (flvmux -> rtmpsink) --------
   public startRtmpRelay(targetUrl: string): void {
     this.rtmpUrl = targetUrl.trim();
     this.rtmpWantRunning = Boolean(this.rtmpUrl);
@@ -447,52 +452,28 @@ export class VtxMpegtsHub {
 
   private spawnRtmpRelayProcess(): void {
     if (!this.rtmpWantRunning || !this.rtmpUrl) return;
-    const args = [
-      "-hide_banner",
-      "-loglevel",
-      "warning",
-      "-nostdin",
-      "-fflags",
-      "+genpts+nobuffer",
-      "-analyzeduration",
-      "1000000",
-      "-probesize",
-      "1048576",
-      "-f",
-      "mpegts",
-      "-i",
-      "pipe:0",
-      "-map",
-      "0:v:0",
-      "-map",
-      "0:a:0?",
-      "-c",
-      "copy",
-      "-bsf:a",
-      "aac_adtstoasc",
-      "-f",
-      "flv",
-      "-flvflags",
-      "no_duration_filesize",
-      this.rtmpUrl,
-    ];
+    const gst = detectGstreamerRuntime(false);
+    if (!gst.available) {
+      this.rtmpLastError = "GStreamer (gst-launch-1.0) ausente — disponível no container Docker.";
+      return;
+    }
 
+    const args = buildGstreamerRtmpOutputArgs(this.rtmpUrl);
     try {
-      const proc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+      const proc = spawn("gst-launch-1.0", args, { stdio: ["pipe", "ignore", "pipe"] });
       this.rtmpProc = proc;
       this.rtmpLastError = null;
       proc.stdin?.on("error", () => {});
-
-      if (this.lastPatPacket && this.lastPmtPacket) {
-        try {
-          proc.stdin?.write(this.lastPatPacket);
-          proc.stdin?.write(this.lastPmtPacket);
-        } catch {}
-      }
+      this.primePsiTables(proc);
 
       proc.stderr?.on("data", (buf: Buffer) => {
         const line = buf.toString("utf8").trim().split(/\r?\n/).pop() || "";
         if (line) this.rtmpLastError = line.slice(0, 180);
+      });
+
+      proc.on("error", (err) => {
+        if (this.rtmpProc === proc) this.rtmpProc = null;
+        this.rtmpLastError = err.message.slice(0, 180);
       });
 
       proc.on("close", (code) => {
@@ -504,26 +485,17 @@ export class VtxMpegtsHub {
         }
       });
     } catch (err: any) {
-      this.rtmpLastError = err?.message || "Falha ao iniciar relay RTMP";
+      this.rtmpLastError = err?.message || "Falha ao iniciar saída RTMP GStreamer";
       this.rtmpProc = null;
     }
   }
 
   private stopRtmpRelayProcess(): void {
-    if (this.rtmpRestartTimer) {
-      clearTimeout(this.rtmpRestartTimer);
-      this.rtmpRestartTimer = null;
-    }
     const p = this.rtmpProc;
+    const t = this.rtmpRestartTimer;
     this.rtmpProc = null;
-    if (p) {
-      try {
-        p.stdin?.end();
-      } catch {}
-      try {
-        p.kill("SIGTERM");
-      } catch {}
-    }
+    this.rtmpRestartTimer = null;
+    this.stopProcess(p, t);
   }
 
   public stopRtmpRelay(): void {
@@ -532,12 +504,152 @@ export class VtxMpegtsHub {
     this.stopRtmpRelayProcess();
   }
 
+  // -------- GStreamer SRT Output (srtsink caller/listener) --------
+  public startSrtOutput(opts: { uri: string; mode: "caller" | "listener"; latencyMs: number }): void {
+    this.srtConfig = {
+      uri: opts.uri.trim(),
+      mode: opts.mode === "listener" ? "listener" : "caller",
+      latencyMs: Math.max(20, Math.min(5000, Math.round(opts.latencyMs || 120))),
+    };
+    this.srtWantRunning = Boolean(this.srtConfig.uri);
+    this.stopSrtProcess();
+    if (!this.srtWantRunning) return;
+    this.spawnSrtProcess();
+  }
+
+  private spawnSrtProcess(): void {
+    if (!this.srtWantRunning || !this.srtConfig) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!gst.available) {
+      this.srtLastError = "GStreamer (gst-launch-1.0) ausente — disponível no container Docker.";
+      return;
+    }
+
+    const args = buildGstreamerSrtOutputArgs(this.srtConfig);
+    try {
+      const proc = spawn("gst-launch-1.0", args, { stdio: ["pipe", "ignore", "pipe"] });
+      this.srtProc = proc;
+      this.srtLastError = null;
+      proc.stdin?.on("error", () => {});
+      this.primePsiTables(proc);
+
+      proc.stderr?.on("data", (buf: Buffer) => {
+        const line = buf.toString("utf8").trim().split(/\r?\n/).pop() || "";
+        if (line) this.srtLastError = line.slice(0, 180);
+      });
+
+      proc.on("error", (err) => {
+        if (this.srtProc === proc) this.srtProc = null;
+        this.srtLastError = err.message.slice(0, 180);
+      });
+
+      proc.on("close", (code) => {
+        if (this.srtProc === proc) this.srtProc = null;
+        if (this.srtWantRunning && code !== 0) {
+          this.srtRestartTimer = setTimeout(() => {
+            if (this.srtWantRunning && !this.srtProc) this.spawnSrtProcess();
+          }, 2000);
+        }
+      });
+    } catch (err: any) {
+      this.srtLastError = err?.message || "Falha ao iniciar saída SRT GStreamer";
+      this.srtProc = null;
+    }
+  }
+
+  private stopSrtProcess(): void {
+    const p = this.srtProc;
+    const t = this.srtRestartTimer;
+    this.srtProc = null;
+    this.srtRestartTimer = null;
+    this.stopProcess(p, t);
+  }
+
+  public stopSrtOutput(): void {
+    this.srtWantRunning = false;
+    this.stopSrtProcess();
+  }
+
+  // -------- GStreamer UDP Multicast Output (udpsink) --------
+  public startUdpOutput(opts: { host: string; port: number; ttl: number }): void {
+    this.udpConfig = {
+      host: opts.host.trim(),
+      port: Math.max(1024, Math.min(65535, Math.round(opts.port || 5000))),
+      ttl: Math.max(1, Math.min(64, Math.round(opts.ttl || 4))),
+    };
+    this.udpWantRunning = Boolean(this.udpConfig.host);
+    this.stopUdpProcess();
+    if (!this.udpWantRunning) return;
+    this.spawnUdpProcess();
+  }
+
+  private spawnUdpProcess(): void {
+    if (!this.udpWantRunning || !this.udpConfig) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!gst.available) {
+      this.udpLastError = "GStreamer (gst-launch-1.0) ausente — disponível no container Docker.";
+      return;
+    }
+
+    const args = buildGstreamerUdpMulticastArgs(this.udpConfig);
+    try {
+      const proc = spawn("gst-launch-1.0", args, { stdio: ["pipe", "ignore", "pipe"] });
+      this.udpProc = proc;
+      this.udpLastError = null;
+      proc.stdin?.on("error", () => {});
+      this.primePsiTables(proc);
+
+      proc.stderr?.on("data", (buf: Buffer) => {
+        const line = buf.toString("utf8").trim().split(/\r?\n/).pop() || "";
+        if (line) this.udpLastError = line.slice(0, 180);
+      });
+
+      proc.on("error", (err) => {
+        if (this.udpProc === proc) this.udpProc = null;
+        this.udpLastError = err.message.slice(0, 180);
+      });
+
+      proc.on("close", (code) => {
+        if (this.udpProc === proc) this.udpProc = null;
+        if (this.udpWantRunning && code !== 0) {
+          this.udpRestartTimer = setTimeout(() => {
+            if (this.udpWantRunning && !this.udpProc) this.spawnUdpProcess();
+          }, 2000);
+        }
+      });
+    } catch (err: any) {
+      this.udpLastError = err?.message || "Falha ao iniciar saída UDP Multicast GStreamer";
+      this.udpProc = null;
+    }
+  }
+
+  private stopUdpProcess(): void {
+    const p = this.udpProc;
+    const t = this.udpRestartTimer;
+    this.udpProc = null;
+    this.udpRestartTimer = null;
+    this.stopProcess(p, t);
+  }
+
+  public stopUdpOutput(): void {
+    this.udpWantRunning = false;
+    this.stopUdpProcess();
+  }
+
   public isHlsRemuxRunning(): boolean {
     return Boolean(this.hlsProc && !this.hlsProc.killed && this.hlsProc.exitCode === null);
   }
 
   public isRtmpRelayRunning(): boolean {
     return Boolean(this.rtmpProc && !this.rtmpProc.killed && this.rtmpProc.exitCode === null);
+  }
+
+  public isSrtRunning(): boolean {
+    return Boolean(this.srtProc && !this.srtProc.killed && this.srtProc.exitCode === null);
+  }
+
+  public isUdpRunning(): boolean {
+    return Boolean(this.udpProc && !this.udpProc.killed && this.udpProc.exitCode === null);
   }
 
   public getStats(): MpegtsHubStats {
@@ -552,11 +664,20 @@ export class VtxMpegtsHub {
       ringBufferMb: this.ringBufferMb,
       hlsRemuxRunning: this.isHlsRemuxRunning(),
       hlsSegmentSeconds: this.hlsConfig?.segmentSeconds || 4,
-      hlsListSize: this.hlsConfig?.listSize || 6,
+      hlsListSize: this.hlsConfig?.listSize || 10,
       hlsLastError: this.hlsLastError,
       rtmpRelayRunning: this.isRtmpRelayRunning(),
-      rtmpRelayUrl: this.rtmpUrl ? "rtmp://••••" : "",
+      rtmpRelayUrl: maskStreamUri(this.rtmpUrl),
       rtmpLastError: this.rtmpLastError,
+      srtRunning: this.isSrtRunning(),
+      srtMode: this.srtConfig?.mode || "caller",
+      srtUriMasked: this.srtConfig?.uri ? maskStreamUri(this.srtConfig.uri) : "",
+      srtLatencyMs: this.srtConfig?.latencyMs || 120,
+      srtLastError: this.srtLastError,
+      udpRunning: this.isUdpRunning(),
+      udpTarget: this.udpConfig ? `${this.udpConfig.host}:${this.udpConfig.port}` : "",
+      udpTtl: this.udpConfig?.ttl || 4,
+      udpLastError: this.udpLastError,
       patSeen: Boolean(this.lastPatPacket),
       pmtSeen: Boolean(this.lastPmtPacket),
     };
@@ -566,6 +687,8 @@ export class VtxMpegtsHub {
     clearInterval(this.statsTimer);
     this.stopHlsRemux();
     this.stopRtmpRelay();
+    this.stopSrtOutput();
+    this.stopUdpOutput();
     for (const [, client] of this.clients) {
       try {
         client.res.end();

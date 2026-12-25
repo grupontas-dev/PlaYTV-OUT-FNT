@@ -4,7 +4,22 @@
  */
 
 import React, { useEffect, useRef, useState, lazy } from "react";
-import { Save, Zap, CheckCircle2, AlertCircle, RotateCcw, Cpu, ChevronDown, ChevronUp } from "lucide-react";
+import {
+  Save,
+  Zap,
+  CheckCircle2,
+  AlertCircle,
+  RotateCcw,
+  Cpu,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Check,
+  Radio,
+  Tv,
+  Terminal,
+  RefreshCw,
+} from "lucide-react";
 import type { PlayoutConfig } from "../../types.js";
 
 const OverlaysManager = lazy(() => import("../OverlaysManager.js"));
@@ -13,7 +28,7 @@ const GitHubUpdatesPanel = lazy(() => import("../GitHubUpdatesPanel.js"));
 const CloudSyncPanel = lazy(() => import("../CloudSyncPanel.js"));
 const Documentation = lazy(() => import("../Documentation.js"));
 
-type SettingsTab = "tuning" | "advanced" | "overlays" | "system" | "api";
+type SettingsTab = "tuning" | "outputs" | "advanced" | "overlays" | "system" | "api";
 
 interface VtxSettingsViewProps {
   config: PlayoutConfig | null;
@@ -94,8 +109,15 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
   const [showHwDetails, setShowHwDetails] = useState(false);
   const [hwOptions, setHwOptions] = useState<any[]>([]);
   const [refreshingHw, setRefreshingHw] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<any>(null);
+  const [loadingDiag, setLoadingDiag] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [epgPreview, setEpgPreview] = useState<any[]>([]);
+  const [loadingEpg, setLoadingEpg] = useState(false);
   const dirtyEncoderRef = useRef(false);
   const dirtyAdvRef = useRef(false);
+  const dirtySrtRef = useRef(false);
+  const dirtyUdpRef = useRef(false);
 
   const enc = liveStatus?.encoder || {};
   const [form, setForm] = useState({
@@ -112,12 +134,24 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
     renderBufferSeconds: enc.renderBufferSeconds ?? config?.renderBufferSeconds ?? 4,
     outputMode: enc.outputMode || config?.outputMode || "multi_ts",
     hlsSegmentSeconds: enc.hlsSegmentSeconds || config?.hlsSegmentSeconds || 4,
-    hlsListSize: enc.hlsListSize || config?.hlsListSize || 6,
+    hlsListSize: enc.hlsListSize || config?.hlsListSize || 10,
     ringBufferMb: enc.ringBufferMb || config?.ringBufferMb || 8,
     overlayCompositorEnabled:
       enc.overlayCompositorEnabled ?? config?.overlayCompositorEnabled ?? true,
     overlayCaptureFps: enc.overlayCaptureFps || config?.overlayCaptureFps || 4,
     overlayCaptureWidth: enc.overlayCaptureWidth ?? config?.overlayCaptureWidth ?? 0,
+  });
+
+  const [srtForm, setSrtForm] = useState({
+    mode: (liveStatus?.srt?.mode || config?.srtOutputMode || "caller") as "caller" | "listener",
+    uri: liveStatus?.srt?.uri || config?.srtOutputUri || "srt://127.0.0.1:8890",
+    latencyMs: liveStatus?.srt?.latencyMs || config?.srtLatencyMs || 120,
+  });
+
+  const [udpForm, setUdpForm] = useState({
+    host: liveStatus?.udp?.host || config?.udpMulticastHost || "239.0.0.1",
+    port: liveStatus?.udp?.port || config?.udpMulticastPort || 5000,
+    ttl: liveStatus?.udp?.ttl || config?.udpMulticastTtl || 4,
   });
 
   const [adv, setAdv] = useState({
@@ -232,16 +266,149 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         dirtyEncoderRef.current = false;
-        showNotice(label, "ok");
+        showNotice(
+          data?.deferredToDocker
+            ? "Ajustes salvos. Serão aplicados automaticamente no container Docker com GStreamer."
+            : label,
+          "ok"
+        );
         onRefresh();
       } else {
-        const err = await res.json().catch(() => ({}));
-        showNotice(err?.error || "Falha ao aplicar ajustes do encoder.", "err");
+        showNotice(data?.error || "Falha ao aplicar ajustes do encoder.", "err");
       }
     } catch {
       showNotice("Erro de comunicação ao salvar ajustes.", "err");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((p) => (p === key ? null : p)), 1800);
+    } catch {}
+  };
+
+  const loadDiagnostics = async (forceRefresh = false) => {
+    setLoadingDiag(true);
+    try {
+      const res = await fetch(`/api/live/engine/diagnostics${forceRefresh ? "?refresh=true" : ""}`);
+      if (res.ok) {
+        const data = await res.json();
+        setDiagnostics(data);
+        setHwOptions(data?.ffmpeg?.options || []);
+      }
+    } finally {
+      setLoadingDiag(false);
+    }
+  };
+
+  const loadEpgPreview = async () => {
+    setLoadingEpg(true);
+    try {
+      const res = await fetch("/api/epg.json");
+      if (res.ok) {
+        const data = await res.json();
+        const items = Array.isArray(data?.programmes) ? data.programmes : Array.isArray(data?.programs) ? data.programs : [];
+        setEpgPreview(items.slice(0, 6));
+      }
+    } finally {
+      setLoadingEpg(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "tuning" && !diagnostics) {
+      void loadDiagnostics(false);
+    }
+    if (tab === "outputs" && epgPreview.length === 0) {
+      void loadEpgPreview();
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    if (config && !dirtySrtRef.current) {
+      setSrtForm({
+        mode: (config.srtOutputMode || liveStatus?.srt?.mode || "caller") as "caller" | "listener",
+        uri: config.srtOutputUri || liveStatus?.srt?.uri || "srt://127.0.0.1:8890",
+        latencyMs: config.srtLatencyMs || liveStatus?.srt?.latencyMs || 120,
+      });
+    }
+    if (config && !dirtyUdpRef.current) {
+      setUdpForm({
+        host: config.udpMulticastHost || liveStatus?.udp?.host || "239.0.0.1",
+        port: config.udpMulticastPort || liveStatus?.udp?.port || 5000,
+        ttl: config.udpMulticastTtl || liveStatus?.udp?.ttl || 4,
+      });
+    }
+  }, [config]);
+
+  const handleStartSrt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await fetch("/api/live/srt/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(srtForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data?.error || "Falha ao iniciar saída SRT.", "err");
+      } else {
+        dirtySrtRef.current = false;
+        showNotice(data?.deferredToDocker ? data.message : "Saída SRT iniciada no worker GStreamer.", "ok");
+        onRefresh();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleStopSrt = async () => {
+    setSaving(true);
+    try {
+      await fetch("/api/live/srt/stop", { method: "POST" });
+      showNotice("Saída SRT encerrada.", "ok");
+      onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleStartUdp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await fetch("/api/live/udp/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(udpForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data?.error || "Falha ao iniciar saída UDP Multicast.", "err");
+      } else {
+        dirtyUdpRef.current = false;
+        showNotice(data?.deferredToDocker ? data.message : "Saída UDP Multicast iniciada no worker GStreamer.", "ok");
+        onRefresh();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleStopUdp = async () => {
+    setSaving(true);
+    try {
+      await fetch("/api/live/udp/stop", { method: "POST" });
+      showNotice("Saída UDP Multicast encerrada.", "ok");
+      onRefresh();
     } finally {
       setSaving(false);
     }
@@ -307,6 +474,7 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
         {(
           [
             { id: "tuning", label: "Motor ao vivo" },
+            { id: "outputs", label: "Saídas e EPG" },
             { id: "advanced", label: "Controles avançados" },
             { id: "overlays", label: "Overlays e logo VTX" },
             { id: "system", label: "Sistema" },
@@ -535,12 +703,12 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
 
               <div>
                 <label className="block text-xs text-slate-400 mb-1.5">
-                  Janela HLS ({form.hlsListSize} seg.)
+                  Janela HLS rolante ({form.hlsListSize} seg.)
                 </label>
                 <input
                   type="range"
                   min={3}
-                  max={12}
+                  max={20}
                   step={1}
                   value={form.hlsListSize}
                   onChange={(e) => updateForm({ hlsListSize: Number(e.target.value) })}
@@ -661,6 +829,390 @@ export default function VtxSettingsView({ config, liveStatus, onRefresh }: VtxSe
                 ))}
               </div>
             )}
+          </div>
+
+          {/* Dual Engine Diagnostics: GStreamer (Feed & Egress) + FFmpeg (Lightweight Tasks) */}
+          <div className="vtx-panel rounded-xl divide-y divide-[#202530]">
+            <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Diagnóstico duplo de motores</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  GStreamer 1.0 cuida do feed ao vivo, overlays e envio; FFmpeg cuida de probe, legendas, intervalos e normalização.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loadingDiag}
+                onClick={() => void loadDiagnostics(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#252B38] bg-[#171B23] hover:bg-[#1F2532] text-xs text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingDiag ? "animate-spin" : ""}`} />
+                <span>Atualizar</span>
+              </button>
+            </div>
+
+            <div className="p-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* GStreamer Card */}
+              <div className="p-4 rounded-lg border border-[#202530] bg-[#0D1016] space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-white">GStreamer 1.0 (Feed & Envio)</div>
+                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                      {diagnostics?.gstreamer?.available
+                        ? `${diagnostics.gstreamer.version} · Encoder: ${diagnostics.gstreamer.recommendedEncoder}`
+                        : "Não detectado neste ambiente"}
+                    </div>
+                  </div>
+                  <span
+                    className={`text-xs font-mono ${
+                      diagnostics?.gstreamer?.available ? "text-emerald-400" : "text-amber-400"
+                    }`}
+                  >
+                    {diagnostics?.gstreamer?.available ? "Ativo" : "Docker"}
+                  </span>
+                </div>
+
+                {diagnostics?.gstreamer?.plugins && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px] font-mono">
+                    {diagnostics.gstreamer.plugins
+                      .filter((p: any) =>
+                        [
+                          "mpegtsmux",
+                          "hlssink2",
+                          "srtsink",
+                          "udpsink",
+                          "flvmux",
+                          "rtmpsink",
+                          "rtmpsrc",
+                          "compositor",
+                          "pngdec",
+                          "x264enc",
+                          "nvh264enc",
+                          "vaapih264enc",
+                          "avenc_aac",
+                        ].includes(p.name)
+                      )
+                      .map((plugin: any) => (
+                        <div
+                          key={plugin.name}
+                          className="flex items-center justify-between gap-1 px-2 py-1 rounded border border-[#1E2430] bg-[#12151B]"
+                        >
+                          <span className="truncate text-slate-300">{plugin.name}</span>
+                          <span className={plugin.available ? "text-emerald-400" : "text-slate-600"}>
+                            {plugin.available ? "OK" : "—"}
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              {/* FFmpeg Card + Docker Command */}
+              <div className="space-y-3">
+                <div className="p-4 rounded-lg border border-[#202530] bg-[#0D1016] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-white">FFmpeg / ffprobe (Tarefas Leves)</div>
+                      <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                        {diagnostics?.ffmpeg?.available
+                          ? diagnostics.ffmpeg.version || "Instalado"
+                          : "Indisponível"}
+                      </div>
+                    </div>
+                    <span
+                      className={`text-xs font-mono ${
+                        diagnostics?.ffmpeg?.available ? "text-emerald-400" : "text-rose-400"
+                      }`}
+                    >
+                      {diagnostics?.ffmpeg?.available ? "Ativo" : "Ausente"}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Responsável por decoder de arquivos, leitura de metadados, legendas (.ass/WebVTT), detecção de intervalos e normalização em segundo plano.
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-lg border border-[#202530] bg-[#0D1016] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                      <Terminal className="w-3.5 h-3.5 text-rose-400" />
+                      Subir stack Docker (VTX + GStreamer + MediaMTX)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText("docker", "docker compose up -d --build")}
+                      className="text-[11px] text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === "docker" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedKey === "docker" ? "Copiado" : "Copiar"}</span>
+                    </button>
+                  </div>
+                  <div className="px-3 py-2 rounded bg-[#090B0E] border border-[#1E2430] font-mono text-[11px] text-emerald-300 select-all">
+                    docker compose up -d --build
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "outputs" && (
+        <div className="space-y-5">
+          {/* Rolling HLS & Direct MPEG-TS Summary */}
+          <div className="vtx-panel rounded-xl p-5 grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+            <div className="space-y-1">
+              <div className="text-sm font-semibold text-white">HLS rolante & MPEG-TS direto</div>
+              <p className="text-xs text-slate-400">
+                Janela fixa de <strong className="text-slate-200 font-mono">{form.hlsListSize}</strong> segmentos ({form.hlsSegmentSeconds}s cada) via{" "}
+                <span className="font-mono text-slate-300">hlssink2</span> com limpeza automática em disco.
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <input
+                type="range"
+                min={3}
+                max={20}
+                value={form.hlsListSize}
+                onChange={(e) => updateForm({ hlsListSize: Number(e.target.value) })}
+                className="flex-1 accent-rose-600"
+              />
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void applyConfig({ hlsListSize: form.hlsListSize, hlsSegmentSeconds: form.hlsSegmentSeconds }, "Janela HLS atualizada.")}
+                className="px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer shrink-0 disabled:opacity-50"
+              >
+                Salvar ({form.hlsListSize})
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* SRT Output */}
+            <form onSubmit={handleStartSrt} className="vtx-panel rounded-xl divide-y divide-[#202530]">
+              <div className="p-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Radio className="w-4 h-4 text-rose-500" />
+                  <h3 className="text-sm font-semibold text-white">Saída SRT</h3>
+                </div>
+                <span className={`text-xs font-mono ${liveStatus?.srt?.running ? "text-emerald-400" : liveStatus?.srt?.active ? "text-amber-400" : "text-slate-500"}`}>
+                  {liveStatus?.srt?.running ? "Ativo" : liveStatus?.srt?.active ? "Aguardando Docker" : "Desligado"}
+                </span>
+              </div>
+              <div className="p-4 space-y-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1.5">URI SRT</label>
+                  <input
+                    type="text"
+                    value={srtForm.uri}
+                    onChange={(e) => {
+                      dirtySrtRef.current = true;
+                      setSrtForm((p) => ({ ...p, uri: e.target.value }));
+                    }}
+                    placeholder="srt://destino.exemplo:8890"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-md vtx-input"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1.5">Modo</label>
+                    <select
+                      value={srtForm.mode}
+                      onChange={(e) => {
+                        dirtySrtRef.current = true;
+                        setSrtForm((p) => ({ ...p, mode: e.target.value as "caller" | "listener" }));
+                      }}
+                      className="w-full px-3 py-2 text-xs rounded-md vtx-input"
+                    >
+                      <option value="caller">Caller (enviar)</option>
+                      <option value="listener">Listener (aguardar)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1.5">Latência (ms)</label>
+                    <input
+                      type="number"
+                      min={20}
+                      max={5000}
+                      value={srtForm.latencyMs}
+                      onChange={(e) => {
+                        dirtySrtRef.current = true;
+                        setSrtForm((p) => ({ ...p, latencyMs: Number(e.target.value) }));
+                      }}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md vtx-input"
+                    />
+                  </div>
+                </div>
+                {liveStatus?.srt?.lastError && (
+                  <div className="text-[11px] text-amber-300">{liveStatus.srt.lastError}</div>
+                )}
+              </div>
+              <div className="p-4 flex justify-end gap-2">
+                {liveStatus?.srt?.active && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleStopSrt}
+                    className="px-3 py-1.5 rounded-md border border-rose-500/40 text-rose-300 hover:bg-rose-950/30 text-xs cursor-pointer"
+                  >
+                    Parar SRT
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-3.5 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {liveStatus?.srt?.active ? "Atualizar SRT" : "Iniciar SRT"}
+                </button>
+              </div>
+            </form>
+
+            {/* UDP Multicast Output */}
+            <form onSubmit={handleStartUdp} className="vtx-panel rounded-xl divide-y divide-[#202530]">
+              <div className="p-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Tv className="w-4 h-4 text-rose-500" />
+                  <h3 className="text-sm font-semibold text-white">Saída UDP Multicast</h3>
+                </div>
+                <span className={`text-xs font-mono ${liveStatus?.udp?.running ? "text-emerald-400" : liveStatus?.udp?.active ? "text-amber-400" : "text-slate-500"}`}>
+                  {liveStatus?.udp?.running ? "Ativo" : liveStatus?.udp?.active ? "Aguardando Docker" : "Desligado"}
+                </span>
+              </div>
+              <div className="p-4 space-y-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1.5">IP Multicast / Unicast</label>
+                  <input
+                    type="text"
+                    value={udpForm.host}
+                    onChange={(e) => {
+                      dirtyUdpRef.current = true;
+                      setUdpForm((p) => ({ ...p, host: e.target.value }));
+                    }}
+                    placeholder="239.0.0.1"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-md vtx-input"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1.5">Porta UDP</label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={udpForm.port}
+                      onChange={(e) => {
+                        dirtyUdpRef.current = true;
+                        setUdpForm((p) => ({ ...p, port: Number(e.target.value) }));
+                      }}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md vtx-input"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1.5">TTL</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={64}
+                      value={udpForm.ttl}
+                      onChange={(e) => {
+                        dirtyUdpRef.current = true;
+                        setUdpForm((p) => ({ ...p, ttl: Number(e.target.value) }));
+                      }}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md vtx-input"
+                    />
+                  </div>
+                </div>
+                {liveStatus?.udp?.lastError && (
+                  <div className="text-[11px] text-amber-300">{liveStatus.udp.lastError}</div>
+                )}
+              </div>
+              <div className="p-4 flex justify-end gap-2">
+                {liveStatus?.udp?.active && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleStopUdp}
+                    className="px-3 py-1.5 rounded-md border border-rose-500/40 text-rose-300 hover:bg-rose-950/30 text-xs cursor-pointer"
+                  >
+                    Parar UDP
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-3.5 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {liveStatus?.udp?.active ? "Atualizar UDP" : "Iniciar UDP"}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* XMLTV EPG & IPTV Playlist */}
+          <div className="vtx-panel rounded-xl divide-y divide-[#202530]">
+            <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Guia EPG XMLTV & Playlist M3U</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Compatível com Kodi, Tivimate, VLC e IPTV Smarters. Enriquecido automaticamente com capas e ClassInd do TMDb.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loadingEpg}
+                onClick={() => void loadEpgPreview()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#252B38] bg-[#171B23] hover:bg-[#1F2532] text-xs text-slate-200 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingEpg ? "animate-spin" : ""}`} />
+                <span>Atualizar prévia</span>
+              </button>
+            </div>
+            <div className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3">
+              {[
+                { key: "xmltv", label: "EPG XMLTV", url: `${window.location.origin}/epg.xml` },
+                { key: "epgjson", label: "EPG JSON", url: `${window.location.origin}/api/epg.json` },
+                { key: "m3u", label: "Lista IPTV M3U", url: `${window.location.origin}/api/live.m3u` },
+              ].map((item) => (
+                <div
+                  key={item.key}
+                  className="px-3 py-2.5 rounded-lg border border-[#202530] bg-[#0D1016] flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-200">{item.label}</div>
+                    <div className="text-[11px] font-mono text-slate-500 truncate">{item.url}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyText(item.key, item.url)}
+                    className="p-1.5 rounded border border-[#252B38] bg-[#171B23] hover:bg-[#202530] text-slate-200 shrink-0 cursor-pointer"
+                  >
+                    {copiedKey === item.key ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="p-4 space-y-1.5">
+              <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold mb-2">
+                Próximas entradas no guia
+              </div>
+              {epgPreview.length === 0 ? (
+                <div className="text-xs text-slate-500">Nenhuma entrada programada no momento.</div>
+              ) : (
+                epgPreview.map((prog: any, i: number) => (
+                  <div key={`${prog.start}-${i}`} className="flex items-center justify-between gap-3 text-xs py-1 border-b border-[#1A1F28] last:border-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                        {prog.start ? new Date(prog.start).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "--:--"}
+                      </span>
+                      <span className="text-slate-200 truncate">{prog.title}</span>
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-500 shrink-0">{prog.rating || "L"}</span>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </div>
       )}

@@ -37,6 +37,15 @@ import {
 import { VtxMpegtsHub } from "./mpegtsHub.js";
 import { VtxMediaNormalizer } from "./normalizer.js";
 import {
+  buildGstreamerObsIngestArgs,
+  detectGstreamerRuntime,
+  getMcrWorkerInfo,
+  isValidSrtUri,
+  isValidUdpMulticastHost,
+  maskStreamUri,
+  resolveGstreamerVideoEncoder,
+} from "./gstreamer.js";
+import {
   buildSegmentWebVtt,
   extractWebVttCues,
   inspectMediaSubtitles,
@@ -152,7 +161,7 @@ export class BroadcastEngine {
     cpuThreads: 0,
     outputMode: "multi_ts" as "multi_ts" | "hls_only",
     hlsSegmentSeconds: 4 as 2 | 4 | 6 | 10,
-    hlsListSize: 6,
+    hlsListSize: 10,
     ringBufferMb: 8,
     overlayCompositorEnabled: true,
     overlayCaptureFps: 6,
@@ -178,6 +187,22 @@ export class BroadcastEngine {
     speed: "0x",
     lastError: null as string | null,
     process: null as ReturnType<typeof spawn> | null,
+  };
+
+  private srtState = {
+    active: false,
+    mode: "caller" as "caller" | "listener",
+    uri: "",
+    latencyMs: 120,
+    lastError: null as string | null,
+  };
+
+  private udpState = {
+    active: false,
+    host: "239.0.0.1",
+    port: 5000,
+    ttl: 4,
+    lastError: null as string | null,
   };
 
   private programMode: ProgramMode = "auto";
@@ -260,7 +285,7 @@ export class BroadcastEngine {
     if (!cfg.encoderPreset) cfgPatch.encoderPreset = "ultrafast";
     if (!cfg.outputMode) cfgPatch.outputMode = "multi_ts";
     if (!cfg.hlsSegmentSeconds) cfgPatch.hlsSegmentSeconds = 4;
-    if (!cfg.hlsListSize) cfgPatch.hlsListSize = 6;
+    if (!cfg.hlsListSize) cfgPatch.hlsListSize = 10;
     if (!cfg.ringBufferMb) cfgPatch.ringBufferMb = 8;
     if (cfg.overlayCompositorEnabled === undefined) cfgPatch.overlayCompositorEnabled = true;
     if (!cfg.overlayCaptureFps) cfgPatch.overlayCaptureFps = 5;
@@ -322,7 +347,7 @@ export class BroadcastEngine {
       updated.hlsSegmentSeconds === 10
         ? updated.hlsSegmentSeconds
         : 4;
-    this.broadcastState.hlsListSize = Math.max(3, Math.min(12, Math.round(Number(updated.hlsListSize) || 6)));
+    this.broadcastState.hlsListSize = Math.max(3, Math.min(20, Math.round(Number(updated.hlsListSize) || 10)));
     this.broadcastState.ringBufferMb = Math.max(2, Math.min(64, Math.round(Number(updated.ringBufferMb) || 8)));
     this.broadcastState.overlayCompositorEnabled = updated.overlayCompositorEnabled !== false;
     this.broadcastState.overlayCaptureFps = Math.max(1, Math.min(30, Math.round(Number(updated.overlayCaptureFps) || 6)));
@@ -333,6 +358,16 @@ export class BroadcastEngine {
       ? Math.max(0, Math.min(10, Math.round(rawBufSec)))
       : 2;
     this.rtmpState.preset = (updated.rtmpPushPreset || "720p") as "480p" | "720p" | "1080p";
+
+    this.srtState.active = Boolean(updated.srtOutputEnabled && updated.srtOutputUri);
+    this.srtState.mode = updated.srtOutputMode === "listener" ? "listener" : "caller";
+    this.srtState.uri = String(updated.srtOutputUri || "");
+    this.srtState.latencyMs = Math.max(20, Math.min(5000, Math.round(Number(updated.srtLatencyMs) || 120)));
+
+    this.udpState.active = Boolean(updated.udpOutputEnabled && updated.udpMulticastHost);
+    this.udpState.host = String(updated.udpMulticastHost || "239.0.0.1");
+    this.udpState.port = Math.max(1024, Math.min(65535, Math.round(Number(updated.udpMulticastPort) || 5000)));
+    this.udpState.ttl = Math.max(1, Math.min(64, Math.round(Number(updated.udpMulticastTtl) || 4)));
 
     this.obsIngestState.enabled = updated.rtmpIngestEnabled !== false;
     this.obsIngestState.port = Math.max(1024, Math.min(65535, Math.round(Number(updated.rtmpIngestPort) || 1935)));
@@ -353,8 +388,12 @@ export class BroadcastEngine {
   }
 
   public startBroadcastServices() {
-    const hw = detectEncoderHardware(false);
-    if (!hw.ffmpegAvailable) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!gst.available) {
+      this.broadcastState.lastError = gst.note;
+      this.pushEngineLog(`[Worker GStreamer] ${gst.note}`);
+      return;
+    }
     const slatePath = this.resolveOfflineSlateImagePath()?.path || null;
     this.signalGenerator.configure(
       this.broadcastState.width,
@@ -368,14 +407,28 @@ export class BroadcastEngine {
       this.startMasterPipeline(false);
       this.syncMediaLayer(false);
     }
+    if (this.srtState.active && this.srtState.uri) {
+      this.mpegtsHub.startSrtOutput({
+        uri: this.srtState.uri,
+        mode: this.srtState.mode,
+        latencyMs: this.srtState.latencyMs,
+      });
+    }
+    if (this.udpState.active && this.udpState.host) {
+      this.mpegtsHub.startUdpOutput({
+        host: this.udpState.host,
+        port: this.udpState.port,
+        ttl: this.udpState.ttl,
+      });
+    }
     if (this.obsIngestState.enabled && !this.obsIngestState.proc) {
       this.startObsIngestListener();
     }
   }
 
   public startCompositorDelayed() {
-    const hw = detectEncoderHardware(false);
-    if (!hw.ffmpegAvailable || !this.overlayCompositor.isAvailable()) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!gst.available || !this.overlayCompositor.isAvailable()) return;
     if (!this.broadcastState.overlayCompositorEnabled) return;
     setTimeout(() => {
       if (!this.broadcastState.overlayCompositorEnabled) return;
@@ -1307,8 +1360,12 @@ export class BroadcastEngine {
       clearTimeout(this.masterRestartTimer);
       this.masterRestartTimer = null;
     }
-    const hw = detectEncoderHardware(false);
-    if (!hw.ffmpegAvailable || !this.broadcastState.active) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!gst.available) {
+      this.broadcastState.lastError = gst.note;
+      return;
+    }
+    if (!this.broadcastState.active) return;
 
     if (clearExisting) {
       this.clearHlsDirectory(this.generation);
@@ -1336,7 +1393,8 @@ export class BroadcastEngine {
       safeSoftwareFallback: this.useSafeSoftwareFallback,
       cpuThreads: this.broadcastState.cpuThreads,
     });
-    this.broadcastState.activeCodec = encoderSpec.codec;
+    const activeGstEncoder = resolveGstreamerVideoEncoder(this.broadcastState.hardware, gst);
+    this.broadcastState.activeCodec = activeGstEncoder;
 
     if (this.broadcastState.overlayCompositorEnabled) {
       this.overlayCompositor.setLiveCaptureLimits({
@@ -1376,7 +1434,11 @@ export class BroadcastEngine {
       encoderPreInputArgs: encoderSpec.preInputArgs,
       encoderPostFilterSuffix: encoderSpec.postFilterSuffix,
       encoderArgs: encoderSpec.encodeArgs,
-      codecName: encoderSpec.codec,
+      codecName: activeGstEncoder,
+      bitrateKbps: this.broadcastState.bitrateKbps,
+      hardware: this.broadcastState.hardware,
+      speedPreset: this.broadcastState.speedPreset,
+      cpuThreads: this.broadcastState.cpuThreads,
       audioKbps: this.broadcastState.audioKbps,
       useOverlayPipe,
       overlayWidth: compDims.width,
@@ -1644,8 +1706,12 @@ export class BroadcastEngine {
    */
   private startExternalRtmpRelay() {
     this.killRtmpProcess();
-    const hw = detectEncoderHardware(false);
-    if (!this.rtmpState.active || !this.rtmpState.targetUrl || !hw.ffmpegAvailable) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!this.rtmpState.active || !this.rtmpState.targetUrl) return;
+    if (!gst.available) {
+      this.rtmpState.lastError = "GStreamer (gst-launch-1.0) ausente — disponível no container Docker.";
+      return;
+    }
 
     this.rtmpState.lastError = null;
     this.rtmpState.currentTitle = this.broadcastState.currentTitle;
@@ -1653,64 +1719,7 @@ export class BroadcastEngine {
       this.mpegtsHub.startRtmpRelay(this.rtmpState.targetUrl);
       return;
     }
-
-    this.rtmpState.lastError = null;
-    this.rtmpState.currentTitle = this.broadcastState.currentTitle;
-    const sourceHls = `http://127.0.0.1:${this.deps.port}/live/hls/video.m3u8`;
-
-    const args = [
-      "-hide_banner",
-      "-loglevel",
-      "warning",
-      "-stats",
-      "-re",
-      "-live_start_index",
-      "-2",
-      "-i",
-      sourceHls,
-      "-c",
-      "copy",
-      "-flvflags",
-      "no_duration_filesize",
-      "-f",
-      "flv",
-      this.rtmpState.targetUrl,
-    ];
-
-    try {
-      const proc = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
-      this.rtmpState.process = proc;
-      proc.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        const fpsMatch = text.match(/fps=\s*([\d.]+)/);
-        const brMatch = text.match(/bitrate=\s*([^\s]+)/);
-        const spMatch = text.match(/speed=\s*([^\s]+)/);
-        if (fpsMatch) this.rtmpState.fps = fpsMatch[1];
-        if (brMatch) this.rtmpState.bitrate = brMatch[1];
-        if (spMatch) this.rtmpState.speed = spMatch[1];
-        if (/error|failed|refused|invalid|cannot/i.test(text)) {
-          this.rtmpState.lastError = (text.trim().split(/\r?\n/).pop() || text.trim()).slice(0, 180);
-        }
-      });
-      proc.on("error", (err) => {
-        this.rtmpState.lastError = err.message;
-        this.rtmpState.active = false;
-        this.rtmpState.startedAt = null;
-        if (this.rtmpState.process === proc) this.rtmpState.process = null;
-      });
-      proc.on("close", (code) => {
-        if (this.rtmpState.process === proc) this.rtmpState.process = null;
-        if (this.rtmpState.active && code !== 0 && code !== null) {
-          setTimeout(() => {
-            if (this.rtmpState.active && !this.rtmpState.process) this.startExternalRtmpRelay();
-          }, 3000);
-        }
-      });
-    } catch (err: any) {
-      this.rtmpState.lastError = err.message || "Falha ao iniciar retransmissão RTMP";
-      this.rtmpState.active = false;
-      this.rtmpState.startedAt = null;
-    }
+    this.rtmpState.lastError = "Ative o modo Multi-protocolo (TS) para enviar RTMP via GStreamer.";
   }
 
   private killObsIngestProcess() {
@@ -1750,9 +1759,14 @@ export class BroadcastEngine {
    */
   private startObsIngestListener() {
     this.killObsIngestProcess();
-    const hw = detectEncoderHardware(false);
-    if (!this.obsIngestState.enabled || !hw.ffmpegAvailable) return;
+    const gst = detectGstreamerRuntime(false);
+    if (!this.obsIngestState.enabled) return;
+    if (!gst.available) {
+      this.obsIngestState.lastError = "GStreamer (gst-launch-1.0) ausente — ingestão OBS ativa no container Docker com MediaMTX.";
+      return;
+    }
 
+    const workerInfo = getMcrWorkerInfo();
     const port = this.obsIngestState.port;
     const key = this.obsIngestState.streamKey;
     if (!key) {
@@ -1763,7 +1777,6 @@ export class BroadcastEngine {
     const w = this.broadcastState.width;
     const h = this.broadcastState.height;
     const fps = this.broadcastState.targetFps;
-    const listenUrl = `rtmp://0.0.0.0:${port}/live/${key}`;
     const frameBytes = Math.floor((w * h * 3) / 2);
 
     const obsQueue = new RawFrameQueue({
@@ -1773,42 +1786,18 @@ export class BroadcastEngine {
     });
     this.obsIngestState.queue = obsQueue;
 
-    const args = [
-      "-hide_banner",
-      "-loglevel",
-      "warning",
-      "-nostdin",
-      "-rtmp_listen",
-      "1",
-      "-rtmp_live",
-      "live",
-      "-fflags",
-      "+genpts+discardcorrupt",
-      "-i",
-      listenUrl,
-      // Video raw -> pipe:1
-      "-map",
-      "0:v:0",
-      "-vf",
-      `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=0x0D0F12,setsar=1,fps=${fps},format=yuv420p`,
-      "-f",
-      "rawvideo",
-      "-pix_fmt",
-      "yuv420p",
-      "pipe:1",
-      // Audio raw -> pipe:3 (optional so video-only OBS streams never crash)
-      "-map",
-      "0:a:0?",
-      "-af",
-      "aresample=async=1000:first_pts=0",
-      "-f",
-      "s16le",
-      "-ar",
-      String(SAMPLE_RATE),
-      "-ac",
-      String(CHANNELS),
-      "pipe:3",
-    ];
+    const sourceUrl =
+      workerInfo.obsTransport === "srt"
+        ? `srt://0.0.0.0:${port}?mode=listener`
+        : `${workerInfo.mediamtxUrl}/${key}`;
+
+    const args = buildGstreamerObsIngestArgs({
+      transport: workerInfo.obsTransport,
+      sourceUrl,
+      width: w,
+      height: h,
+      fps,
+    });
 
     this.obsIngestState.lastError = null;
     this.obsIngestState.listening = true;
@@ -1819,9 +1808,13 @@ export class BroadcastEngine {
     this.obsIngestState.lastDataAt = 0;
 
     try {
-      const proc = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe", "pipe"] });
+      const proc = spawn("gst-launch-1.0", args, { stdio: ["ignore", "pipe", "pipe", "pipe"] });
       this.obsIngestState.proc = proc;
-      this.pushEngineLog(`[OBS RTMP] Escutando na porta ${port} (/live/••••) — decodificação direta para barramento ${w}x${h} @ ${fps}fps.`);
+      this.pushEngineLog(
+        workerInfo.obsTransport === "srt"
+          ? `[OBS SRT] Escutando via GStreamer na porta ${port} (${w}x${h} @ ${fps}fps).`
+          : `[OBS MediaMTX] Conectado ao broker via GStreamer rtmpsrc (${w}x${h} @ ${fps}fps).`
+      );
 
       const markConnected = (bytesLen: number) => {
         const now = Date.now();
@@ -1831,7 +1824,7 @@ export class BroadcastEngine {
           this.obsIngestState.connected = true;
           this.obsIngestState.connectedAt = now;
           this.obsIngestState.lastError = null;
-          this.pushEngineLog(`[OBS RTMP] Transmissão do OBS conectada na porta ${port}.`);
+          this.pushEngineLog(`[OBS] Transmissão ao vivo conectada via GStreamer.`);
           this.reconcileProgramSource();
         }
       };
@@ -2213,7 +2206,7 @@ export class BroadcastEngine {
           this.reconcileProgramSource();
         }
 
-        if (!this.signalGenerator.isMasterRunning() && !this.masterRestartTimer) {
+        if (!this.signalGenerator.isMasterRunning() && !this.masterRestartTimer && detectGstreamerRuntime(false).available) {
           this.startMasterPipeline(false);
         }
 
@@ -2399,10 +2392,88 @@ export class BroadcastEngine {
       express.static(this.hlsDir)
     );
 
+    app.get("/api/live/engine/diagnostics", (req, res) => {
+      const force = req.query.refresh === "true";
+      const gst = detectGstreamerRuntime(force);
+      const ff = detectEncoderHardware(force);
+      const worker = getMcrWorkerInfo();
+      res.json({
+        gstreamer: gst,
+        ffmpeg: {
+          available: ff.ffmpegAvailable,
+          version: ff.ffmpegVersion,
+          options: ff.hardwareOptions,
+        },
+        worker,
+        hub: this.mpegtsHub.getStats(),
+      });
+    });
+
+    // Control Plane <-> Edge Playout Worker internal RPC endpoints (optional Bearer token)
+    const verifyWorkerAuth = (req: express.Request, res: express.Response): boolean => {
+      const expected = process.env.VTX_WORKER_TOKEN?.trim();
+      if (!expected) return true;
+      const auth = String(req.headers.authorization || "");
+      const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : String(req.headers["x-vtx-worker-token"] || "");
+      if (provided !== expected) {
+        res.status(401).json({ error: "Token do worker inválido." });
+        return false;
+      }
+      return true;
+    };
+
+    app.get("/api/worker/health", (req, res) => {
+      if (!verifyWorkerAuth(req, res)) return;
+      const gst = detectGstreamerRuntime(false);
+      const ff = detectEncoderHardware(false);
+      res.json({
+        ok: true,
+        worker: getMcrWorkerInfo(),
+        gstreamerAvailable: gst.available,
+        gstreamerVersion: gst.version,
+        missingPlugins: gst.missingRequired,
+        ffmpegAvailable: ff.ffmpegAvailable,
+        broadcastActive: this.broadcastState.active,
+        masterRunning: this.signalGenerator.isMasterRunning(),
+      });
+    });
+
+    app.post("/api/worker/command", (req, res) => {
+      if (!verifyWorkerAuth(req, res)) return;
+      const { action } = req.body || {};
+      if (action === "restart_master") {
+        const gst = detectGstreamerRuntime(false);
+        if (!gst.available) {
+          res.status(503).json({ error: gst.note });
+          return;
+        }
+        res.json({ success: true, ...this.fastRestartEncoder({ active: true }) });
+        return;
+      }
+      if (action === "stop_master") {
+        this.stopBroadcastNow();
+        res.json({ success: true });
+        return;
+      }
+      if (action === "refresh_runtime") {
+        res.json({
+          success: true,
+          gstreamer: detectGstreamerRuntime(true),
+          ffmpegAvailable: detectEncoderHardware(true).ffmpegAvailable,
+        });
+        return;
+      }
+      res.status(400).json({ error: "Ação de worker desconhecida." });
+    });
+
     app.get("/api/live/encoder/hardware", (req, res) => {
       const force = req.query.refresh === "true";
       const summary = detectEncoderHardware(force);
+      const gst = detectGstreamerRuntime(force);
       res.json({
+        gstreamerAvailable: gst.available,
+        gstreamerVersion: gst.version,
+        gstreamer: gst,
         ffmpegAvailable: summary.ffmpegAvailable,
         ffmpegVersion: summary.ffmpegVersion,
         options: summary.hardwareOptions,
@@ -2414,12 +2485,40 @@ export class BroadcastEngine {
     });
 
     app.post("/api/live/encoder/config", (req, res) => {
-      const hw = detectEncoderHardware(false);
-      if (!hw.ffmpegAvailable) {
-        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+      const gst = detectGstreamerRuntime(false);
+      const body = req.body || {};
+      // Allow persisting config even when GStreamer isn't installed in preview,
+      // returning explicit notice instead of failing silently.
+      if (!gst.available) {
+        const patch: Partial<PlayoutConfig> = {};
+        if (body.preset) patch.webTvPreset = body.preset;
+        if (body.width) patch.webTvWidth = Number(body.width);
+        if (body.height) patch.webTvHeight = Number(body.height);
+        if (body.bitrateKbps) patch.webTvBitrateKbps = Number(body.bitrateKbps);
+        if (body.fps) patch.webTvFps = body.fps;
+        if (body.audioKbps) patch.webTvAudioKbps = body.audioKbps;
+        if (body.keyintSeconds) patch.webTvKeyintSeconds = body.keyintSeconds;
+        if (body.hardware) patch.encoderHardware = body.hardware;
+        if (body.speedPreset) patch.encoderPreset = body.speedPreset;
+        if (body.cpuThreads !== undefined) patch.encoderCpuThreads = Number(body.cpuThreads);
+        if (body.outputMode) patch.outputMode = body.outputMode;
+        if (body.hlsSegmentSeconds) patch.hlsSegmentSeconds = body.hlsSegmentSeconds;
+        if (body.hlsListSize) patch.hlsListSize = Math.max(3, Math.min(20, Number(body.hlsListSize)));
+        if (body.ringBufferMb) patch.ringBufferMb = Number(body.ringBufferMb);
+        if (body.overlayCompositorEnabled !== undefined) patch.overlayCompositorEnabled = Boolean(body.overlayCompositorEnabled);
+        if (body.overlayCaptureFps) patch.overlayCaptureFps = Number(body.overlayCaptureFps);
+        if (body.overlayCaptureWidth !== undefined) patch.overlayCaptureWidth = Number(body.overlayCaptureWidth);
+        this.deps.db.updateConfig(patch);
+        this.loadConfigIntoState();
+        res.json({
+          success: true,
+          deferredToDocker: true,
+          message: "Configurações salvas. Serão aplicadas no feed ao vivo assim que o GStreamer iniciar no Docker.",
+          encoder: this.getEncoderSnapshot(),
+          generation: this.generation,
+        });
         return;
       }
-      const body = req.body || {};
       const result = this.fastRestartEncoder({
         preset: body.preset,
         width: body.width,
@@ -2534,9 +2633,9 @@ export class BroadcastEngine {
     });
 
     app.post("/api/live/encoder/restart", (_req, res) => {
-      const hw = detectEncoderHardware(false);
-      if (!hw.ffmpegAvailable) {
-        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+      const gst = detectGstreamerRuntime(false);
+      if (!gst.available) {
+        res.status(503).json({ error: gst.note });
         return;
       }
       res.json({ success: true, ...this.fastRestartEncoder({ active: true }) });
@@ -2551,6 +2650,8 @@ export class BroadcastEngine {
       const activeItem = np.isBreakActive ? np.currentBreakAsset : np.currentContent;
       const hlsReady = Boolean(this.buildAnnotatedHlsPlaylist());
       const hw = detectEncoderHardware(false);
+      const gst = detectGstreamerRuntime(false);
+      const worker = getMcrWorkerInfo();
       const sigStats = this.signalGenerator.getStats();
 
       const layerLabel =
@@ -2561,6 +2662,10 @@ export class BroadcastEngine {
             : "Fora do Ar";
 
       res.json({
+        gstreamerAvailable: gst.available,
+        gstreamerVersion: gst.version,
+        gstreamer: gst,
+        worker,
         ffmpegAvailable: hw.ffmpegAvailable,
         ffmpegVersion: hw.ffmpegVersion,
         generation: this.generation,
@@ -2660,6 +2765,23 @@ export class BroadcastEngine {
           ccInM3u8: cfg.subtitlesCcInM3u8 !== false,
         },
         hub: this.mpegtsHub.getStats(),
+        srt: {
+          active: this.srtState.active,
+          running: this.mpegtsHub.isSrtRunning(),
+          mode: this.srtState.mode,
+          uri: this.srtState.uri,
+          uriMasked: maskStreamUri(this.srtState.uri),
+          latencyMs: this.srtState.latencyMs,
+          lastError: this.mpegtsHub.getStats().srtLastError || this.srtState.lastError,
+        },
+        udp: {
+          active: this.udpState.active,
+          running: this.mpegtsHub.isUdpRunning(),
+          host: this.udpState.host,
+          port: this.udpState.port,
+          ttl: this.udpState.ttl,
+          lastError: this.mpegtsHub.getStats().udpLastError || this.udpState.lastError,
+        },
         normalizer: {
           running: this.normalizer.getStatus().running,
           queueLength: this.normalizer.getStatus().queueLength,
@@ -2667,6 +2789,8 @@ export class BroadcastEngine {
         urls: {
           hlsUrl: `${origin}/live/hls/stream.m3u8`,
           mpegtsUrl: `${origin}/live/stream.ts`,
+          epgUrl: `${origin}/epg.xml`,
+          epgJsonUrl: `${origin}/api/epg.json`,
           livePage: `${origin}/live`,
         },
       });
@@ -2770,9 +2894,9 @@ export class BroadcastEngine {
     });
 
     app.post("/api/live/broadcast/start", (req, res) => {
-      const hw = detectEncoderHardware(false);
-      if (!hw.ffmpegAvailable) {
-        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+      const gst = detectGstreamerRuntime(false);
+      if (!gst.available) {
+        res.status(503).json({ error: gst.note });
         return;
       }
       const { preset, width, height, bitrateKbps, fps, audioKbps, keyintSeconds, hardware, speedPreset } =
@@ -2803,10 +2927,86 @@ export class BroadcastEngine {
       res.json({ success: true });
     });
 
+    app.post("/api/live/srt/start", (req, res) => {
+      const { uri, mode, latencyMs } = req.body || {};
+      const cleanUri = String(uri || this.srtState.uri || "").trim();
+      const safeMode: "caller" | "listener" = mode === "listener" ? "listener" : "caller";
+      const safeLatency = Math.max(20, Math.min(5000, Math.round(Number(latencyMs) || 120)));
+      if (!isValidSrtUri(cleanUri)) {
+        res.status(400).json({ error: "URI SRT inválida. Use srt://host:porta" });
+        return;
+      }
+      this.srtState.uri = cleanUri;
+      this.srtState.mode = safeMode;
+      this.srtState.latencyMs = safeLatency;
+      this.srtState.active = true;
+      this.srtState.lastError = null;
+      this.deps.db.updateConfig({
+        srtOutputEnabled: true,
+        srtOutputMode: safeMode,
+        srtOutputUri: cleanUri,
+        srtLatencyMs: safeLatency,
+      });
+      const gst = detectGstreamerRuntime(false);
+      if (!gst.available) {
+        this.srtState.lastError = "Salvo. Ativo automaticamente quando o GStreamer iniciar no Docker.";
+        res.json({ success: true, deferredToDocker: true, message: this.srtState.lastError });
+        return;
+      }
+      this.mpegtsHub.startSrtOutput({ uri: cleanUri, mode: safeMode, latencyMs: safeLatency });
+      res.json({ success: true, uriMasked: maskStreamUri(cleanUri), mode: safeMode, latencyMs: safeLatency });
+    });
+
+    app.post("/api/live/srt/stop", (_req, res) => {
+      this.srtState.active = false;
+      this.srtState.lastError = null;
+      this.deps.db.updateConfig({ srtOutputEnabled: false });
+      this.mpegtsHub.stopSrtOutput();
+      res.json({ success: true });
+    });
+
+    app.post("/api/live/udp/start", (req, res) => {
+      const { host, port, ttl } = req.body || {};
+      const cleanHost = String(host || this.udpState.host || "").trim();
+      const safePort = Math.max(1024, Math.min(65535, Math.round(Number(port) || 5000)));
+      const safeTtl = Math.max(1, Math.min(64, Math.round(Number(ttl) || 4)));
+      if (!isValidUdpMulticastHost(cleanHost)) {
+        res.status(400).json({ error: "Endereço IP multicast/UDP inválido (ex.: 239.0.0.1)." });
+        return;
+      }
+      this.udpState.host = cleanHost;
+      this.udpState.port = safePort;
+      this.udpState.ttl = safeTtl;
+      this.udpState.active = true;
+      this.udpState.lastError = null;
+      this.deps.db.updateConfig({
+        udpOutputEnabled: true,
+        udpMulticastHost: cleanHost,
+        udpMulticastPort: safePort,
+        udpMulticastTtl: safeTtl,
+      });
+      const gst = detectGstreamerRuntime(false);
+      if (!gst.available) {
+        this.udpState.lastError = "Salvo. Ativo automaticamente quando o GStreamer iniciar no Docker.";
+        res.json({ success: true, deferredToDocker: true, message: this.udpState.lastError });
+        return;
+      }
+      this.mpegtsHub.startUdpOutput({ host: cleanHost, port: safePort, ttl: safeTtl });
+      res.json({ success: true, host: cleanHost, port: safePort, ttl: safeTtl });
+    });
+
+    app.post("/api/live/udp/stop", (_req, res) => {
+      this.udpState.active = false;
+      this.udpState.lastError = null;
+      this.deps.db.updateConfig({ udpOutputEnabled: false });
+      this.mpegtsHub.stopUdpOutput();
+      res.json({ success: true });
+    });
+
     app.post("/api/live/rtmp/start", (req, res) => {
-      const hw = detectEncoderHardware(false);
-      if (!hw.ffmpegAvailable) {
-        res.status(503).json({ error: "FFmpeg não está disponível neste servidor." });
+      const gst = detectGstreamerRuntime(false);
+      if (!gst.available) {
+        res.status(503).json({ error: gst.note });
         return;
       }
       const { rtmpUrl, url, preset } = req.body || {};

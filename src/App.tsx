@@ -228,7 +228,7 @@ export default function App() {
   };
 
   const buildVersionText =
-    typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "7.0.0 • dev";
+    typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "8.0.0 • dev";
 
   return (
     <div className="min-h-screen bg-[#0B0D11] text-slate-100 flex flex-col font-sans">

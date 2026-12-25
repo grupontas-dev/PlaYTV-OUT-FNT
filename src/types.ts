@@ -154,6 +154,16 @@ export interface PlayoutConfig {
   autoLaunchServices?: Record<string, boolean>;
   offlineSlateUpdatedAt?: number;
 
+  // Saídas Broadcast Multi-Protocolo (GStreamer / MCRFlow)
+  srtOutputEnabled?: boolean;
+  srtOutputMode?: "caller" | "listener";
+  srtOutputUri?: string;
+  srtLatencyMs?: number;
+  udpOutputEnabled?: boolean;
+  udpMulticastHost?: string;
+  udpMulticastPort?: number;
+  udpMulticastTtl?: number;
+
   // Sistema de Legendas (Forçadas/Músicas na Tela + CC no .m3u8)
   subtitlesBurnForced?: boolean;
   subtitlesBurnAllDialogue?: boolean;

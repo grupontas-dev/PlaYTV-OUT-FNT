@@ -6,13 +6,14 @@
 import React, { useState, lazy } from "react";
 import type { Asset, Content, NowPlayingState, PlaylistScheduleItem, Series } from "../../types.js";
 
+const VtxTimeline24h = lazy(() => import("./VtxTimeline24h.js"));
 const SchedulesGrid = lazy(() => import("../SchedulesGrid.js"));
 const VisualScheduleGrid = lazy(() => import("../VisualScheduleGrid.js"));
 const PlaylistsManager = lazy(() => import("../PlaylistsManager.js"));
 const ProgramScheduler = lazy(() => import("../ProgramScheduler.js"));
 const AssetsLibrary = lazy(() => import("../AssetsLibrary.js"));
 
-type ScheduleTab = "queue" | "grid" | "playlists" | "rules" | "breaks";
+type ScheduleTab = "timeline" | "queue" | "grid" | "playlists" | "rules" | "breaks";
 
 interface VtxScheduleViewProps {
   schedules: (PlaylistScheduleItem & { content: Content | null; series?: Series | null })[];
@@ -29,13 +30,14 @@ export default function VtxScheduleView({
   nowPlaying,
   onRefresh,
 }: VtxScheduleViewProps) {
-  const [tab, setTab] = useState<ScheduleTab>("queue");
+  const [tab, setTab] = useState<ScheduleTab>("timeline");
 
   return (
     <div className="space-y-5">
       <div className="flex items-center gap-5 border-b border-[#222732] overflow-x-auto">
         {(
           [
+            { id: "timeline", label: "Timeline 24/7" },
             { id: "queue", label: "Fila imediata" },
             { id: "grid", label: "Grade horária" },
             { id: "playlists", label: "Playlists" },
@@ -59,6 +61,14 @@ export default function VtxScheduleView({
         })}
       </div>
 
+      {tab === "timeline" && (
+        <VtxTimeline24h
+          schedules={schedules}
+          contents={contents}
+          nowPlaying={nowPlaying}
+          onRefresh={onRefresh}
+        />
+      )}
       {tab === "queue" && (
         <SchedulesGrid
           scheduleItems={schedules}

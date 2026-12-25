@@ -1,0 +1,46 @@
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: vtx-mediamtx
+    restart: unless-stopped
+    ports:
+      - "1935:1935"
+    volumes:
+      - ./docker/mediamtx.yml:/mediamtx.yml:ro
+
+  vtx-playout:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vtx-playout
+    restart: unless-stopped
+    depends_on:
+      - mediamtx
+    ports:
+      - "3000:3000"
+      - "8890:8890/udp"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - VTX_MODE=all
+      - VTX_WORKER_ID=vtx-edge-01
+      - VTX_WORKER_TOKEN=${VTX_WORKER_TOKEN:-}
+      - MEDIAMTX_RTMP_URL=rtmp://mediamtx:1935/live
+      - VTX_OBS_MODE=rtmp_mediamtx
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
+      - CHROMIUM_PATH=/usr/bin/chromium
+    volumes:
+      - ./data:/app/data
+      - ./media:/media:ro
+    # Descomente para aceleracao Intel/AMD VAAPI:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    #
+    # Descomente para aceleracao NVIDIA NVENC:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu, video]
