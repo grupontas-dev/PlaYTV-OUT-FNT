@@ -184,6 +184,7 @@ function getProfileCandidates(
               "-tune", "ll",
               "-rc", "cbr",
               "-b:v", vBitrate,
+              "-minrate", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
               "-r", String(fps),
@@ -227,7 +228,9 @@ function getProfileCandidates(
             encodeArgs: [
               "-c:v", "h264_qsv",
               "-preset", qsvPreset,
+              "-look_ahead", "0",
               "-b:v", vBitrate,
+              "-minrate", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
               "-r", String(fps),
@@ -291,7 +294,9 @@ function getProfileCandidates(
               "-c:v", "h264_amf",
               "-usage", "transcoding",
               "-quality", amfQuality,
+              "-rc", "cbr",
               "-b:v", vBitrate,
+              "-minrate", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
               "-r", String(fps),
@@ -333,6 +338,7 @@ function getProfileCandidates(
             encodeArgs: [
               "-c:v", "h264_vaapi",
               "-b:v", vBitrate,
+              "-minrate", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
               "-r", String(fps),
@@ -354,6 +360,7 @@ function getProfileCandidates(
             encodeArgs: [
               "-c:v", "h264_videotoolbox",
               "-b:v", vBitrate,
+              "-minrate", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
               "-r", String(fps),
@@ -379,9 +386,11 @@ function getProfileCandidates(
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
                 "-threads", String(cpuThreads),
-                "-crf", "23",
+                "-b:v", vBitrate,
+                "-minrate", vBitrate,
                 "-maxrate", vMaxrate,
                 "-bufsize", vBufsize,
+                "-x264-params", "nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1",
                 "-r", String(fps),
                 "-g", String(gop),
                 "-pix_fmt", "yuv420p",
@@ -411,8 +420,8 @@ function getProfileCandidates(
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
               "-x264-params", useZeroLatency
-                ? "nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:bframes=0:rc-lookahead=0:open-gop=0"
-                : "nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:open-gop=0",
+                ? "nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:bframes=0:rc-lookahead=0:open-gop=0:deblock=0,0:aq-mode=1:aq-strength=0.8"
+                : "nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:open-gop=0:deblock=0,0:aq-mode=1:aq-strength=0.8",
               "-r", String(fps),
               "-g", String(gop),
               "-keyint_min", String(gop),

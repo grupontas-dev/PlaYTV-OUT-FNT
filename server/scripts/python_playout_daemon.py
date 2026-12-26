@@ -243,7 +243,7 @@ class PlayoutDaemon:
                 safe_tag = "img"
         out_path = os.path.join(
             self.cache_dir,
-            f"slate_{self.width}x{self.height}_{self.fps}_{safe_tag}.ts",
+            f"slate_v2_{self.width}x{self.height}_{self.fps}_{safe_tag}.ts",
         )
         if not os.path.exists(out_path) or os.path.getsize(out_path) < 4096:
             cmd = [
@@ -271,25 +271,29 @@ class PlayoutDaemon:
                 "-t",
                 "2",
                 "-vf",
-                f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+                f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease:flags=lanczos,"
                 f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=0x0A0C10,"
                 f"setsar=1,fps={self.fps},format=yuv420p",
                 "-c:v",
                 "libx264",
                 "-preset",
-                "ultrafast",
+                "veryfast",
+                "-crf",
+                "14",
                 "-tune",
-                "zerolatency",
+                "stillimage",
+                "-profile:v",
+                "high",
                 "-g",
                 str(self.fps),
                 "-keyint_min",
                 str(self.fps),
-                "-b:v",
-                "600k",
+                "-x264-params",
+                "aq-mode=2:aq-strength=1.0:deblock=0,0",
                 "-c:a",
                 "aac",
                 "-b:a",
-                "128k",
+                "192k",
                 "-ar",
                 str(SAMPLE_RATE),
                 "-ac",
@@ -386,40 +390,67 @@ class PlayoutDaemon:
         except Exception:
             pass
 
-    def _overlay_tcp_server_loop(
-        self, proc: subprocess.Popen, srv_sock: socket.socket, my_gen: int, pipe_fps: int
+    def _overlay_http_server_loop(
+        self, proc_ref: Dict[str, Optional[subprocess.Popen]], srv_sock: socket.socket, my_gen: int, pipe_fps: int
     ) -> None:
-        """Windows-safe overlay pipe using a local loopback TCP socket (no pass_fds required)."""
+        """Windows-safe live overlay stream via loopback HTTP/1.0 image2pipe (no pass_fds, no tcp:// quirks)."""
         interval = 1.0 / max(1, pipe_fps)
-        conn: Optional[socket.socket] = None
         try:
-            srv_sock.settimeout(5.0)
-            conn, _ = srv_sock.accept()
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.settimeout(2.0)
-            prime = self._refresh_overlay_cache()
-            if prime:
-                conn.sendall(prime)
-            while self.running and self.master_gen == my_gen and proc.poll() is None:
-                t0 = time.monotonic()
-                frame = self._refresh_overlay_cache()
-                if frame:
-                    try:
-                        conn.sendall(frame)
-                    except (BrokenPipeError, ConnectionError, OSError, socket.timeout):
-                        break
-                elapsed = time.monotonic() - t0
-                sleep_s = interval - elapsed
-                if sleep_s > 0.005:
-                    time.sleep(sleep_s)
-        except Exception:
-            pass
-        finally:
-            if conn is not None:
+            srv_sock.settimeout(1.0)
+            while self.running and self.master_gen == my_gen:
+                p = proc_ref.get("proc")
+                if p is not None and p.poll() is not None:
+                    break
                 try:
-                    conn.close()
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    conn.settimeout(3.0)
+                    req_buf = b""
+                    while b"\r\n\r\n" not in req_buf and len(req_buf) < 8192:
+                        chunk = conn.recv(1024)
+                        if not chunk:
+                            break
+                        req_buf += chunk
+                    # Use blocking writes so brief FFmpeg stalls never kill the overlay stream
+                    conn.settimeout(None)
+                    conn.sendall(
+                        b"HTTP/1.0 200 OK\r\n"
+                        b"Content-Type: image/png\r\n"
+                        b"Cache-Control: no-cache, no-store\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                    prime = self._refresh_overlay_cache()
+                    if prime:
+                        conn.sendall(prime)
+                    while self.running and self.master_gen == my_gen:
+                        cur_p = proc_ref.get("proc")
+                        if cur_p is not None and cur_p.poll() is not None:
+                            break
+                        t0 = time.monotonic()
+                        frame = self._refresh_overlay_cache()
+                        if frame:
+                            try:
+                                conn.sendall(frame)
+                            except (BrokenPipeError, ConnectionError, OSError):
+                                break
+                        elapsed = time.monotonic() - t0
+                        sleep_s = interval - elapsed
+                        if sleep_s > 0.005:
+                            time.sleep(sleep_s)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        finally:
             try:
                 srv_sock.close()
             except Exception:
@@ -556,8 +587,14 @@ class PlayoutDaemon:
                 "zerolatency",
                 "-g",
                 str(self.fps),
-                "-b:v",
-                f"{min(8000, max(2500, self.bitrate_kbps + 800))}k",
+                "-crf",
+                "16",
+                "-maxrate",
+                "16000k",
+                "-bufsize",
+                "16000k",
+                "-x264-params",
+                "deblock=0,0:aq-mode=1:aq-strength=0.8",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -763,6 +800,7 @@ class PlayoutDaemon:
         is_windows = os.name == "nt"
         read_fd = write_fd = -1
         overlay_srv_sock: Optional[socket.socket] = None
+        overlay_proc_ref: Dict[str, Optional[subprocess.Popen]] = {"proc": None}
         overlay_input_url = ""
         pass_fds: Tuple[int, ...] = ()
 
@@ -771,9 +809,16 @@ class PlayoutDaemon:
                 overlay_srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 overlay_srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 overlay_srv_sock.bind(("127.0.0.1", 0))
-                overlay_srv_sock.listen(1)
+                overlay_srv_sock.listen(4)
                 overlay_port = overlay_srv_sock.getsockname()[1]
-                overlay_input_url = f"tcp://127.0.0.1:{overlay_port}"
+                overlay_input_url = f"http://127.0.0.1:{overlay_port}/overlay.png"
+                # Start loopback HTTP server BEFORE spawning FFmpeg so there is zero connect race
+                self.overlay_thread = threading.Thread(
+                    target=self._overlay_http_server_loop,
+                    args=(overlay_proc_ref, overlay_srv_sock, my_gen, overlay_pipe_fps),
+                    daemon=True,
+                )
+                self.overlay_thread.start()
             else:
                 read_fd, write_fd = os.pipe()
                 pass_fds = (read_fd,)
@@ -800,11 +845,11 @@ class PlayoutDaemon:
         if self.use_overlay:
             args += [
                 "-probesize",
-                "32",
+                "4096" if is_windows else "32",
                 "-analyzeduration",
                 "0",
                 "-thread_queue_size",
-                "32",
+                "64" if is_windows else "32",
                 "-f",
                 "image2pipe",
                 "-vcodec",
@@ -897,26 +942,19 @@ class PlayoutDaemon:
 
         with self.lock:
             self.master_proc = proc
+        overlay_proc_ref["proc"] = proc
 
         self.feeder_wake.clear()
         self.feeder_thread = threading.Thread(target=self._feeder_loop, args=(proc, my_gen), daemon=True)
         self.feeder_thread.start()
 
-        if self.use_overlay:
-            if is_windows and overlay_srv_sock is not None:
-                self.overlay_thread = threading.Thread(
-                    target=self._overlay_tcp_server_loop,
-                    args=(proc, overlay_srv_sock, my_gen, overlay_pipe_fps),
-                    daemon=True,
-                )
-                self.overlay_thread.start()
-            elif write_fd >= 0:
-                self.overlay_thread = threading.Thread(
-                    target=self._overlay_writer_loop,
-                    args=(proc, write_fd, my_gen, overlay_pipe_fps),
-                    daemon=True,
-                )
-                self.overlay_thread.start()
+        if self.use_overlay and not is_windows and write_fd >= 0:
+            self.overlay_thread = threading.Thread(
+                target=self._overlay_writer_loop,
+                args=(proc, write_fd, my_gen, overlay_pipe_fps),
+                daemon=True,
+            )
+            self.overlay_thread.start()
 
         self.stderr_thread = threading.Thread(target=self._master_stderr_loop, args=(proc, my_gen), daemon=True)
         self.stderr_thread.start()
