@@ -1,0 +1,44 @@
+services:
+  fplayout:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fplayout:latest
+    container_name: fplayout
+    restart: unless-stopped
+    shm_size: "1g"
+    ports:
+      # Painel Web, Player /live e sinal HLS (.m3u8)
+      - "${FPLAYOUT_PORT:-3000}:3000"
+      # Entrada RTMP para OBS Studio
+      - "${RTMP_INGEST_PORT:-1935}:1935"
+      # Entrada auxiliar Liquidsoap Harbor
+      - "${LIQUIDSOAP_HARBOR_PORT:-8085}:8085"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      TZ: "${TZ:-America/Sao_Paulo}"
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+      PYTHONUNBUFFERED: "1"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      APP_URL: "${APP_URL:-}"
+      TMDB_API_KEY: "${TMDB_API_KEY:-}"
+      REAL_DEBRID_API_KEY: "${REAL_DEBRID_API_KEY:-}"
+      OBS_WS_URL: "${OBS_WS_URL:-}"
+      OBS_WS_PASSWORD: "${OBS_WS_PASSWORD:-}"
+      CONTROL_API_KEY: "${CONTROL_API_KEY:-}"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+    volumes:
+      # Banco de dados, uploads, scripts .liq personalizados, cache e overlays
+      - ./data:/app/data
+      # Pasta opcional para colocar filmes/vídeos locais (somente leitura)
+      - ./midia:/midia:ro
+    # Para aceleração por GPU Intel/AMD VAAPI no Linux, descomente:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/live/status"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
