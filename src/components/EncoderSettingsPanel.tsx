@@ -4,7 +4,7 @@
  */
 
 import React, { useEffect, useState } from "react";
-import { Check, Cpu, Download, FileCode, RefreshCw, RotateCcw, Sliders, Terminal, X } from "lucide-react";
+import { Check, Cpu, Download, FileCode, RefreshCw, RotateCcw, Save, Sliders, Terminal, X } from "lucide-react";
 import type {
   EncoderConfigSnapshot,
   EncoderHardwareId,
@@ -30,6 +30,12 @@ interface EngineStatusPayload {
   liquidsoapRunning: boolean;
   liquidsoapControlPort: number;
   liquidsoapHarborPort: number;
+  liquidsoapNormalizeAudio?: boolean;
+  liquidsoapTargetLufs?: number;
+  liquidsoapSegmentDuration?: number;
+  liquidsoapSegments?: number;
+  liquidsoapUseOverlay?: boolean;
+  liquidsoapUseCustomScript?: boolean;
   liquidsoapScriptPath: string;
   liquidsoapTelnetConnected: boolean;
   liquidsoapInstallHint: string;
@@ -111,6 +117,18 @@ export default function EncoderSettingsPanel({
   const [engineStatus, setEngineStatus] = useState<EngineStatusPayload | null>(null);
   const [selectedEngine, setSelectedEngine] = useState<"auto" | "liquidsoap" | "python" | "node">("auto");
   const [controlPort, setControlPort] = useState<number>(1234);
+  const [harborPort, setHarborPort] = useState<number>(8085);
+  const [liqNormalizeAudio, setLiqNormalizeAudio] = useState<boolean>(true);
+  const [liqTargetLufs, setLiqTargetLufs] = useState<number>(-16);
+  const [liqSegmentDuration, setLiqSegmentDuration] = useState<number>(2);
+  const [liqSegments, setLiqSegments] = useState<number>(70);
+  const [liqUseOverlay, setLiqUseOverlay] = useState<boolean>(true);
+  const [liqIsCustom, setLiqIsCustom] = useState<boolean>(false);
+  const [liqScriptPath, setLiqScriptPath] = useState<string>("");
+  const [showLiqConfig, setShowLiqConfig] = useState<boolean>(false);
+  const [savingLiqConfig, setSavingLiqConfig] = useState<boolean>(false);
+  const [savingScript, setSavingScript] = useState<boolean>(false);
+  const [scriptNotice, setScriptNotice] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [switchingEngine, setSwitchingEngine] = useState(false);
   const [showScriptModal, setShowScriptModal] = useState(false);
   const [liqScript, setLiqScript] = useState<string>("");
@@ -176,6 +194,26 @@ export default function EncoderSettingsPanel({
           if (typeof json.engine.liquidsoapControlPort === "number") {
             setControlPort(json.engine.liquidsoapControlPort);
           }
+          if (typeof json.engine.liquidsoapHarborPort === "number") {
+            setHarborPort(json.engine.liquidsoapHarborPort);
+          }
+          if (typeof json.engine.liquidsoapNormalizeAudio === "boolean") {
+            setLiqNormalizeAudio(json.engine.liquidsoapNormalizeAudio);
+          }
+          if (typeof json.engine.liquidsoapTargetLufs === "number") {
+            setLiqTargetLufs(json.engine.liquidsoapTargetLufs);
+          }
+          if (typeof json.engine.liquidsoapSegmentDuration === "number") {
+            setLiqSegmentDuration(json.engine.liquidsoapSegmentDuration);
+          }
+          if (typeof json.engine.liquidsoapSegments === "number") {
+            setLiqSegments(json.engine.liquidsoapSegments);
+          }
+          if (typeof json.engine.liquidsoapUseOverlay === "boolean") {
+            setLiqUseOverlay(json.engine.liquidsoapUseOverlay);
+          }
+          setLiqIsCustom(Boolean(json.engine.liquidsoapUseCustomScript));
+          setLiqScriptPath(json.engine.liquidsoapScriptPath || "");
         }
         if (Array.isArray(json.logs)) {
           setEngineLogs(json.logs);
@@ -258,14 +296,105 @@ export default function EncoderSettingsPanel({
   const handleOpenScriptModal = async () => {
     setShowScriptModal(true);
     setLoadingScript(true);
+    setScriptNotice(null);
     try {
       const res = await fetch("/api/live/liquidsoap/script");
       if (res.ok) {
         const json = await res.json();
         setLiqScript(json.script || "");
+        setLiqIsCustom(Boolean(json.isCustom));
+        setLiqScriptPath(json.path || "");
       }
     } finally {
       setLoadingScript(false);
+    }
+  };
+
+  const handleSaveLiqConfig = async (reload = false) => {
+    setSavingLiqConfig(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/live/liquidsoap/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          controlPort,
+          harborPort,
+          normalizeAudio: liqNormalizeAudio,
+          targetLufs: liqTargetLufs,
+          segmentDuration: liqSegmentDuration,
+          segments: liqSegments,
+          useOverlay: liqUseOverlay,
+          reload,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedback({ type: "error", text: json.error || "Falha ao salvar configurações do Liquidsoap." });
+        return;
+      }
+      if (json.engine) setEngineStatus(json.engine);
+      setFeedback({
+        type: "success",
+        text: "Configurações do Liquidsoap salvas e script automático atualizado.",
+      });
+    } catch {
+      setFeedback({ type: "error", text: "Erro de rede ao salvar configurações do Liquidsoap." });
+    } finally {
+      setSavingLiqConfig(false);
+    }
+  };
+
+  const handleSaveCustomScript = async (reload = false) => {
+    setSavingScript(true);
+    setScriptNotice(null);
+    try {
+      const res = await fetch("/api/live/liquidsoap/script", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script: liqScript, reload }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setScriptNotice({ type: "error", text: json.error || "Falha ao salvar arquivo .liq." });
+        return;
+      }
+      setLiqIsCustom(true);
+      setLiqScriptPath(json.path || liqScriptPath);
+      if (json.engine) setEngineStatus(json.engine);
+      setScriptNotice({
+        type: "success",
+        text: reload
+          ? "Script .liq salvo e motor recarregado."
+          : "Script personalizado fplayout_custom.liq salvo com sucesso.",
+      });
+    } catch {
+      setScriptNotice({ type: "error", text: "Erro de rede ao salvar o script .liq." });
+    } finally {
+      setSavingScript(false);
+    }
+  };
+
+  const handleResetScript = async () => {
+    setSavingScript(true);
+    setScriptNotice(null);
+    try {
+      const res = await fetch("/api/live/liquidsoap/script/reset", { method: "POST" });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setScriptNotice({ type: "error", text: json.error || "Falha ao restaurar script automático." });
+        return;
+      }
+      setLiqScript(json.script || "");
+      setLiqIsCustom(false);
+      setLiqScriptPath(json.path || "");
+      if (json.engine) setEngineStatus(json.engine);
+      setScriptNotice({
+        type: "success",
+        text: "Script restaurado para o modo gerado automaticamente.",
+      });
+    } finally {
+      setSavingScript(false);
     }
   };
 
@@ -551,23 +680,131 @@ export default function EncoderSettingsPanel({
         </div>
 
         {engineStatus && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-            <span>
-              {engineStatus.liquidsoapAvailable
-                ? `Liquidsoap detectado (${engineStatus.liquidsoapVersion}) · Telnet 127.0.0.1:${controlPort}`
-                : engineStatus.liquidsoapInstallHint}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <span>Porta Telnet:</span>
-              <input
-                type="number"
-                min={1024}
-                max={65535}
-                value={controlPort}
-                onChange={(e) => setControlPort(Math.max(1024, Math.min(65535, Number(e.target.value) || 1234)))}
-                className="w-20 px-2 py-1 rounded bg-[#13161B] border border-[#252A33] text-[11px] font-mono text-slate-200 tabular-nums"
-              />
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span>
+                {engineStatus.liquidsoapAvailable
+                  ? `Liquidsoap detectado (${engineStatus.liquidsoapVersion}) · Telnet 127.0.0.1:${controlPort}`
+                  : engineStatus.liquidsoapInstallHint}
+                {liqIsCustom && (
+                  <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/50 text-amber-300 font-mono text-[10px]">
+                    .liq personalizado
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowLiqConfig((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-[11px] font-medium cursor-pointer"
+              >
+                <Sliders className="w-3 h-3 text-sky-400" />
+                <span>{showLiqConfig ? "Ocultar config Liquidsoap" : "Editar config Liquidsoap"}</span>
+              </button>
             </div>
+
+            {showLiqConfig && (
+              <div className="rounded-lg bg-[#13161B] border border-[#252A33] p-3 space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px]">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Porta Telnet</label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={controlPort}
+                      onChange={(e) => setControlPort(Math.max(1024, Math.min(65535, Number(e.target.value) || 1234)))}
+                      className="w-full px-2 py-1.5 rounded bg-[#0D0F12] border border-[#252A33] font-mono text-slate-200 tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Porta Harbor</label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={harborPort}
+                      onChange={(e) => setHarborPort(Math.max(1024, Math.min(65535, Number(e.target.value) || 8085)))}
+                      className="w-full px-2 py-1.5 rounded bg-[#0D0F12] border border-[#252A33] font-mono text-slate-200 tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Duração seg. (s)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={6}
+                      step={0.5}
+                      value={liqSegmentDuration}
+                      onChange={(e) => setLiqSegmentDuration(Math.max(1, Math.min(6, Number(e.target.value) || 2)))}
+                      className="w-full px-2 py-1.5 rounded bg-[#0D0F12] border border-[#252A33] font-mono text-slate-200 tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Qtd. segmentos</label>
+                    <input
+                      type="number"
+                      min={20}
+                      max={180}
+                      value={liqSegments}
+                      onChange={(e) => setLiqSegments(Math.max(20, Math.min(180, Number(e.target.value) || 70)))}
+                      className="w-full px-2 py-1.5 rounded bg-[#0D0F12] border border-[#252A33] font-mono text-slate-200 tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={liqNormalizeAudio}
+                      onChange={(e) => setLiqNormalizeAudio(e.target.checked)}
+                      className="accent-sky-500"
+                    />
+                    <span>Normalizar áudio (EBU R128)</span>
+                  </label>
+                  {liqNormalizeAudio && (
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="text-slate-400">Alvo LUFS:</span>
+                      <input
+                        type="number"
+                        min={-30}
+                        max={-6}
+                        step={0.5}
+                        value={liqTargetLufs}
+                        onChange={(e) => setLiqTargetLufs(Math.max(-30, Math.min(-6, Number(e.target.value) || -16)))}
+                        className="w-16 px-2 py-1 rounded bg-[#0D0F12] border border-[#252A33] font-mono text-slate-200 tabular-nums"
+                      />
+                    </div>
+                  )}
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={liqUseOverlay}
+                      onChange={(e) => setLiqUseOverlay(e.target.checked)}
+                      className="accent-sky-500"
+                    />
+                    <span>Queimar overlay HTML via RAM</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#252A33]">
+                  <span className="text-[11px] text-slate-500 font-mono">
+                    Buffer HLS: ~{Math.round(liqSegments * liqSegmentDuration)}s ({liqSegments} x {liqSegmentDuration}s)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingLiqConfig}
+                      onClick={() => handleSaveLiqConfig(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{savingLiqConfig ? "Salvando..." : "Salvar config Liquidsoap"}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -586,23 +823,68 @@ export default function EncoderSettingsPanel({
         )}
       </div>
 
-      {/* Modal inline para visualização do script fplayout.liq */}
+      {/* Modal inline para edição direta do script fplayout.liq */}
       {showScriptModal && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="bg-[#13161B] border border-[#252A33] rounded-xl w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-[#252A33]">
-              <div className="text-sm font-semibold text-slate-100">
-                Script Liquidsoap (fplayout.liq)
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#252A33]">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-100">
+                    Editor Liquidsoap (.liq)
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                      liqIsCustom
+                        ? "bg-amber-950/60 border-amber-700/60 text-amber-300"
+                        : "bg-sky-950/60 border-sky-700/60 text-sky-300"
+                    }`}
+                  >
+                    {liqIsCustom ? "Personalizado" : "Automático"}
+                  </span>
+                </div>
+                {liqScriptPath && (
+                  <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                    {liqScriptPath}
+                  </div>
+                )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <a
                   href="/api/live/liquidsoap/script/download"
                   download="fplayout.liq"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-700/30 border border-emerald-600/50 text-emerald-200 text-xs"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] border border-[#252A33] text-slate-200 text-xs"
                 >
-                  <Download className="w-3.5 h-3.5" />
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
                   <span>Baixar .liq</span>
                 </a>
+                <button
+                  type="button"
+                  disabled={savingScript}
+                  onClick={handleResetScript}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] border border-[#252A33] text-slate-200 text-xs cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Restaurar auto</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={savingScript || loadingScript}
+                  onClick={() => handleSaveCustomScript(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{savingScript ? "Salvando..." : "Salvar .liq"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={savingScript || loadingScript}
+                  onClick={() => handleSaveCustomScript(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${savingScript ? "animate-spin" : ""}`} />
+                  <span>Salvar e recarregar</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowScriptModal(false)}
@@ -612,13 +894,27 @@ export default function EncoderSettingsPanel({
                 </button>
               </div>
             </div>
-            <div className="p-4 overflow-auto flex-1 bg-[#080A0D]">
+            {scriptNotice && (
+              <div
+                className={`px-4 py-2 text-xs border-b border-[#252A33] ${
+                  scriptNotice.type === "error"
+                    ? "bg-rose-950/50 text-rose-200"
+                    : "bg-emerald-950/40 text-emerald-200"
+                }`}
+              >
+                {scriptNotice.text}
+              </div>
+            )}
+            <div className="p-3 flex-1 bg-[#080A0D] flex flex-col min-h-[380px]">
               {loadingScript ? (
-                <div className="text-xs text-slate-400">Carregando fplayout.liq...</div>
+                <div className="text-xs text-slate-400 p-2">Carregando fplayout.liq...</div>
               ) : (
-                <pre className="text-[11px] font-mono text-slate-300 whitespace-pre-wrap break-words">
-                  {liqScript || "Script ainda não gerado."}
-                </pre>
+                <textarea
+                  value={liqScript}
+                  onChange={(e) => setLiqScript(e.target.value)}
+                  spellCheck={false}
+                  className="w-full flex-1 min-h-[360px] p-3 rounded-lg bg-[#0B0E13] border border-[#252A33] text-[12px] leading-relaxed font-mono text-slate-200 focus:outline-none focus:border-sky-500 resize-none"
+                />
               )}
             </div>
           </div>

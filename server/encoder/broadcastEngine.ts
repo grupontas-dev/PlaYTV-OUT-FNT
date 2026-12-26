@@ -295,6 +295,7 @@ export class BroadcastEngine {
 
   private buildLiquidsoapConfig(): LiquidsoapConfig {
     const slatePath = this.resolveOfflineSlateImagePath()?.path || null;
+    const cfg = this.deps.db.getConfig();
     return {
       width: this.broadcastState.width,
       height: this.broadcastState.height,
@@ -310,6 +311,12 @@ export class BroadcastEngine {
       controlPort: this.liquidsoapControlPort,
       harborPort: this.liquidsoapHarborPort,
       speedPreset: this.broadcastState.speedPreset,
+      normalizeAudio: cfg.liquidsoapNormalizeAudio !== false,
+      targetLufs: Math.max(-30, Math.min(-6, Number(cfg.liquidsoapTargetLufs ?? -16))),
+      segmentDuration: Math.max(1, Math.min(6, Number(cfg.liquidsoapSegmentDuration ?? 2))),
+      segments: Math.max(20, Math.min(180, Math.round(Number(cfg.liquidsoapSegments ?? this.getHlsListSize())))),
+      useOverlay: cfg.liquidsoapUseOverlay !== false,
+      useCustomScript: Boolean(cfg.liquidsoapUseCustomScript),
     };
   }
 
@@ -323,6 +330,7 @@ export class BroadcastEngine {
   private getEngineStatusPayload() {
     const liq = this.liquidsoapController.getStatus();
     const py = this.pythonController.getStatus();
+    const cfg = this.deps.db.getConfig();
     return {
       requested: this.requestedEngine,
       active: this.activeEngine,
@@ -337,7 +345,13 @@ export class BroadcastEngine {
       liquidsoapRunning: liq.running,
       liquidsoapControlPort: this.liquidsoapControlPort,
       liquidsoapHarborPort: this.liquidsoapHarborPort,
-      liquidsoapScriptPath: liq.scriptPath,
+      liquidsoapNormalizeAudio: cfg.liquidsoapNormalizeAudio !== false,
+      liquidsoapTargetLufs: Math.max(-30, Math.min(-6, Number(cfg.liquidsoapTargetLufs ?? -16))),
+      liquidsoapSegmentDuration: Math.max(1, Math.min(6, Number(cfg.liquidsoapSegmentDuration ?? 2))),
+      liquidsoapSegments: Math.max(20, Math.min(180, Math.round(Number(cfg.liquidsoapSegments ?? this.getHlsListSize())))),
+      liquidsoapUseOverlay: cfg.liquidsoapUseOverlay !== false,
+      liquidsoapUseCustomScript: Boolean(cfg.liquidsoapUseCustomScript) && liq.isCustomScript,
+      liquidsoapScriptPath: liq.isCustomScript ? liq.customScriptPath : liq.scriptPath,
       liquidsoapTelnetConnected: liq.telnetConnected,
       liquidsoapInstallHint: liq.installHint,
       liquidsoapLastError: liq.lastError,
@@ -2804,18 +2818,124 @@ export class BroadcastEngine {
       });
     });
 
+    app.post("/api/live/liquidsoap/config", (req, res) => {
+      const body = req.body || {};
+      const patch: Partial<PlayoutConfig> = {};
+
+      if (body.controlPort !== undefined) {
+        const p = Math.round(Number(body.controlPort));
+        if (!Number.isFinite(p) || p < 1024 || p > 65535) {
+          res.status(400).json({ error: "Porta Telnet inválida (1024–65535)." });
+          return;
+        }
+        this.liquidsoapControlPort = p;
+        patch.liquidsoapControlPort = p;
+      }
+      if (body.harborPort !== undefined) {
+        const p = Math.round(Number(body.harborPort));
+        if (!Number.isFinite(p) || p < 1024 || p > 65535) {
+          res.status(400).json({ error: "Porta Harbor inválida (1024–65535)." });
+          return;
+        }
+        this.liquidsoapHarborPort = p;
+        patch.liquidsoapHarborPort = p;
+      }
+      if (body.normalizeAudio !== undefined) {
+        patch.liquidsoapNormalizeAudio = Boolean(body.normalizeAudio);
+      }
+      if (body.targetLufs !== undefined) {
+        const lufs = Number(body.targetLufs);
+        if (Number.isFinite(lufs)) {
+          patch.liquidsoapTargetLufs = Math.max(-30, Math.min(-6, lufs));
+        }
+      }
+      if (body.segmentDuration !== undefined) {
+        const sd = Number(body.segmentDuration);
+        if (Number.isFinite(sd)) {
+          patch.liquidsoapSegmentDuration = Math.max(1, Math.min(6, sd));
+        }
+      }
+      if (body.segments !== undefined) {
+        const seg = Math.round(Number(body.segments));
+        if (Number.isFinite(seg)) {
+          patch.liquidsoapSegments = Math.max(20, Math.min(180, seg));
+        }
+      }
+      if (body.useOverlay !== undefined) {
+        patch.liquidsoapUseOverlay = Boolean(body.useOverlay);
+      }
+
+      if (Object.keys(patch).length > 0) {
+        this.deps.db.updateConfig(patch);
+      }
+      const liqCfg = this.buildLiquidsoapConfig();
+      this.liquidsoapController.generateScript(liqCfg);
+
+      if (body.reload === true && this.activeEngine === "liquidsoap") {
+        const restartInfo = this.fastRestartEncoder({ active: this.broadcastState.active });
+        res.json({ success: true, engine: this.getEngineStatusPayload(), ...restartInfo });
+        return;
+      }
+      res.json({ success: true, engine: this.getEngineStatusPayload() });
+    });
+
     app.get("/api/live/liquidsoap/script", (_req, res) => {
-      const script = this.liquidsoapController.getScript(this.buildLiquidsoapConfig());
+      const liqCfg = this.buildLiquidsoapConfig();
+      const isCustom = Boolean(liqCfg.useCustomScript) && this.liquidsoapController.isUsingCustomScript();
+      const script = this.liquidsoapController.getScript(liqCfg, true);
+      const liqStatus = this.liquidsoapController.getStatus();
       res.json({
         success: true,
-        path: this.liquidsoapController.getScriptPath(),
+        path: isCustom ? liqStatus.customScriptPath : liqStatus.scriptPath,
+        isCustom,
         available: this.liquidsoapController.isAvailable(),
         script,
       });
     });
 
+    app.put("/api/live/liquidsoap/script", (req, res) => {
+      const body = req.body || {};
+      const content = typeof body.script === "string" ? body.script : "";
+      const saved = this.liquidsoapController.saveCustomScript(content);
+      if (!saved.ok) {
+        res.status(400).json({ error: saved.error || "Falha ao salvar script .liq." });
+        return;
+      }
+      this.deps.db.updateConfig({ liquidsoapUseCustomScript: true });
+      if (body.reload === true && this.activeEngine === "liquidsoap") {
+        const restartInfo = this.fastRestartEncoder({ active: true });
+        res.json({
+          success: true,
+          path: saved.path,
+          isCustom: true,
+          engine: this.getEngineStatusPayload(),
+          ...restartInfo,
+        });
+        return;
+      }
+      res.json({
+        success: true,
+        path: saved.path,
+        isCustom: true,
+        engine: this.getEngineStatusPayload(),
+      });
+    });
+
+    app.post("/api/live/liquidsoap/script/reset", (_req, res) => {
+      this.deps.db.updateConfig({ liquidsoapUseCustomScript: false });
+      const script = this.liquidsoapController.resetToAutoScript(this.buildLiquidsoapConfig());
+      res.json({
+        success: true,
+        isCustom: false,
+        path: this.liquidsoapController.getScriptPath(),
+        script,
+        engine: this.getEngineStatusPayload(),
+      });
+    });
+
     app.get("/api/live/liquidsoap/script/download", (_req, res) => {
-      const script = this.liquidsoapController.getScript(this.buildLiquidsoapConfig());
+      const liqCfg = this.buildLiquidsoapConfig();
+      const script = this.liquidsoapController.getScript(liqCfg, true);
       res.setHeader("Content-Type", "text/plain; charset=utf-8");
       res.setHeader("Content-Disposition", 'attachment; filename="fplayout.liq"');
       res.send(script);

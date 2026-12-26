@@ -2,7 +2,7 @@
 # FPlayOut Web TV — Controlador Central Liquidsoap (Gerado Automaticamente)
 # Resolução: 1280x720 @ 30fps | Vídeo: 4200kbps | Áudio: 192kbps
 # Buffer HLS direto: 140s (70 segmentos de 2s) | Delay forçado: 0s
-# Overlay HTML queimado via RAM-disk: /dev/shm/fplayout_overlay.png
+# Overlay HTML queimado via RAM-disk: /dev/shm/fplayout_overlay.png (ATIVO)
 # =============================================================================
 
 settings.log.stdout := true
@@ -90,7 +90,7 @@ server.register(
   fun (_) -> "OK: running=1280x720@30fps"
 )
 
-# Saída HLS contínua (MPEG-TS / H.264 / AAC) sem #EXT-X-START e com buffer longo
+# Saída HLS contínua (MPEG-TS / H.264 CBR / AAC) sem #EXT-X-START e com buffer longo
 hls_encoder = %ffmpeg(
   format="mpegts",
   %video(
@@ -101,11 +101,13 @@ hls_encoder = %ffmpeg(
     preset="ultrafast",
     tune="zerolatency",
     b="4200k",
-    maxrate="4830k",
-    bufsize="8400k",
+    minrate="4200k",
+    maxrate="4200k",
+    bufsize="6300k",
     g=60,
     keyint_min=60,
-    sc_threshold=0
+    sc_threshold=0,
+    x264_params="nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:open-gop=0"
   ),
   %audio(
     codec="aac",

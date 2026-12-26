@@ -20,6 +20,7 @@ import json
 import os
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -385,6 +386,45 @@ class PlayoutDaemon:
         except Exception:
             pass
 
+    def _overlay_tcp_server_loop(
+        self, proc: subprocess.Popen, srv_sock: socket.socket, my_gen: int, pipe_fps: int
+    ) -> None:
+        """Windows-safe overlay pipe using a local loopback TCP socket (no pass_fds required)."""
+        interval = 1.0 / max(1, pipe_fps)
+        conn: Optional[socket.socket] = None
+        try:
+            srv_sock.settimeout(5.0)
+            conn, _ = srv_sock.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(2.0)
+            prime = self._refresh_overlay_cache()
+            if prime:
+                conn.sendall(prime)
+            while self.running and self.master_gen == my_gen and proc.poll() is None:
+                t0 = time.monotonic()
+                frame = self._refresh_overlay_cache()
+                if frame:
+                    try:
+                        conn.sendall(frame)
+                    except (BrokenPipeError, ConnectionError, OSError, socket.timeout):
+                        break
+                elapsed = time.monotonic() - t0
+                sleep_s = interval - elapsed
+                if sleep_s > 0.005:
+                    time.sleep(sleep_s)
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            try:
+                srv_sock.close()
+            except Exception:
+                pass
+
     def _master_stderr_loop(self, proc: subprocess.Popen, my_gen: int) -> None:
         tail: List[str] = []
         try:
@@ -578,7 +618,7 @@ class PlayoutDaemon:
         assert proc.stdin is not None
         master_in = proc.stdin
         chunk_size = 188 * 64  # Aligned MPEG-TS packets (~12 KB)
-        slate_interval = 1.95
+        slate_interval = 2.0
 
         while self.running and self.master_gen == my_gen and proc.poll() is None:
             with self.lock:
@@ -720,11 +760,24 @@ class PlayoutDaemon:
         seg_time = max(2, min(4, self.keyint_seconds))
         overlay_pipe_fps = 6 if (self.codec_name == "libx264" and self.width >= 1920) else 10
 
+        is_windows = os.name == "nt"
         read_fd = write_fd = -1
+        overlay_srv_sock: Optional[socket.socket] = None
+        overlay_input_url = ""
         pass_fds: Tuple[int, ...] = ()
+
         if self.use_overlay:
-            read_fd, write_fd = os.pipe()
-            pass_fds = (read_fd,)
+            if is_windows:
+                overlay_srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                overlay_srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                overlay_srv_sock.bind(("127.0.0.1", 0))
+                overlay_srv_sock.listen(1)
+                overlay_port = overlay_srv_sock.getsockname()[1]
+                overlay_input_url = f"tcp://127.0.0.1:{overlay_port}"
+            else:
+                read_fd, write_fd = os.pipe()
+                pass_fds = (read_fd,)
+                overlay_input_url = f"pipe:{read_fd}"
 
         args = [
             "ffmpeg",
@@ -759,7 +812,7 @@ class PlayoutDaemon:
                 "-r",
                 str(overlay_pipe_fps),
                 "-i",
-                f"pipe:{read_fd}",
+                overlay_input_url,
             ]
             needs_scale = self.overlay_width != self.width or self.overlay_height != self.height
             if needs_scale:
@@ -807,27 +860,34 @@ class PlayoutDaemon:
             self.hls_playlist_path,
         ]
 
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+        }
+        if not is_windows and pass_fds:
+            popen_kwargs["pass_fds"] = pass_fds
+
         try:
-            proc = subprocess.Popen(
-                args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                pass_fds=pass_fds,
-            )
+            proc = subprocess.Popen(args, **popen_kwargs)
         except Exception as exc:
             if read_fd >= 0:
                 os.close(read_fd)
             if write_fd >= 0:
                 os.close(write_fd)
+            if overlay_srv_sock is not None:
+                try:
+                    overlay_srv_sock.close()
+                except Exception:
+                    pass
             emit({"type": "error", "message": f"Falha ao iniciar Master FFmpeg: {exc}"})
             return
 
         if read_fd >= 0:
             os.close(read_fd)
 
-        # Prime overlay pipe immediately so FFmpeg opens input without waiting
-        if self.use_overlay and write_fd >= 0:
+        # Prime POSIX overlay pipe immediately so FFmpeg opens input without waiting
+        if self.use_overlay and not is_windows and write_fd >= 0:
             prime = self._refresh_overlay_cache()
             if prime:
                 try:
@@ -842,13 +902,21 @@ class PlayoutDaemon:
         self.feeder_thread = threading.Thread(target=self._feeder_loop, args=(proc, my_gen), daemon=True)
         self.feeder_thread.start()
 
-        if self.use_overlay and write_fd >= 0:
-            self.overlay_thread = threading.Thread(
-                target=self._overlay_writer_loop,
-                args=(proc, write_fd, my_gen, overlay_pipe_fps),
-                daemon=True,
-            )
-            self.overlay_thread.start()
+        if self.use_overlay:
+            if is_windows and overlay_srv_sock is not None:
+                self.overlay_thread = threading.Thread(
+                    target=self._overlay_tcp_server_loop,
+                    args=(proc, overlay_srv_sock, my_gen, overlay_pipe_fps),
+                    daemon=True,
+                )
+                self.overlay_thread.start()
+            elif write_fd >= 0:
+                self.overlay_thread = threading.Thread(
+                    target=self._overlay_writer_loop,
+                    args=(proc, write_fd, my_gen, overlay_pipe_fps),
+                    daemon=True,
+                )
+                self.overlay_thread.start()
 
         self.stderr_thread = threading.Thread(target=self._master_stderr_loop, args=(proc, my_gen), daemon=True)
         self.stderr_thread.start()

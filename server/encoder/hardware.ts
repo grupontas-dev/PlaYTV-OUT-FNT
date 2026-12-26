@@ -146,8 +146,8 @@ function sanitizeEncodeParams(params: {
     targetKbps,
     gop,
     vBitrate: `${targetKbps}k`,
-    vMaxrate: `${Math.round(targetKbps * 1.15)}k`,
-    vBufsize: `${Math.round(targetKbps * 2.5)}k`,
+    vMaxrate: `${targetKbps}k`,
+    vBufsize: `${Math.round(targetKbps * 1.5)}k`,
   };
 }
 
@@ -407,11 +407,12 @@ function getProfileCandidates(
               "-rc-lookahead", useZeroLatency ? "0" : "10",
               "-threads", String(cpuThreads),
               "-b:v", vBitrate,
+              "-minrate", vBitrate,
               "-maxrate", vMaxrate,
               "-bufsize", vBufsize,
               "-x264-params", useZeroLatency
-                ? "force-cfr=1:scenecut=0:bframes=0:rc-lookahead=0"
-                : "force-cfr=1",
+                ? "nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:bframes=0:rc-lookahead=0:open-gop=0"
+                : "nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:open-gop=0",
               "-r", String(fps),
               "-g", String(gop),
               "-keyint_min", String(gop),

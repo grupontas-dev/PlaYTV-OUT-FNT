@@ -149,6 +149,12 @@ export interface PlayoutConfig {
   playoutEngine?: "auto" | "liquidsoap" | "python" | "node";
   liquidsoapControlPort?: number;
   liquidsoapHarborPort?: number;
+  liquidsoapNormalizeAudio?: boolean;
+  liquidsoapTargetLufs?: number;
+  liquidsoapSegmentDuration?: number;
+  liquidsoapSegments?: number;
+  liquidsoapUseOverlay?: boolean;
+  liquidsoapUseCustomScript?: boolean;
 
   // Sistema de Legendas (Forçadas/Músicas na Tela + CC no .m3u8)
   subtitlesBurnForced?: boolean;

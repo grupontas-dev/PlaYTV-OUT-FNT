@@ -24,6 +24,12 @@ export interface LiquidsoapConfig {
   controlPort: number;
   harborPort: number;
   speedPreset: string;
+  normalizeAudio?: boolean;
+  targetLufs?: number;
+  segmentDuration?: number;
+  segments?: number;
+  useOverlay?: boolean;
+  useCustomScript?: boolean;
 }
 
 export interface LiquidsoapStatus {
@@ -35,6 +41,8 @@ export interface LiquidsoapStatus {
   controlPort: number;
   harborPort: number;
   scriptPath: string;
+  customScriptPath: string;
+  isCustomScript: boolean;
   telnetConnected: boolean;
   activeMedia: string;
   lastError: string | null;
@@ -55,6 +63,7 @@ export class LiquidsoapController {
   private version: string | null = null;
   private scriptDir: string;
   private scriptPath: string;
+  private customScriptPath: string;
   private lastScript = "";
   private logs: string[] = [];
   private onLog?: (msg: string) => void;
@@ -69,6 +78,8 @@ export class LiquidsoapController {
     controlPort: 1234,
     harborPort: 8085,
     scriptPath: "",
+    customScriptPath: "",
+    isCustomScript: false,
     telnetConnected: false,
     activeMedia: "",
     lastError: null,
@@ -81,7 +92,10 @@ export class LiquidsoapController {
   constructor(dataDir: string, callbacks?: { onLog?: (msg: string) => void; onClosed?: (code: number | null) => void }) {
     this.scriptDir = path.join(dataDir, "liquidsoap");
     this.scriptPath = path.join(this.scriptDir, "fplayout.liq");
+    this.customScriptPath = path.join(this.scriptDir, "fplayout_custom.liq");
     this.status.scriptPath = this.scriptPath;
+    this.status.customScriptPath = this.customScriptPath;
+    this.status.isCustomScript = fs.existsSync(this.customScriptPath);
     this.onLog = callbacks?.onLog;
     this.onClosed = callbacks?.onClosed;
     try {
@@ -169,12 +183,16 @@ export class LiquidsoapController {
     const bitrateKbps = Math.max(800, Math.min(25000, Math.round(cfg.bitrateKbps)));
     const audioKbps = Math.max(64, Math.min(320, Math.round(cfg.audioKbps)));
     const gop = Math.max(fps, Math.round(cfg.keyintSeconds * fps));
-    const segments = Math.max(45, Math.round(cfg.hlsListSize || 70));
+    const segDur = Math.max(1, Math.min(6, Number(cfg.segmentDuration) || 2));
+    const segments = Math.max(20, Math.min(180, Math.round(cfg.segments || cfg.hlsListSize || 70)));
     const controlPort = Math.max(1024, Math.min(65535, Math.round(cfg.controlPort || 1234)));
     const harborPort = Math.max(1024, Math.min(65535, Math.round(cfg.harborPort || 8085)));
     const preset = ["ultrafast", "veryfast", "fast", "medium"].includes(cfg.speedPreset)
       ? cfg.speedPreset
       : "ultrafast";
+    const normalizeAudio = cfg.normalizeAudio !== false;
+    const targetLufs = Math.max(-30, Math.min(-6, Number(cfg.targetLufs ?? -16)));
+    const useOverlay = cfg.useOverlay !== false;
 
     const hlsDir = escapeLiqString(cfg.hlsDir);
     const overlayPath = escapeLiqString(cfg.overlayPath);
@@ -187,8 +205,8 @@ export class LiquidsoapController {
     const script = `# =============================================================================
 # FPlayOut Web TV — Controlador Central Liquidsoap (Gerado Automaticamente)
 # Resolução: ${width}x${height} @ ${fps}fps | Vídeo: ${bitrateKbps}kbps | Áudio: ${audioKbps}kbps
-# Buffer HLS direto: ${segments * 2}s (${segments} segmentos de 2s) | Delay forçado: 0s
-# Overlay HTML queimado via RAM-disk: ${overlayPath}
+# Buffer HLS direto: ${Math.round(segments * segDur)}s (${segments} segmentos de ${segDur}s) | Delay forçado: 0s
+# Overlay HTML queimado via RAM-disk: ${overlayPath} (${useOverlay ? "ATIVO" : "DESATIVADO"})
 # =============================================================================
 
 settings.log.stdout := true
@@ -220,12 +238,18 @@ ${slateLine}
 program = fallback(track_sensitive=false, [playout_queue, slate])
 
 # Normalização automática de loudness (EBU R128 suave)
-program = normalize(target=-16.0, window=0.25, gain_min=-12.0, gain_max=8.0, program)
+${
+  normalizeAudio
+    ? `program = normalize(target=${targetLufs.toFixed(1)}, window=0.25, gain_min=-12.0, gain_max=8.0, program)`
+    : `# Normalização de áudio desativada pelo operador`
+}
 
 # Sobreposição HTML / Vinhetas / Logo / ClassInd queimada diretamente no sinal
 # (lida atomicamente do arquivo PNG em RAM atualizado pelo compositor Chromium)
 overlay_file = ref("${overlayPath}")
-if file.exists(!overlay_file) then
+${
+  useOverlay
+    ? `if file.exists(!overlay_file) then
   program = video.add_image(
     id="html_overlay",
     x=0,
@@ -235,7 +259,9 @@ if file.exists(!overlay_file) then
     file=overlay_file(),
     program
   )
-end
+end`
+    : `# Overlay HTML desativado nesta configuração Liquidsoap`
+}
 
 # Comandos Telnet customizados para integração com o FPlayOut
 server.register(
@@ -276,7 +302,7 @@ server.register(
   fun (_) -> "OK: running=${width}x${height}@${fps}fps"
 )
 
-# Saída HLS contínua (MPEG-TS / H.264 / AAC) sem #EXT-X-START e com buffer longo
+# Saída HLS contínua (MPEG-TS / H.264 CBR / AAC) sem #EXT-X-START e com buffer longo
 hls_encoder = %ffmpeg(
   format="mpegts",
   %video(
@@ -287,11 +313,13 @@ hls_encoder = %ffmpeg(
     preset="${preset}",
     tune="zerolatency",
     b="${bitrateKbps}k",
-    maxrate="${Math.round(bitrateKbps * 1.15)}k",
-    bufsize="${Math.round(bitrateKbps * 2)}k",
+    minrate="${bitrateKbps}k",
+    maxrate="${bitrateKbps}k",
+    bufsize="${Math.round(bitrateKbps * 1.5)}k",
     g=${gop},
     keyint_min=${gop},
-    sc_threshold=0
+    sc_threshold=0,
+    x264_params="nal-hrd=cbr:filler=1:vbv-init=0.9:force-cfr=1:scenecut=0:open-gop=0"
   ),
   %audio(
     codec="aac",
@@ -304,7 +332,7 @@ hls_encoder = %ffmpeg(
 output.file.hls(
   id="fplayout_hls",
   playlist="${playlistName}",
-  segment_duration=2.0,
+  segment_duration=${segDur.toFixed(1)},
   segments=${segments},
   segments_overhead=12,
   persist_at="${hlsDir}/liquidsoap_hls.state",
@@ -324,7 +352,45 @@ output.file.hls(
     return script;
   }
 
-  public getScript(cfg?: LiquidsoapConfig): string {
+  public isUsingCustomScript(): boolean {
+    return this.status.isCustomScript && fs.existsSync(this.customScriptPath);
+  }
+
+  public saveCustomScript(content: string): { ok: boolean; path: string; error?: string } {
+    if (typeof content !== "string" || !content.trim()) {
+      return { ok: false, path: this.customScriptPath, error: "O conteúdo do script .liq não pode ficar vazio." };
+    }
+    if (Buffer.byteLength(content, "utf8") > 256 * 1024) {
+      return { ok: false, path: this.customScriptPath, error: "O script excede o limite de 256 KB." };
+    }
+    try {
+      fs.mkdirSync(this.scriptDir, { recursive: true });
+      fs.writeFileSync(this.customScriptPath, content, "utf8");
+      this.status.isCustomScript = true;
+      this.pushLog("Script personalizado fplayout_custom.liq salvo pelo operador.");
+      return { ok: true, path: this.customScriptPath };
+    } catch (err: any) {
+      return { ok: false, path: this.customScriptPath, error: err?.message || "Erro ao salvar script personalizado." };
+    }
+  }
+
+  public resetToAutoScript(cfg: LiquidsoapConfig): string {
+    try {
+      if (fs.existsSync(this.customScriptPath)) {
+        fs.unlinkSync(this.customScriptPath);
+      }
+    } catch {}
+    this.status.isCustomScript = false;
+    this.pushLog("Script Liquidsoap restaurado para geração automática.");
+    return this.generateScript(cfg);
+  }
+
+  public getScript(cfg?: LiquidsoapConfig, preferCustom = true): string {
+    if (preferCustom && cfg?.useCustomScript !== false && fs.existsSync(this.customScriptPath)) {
+      try {
+        return fs.readFileSync(this.customScriptPath, "utf8");
+      } catch {}
+    }
     if (cfg) {
       return this.generateScript(cfg);
     }
@@ -343,6 +409,10 @@ output.file.hls(
     this.status.harborPort = Math.max(1024, Math.min(65535, Math.round(cfg.harborPort || 8085)));
     this.generateScript(cfg);
 
+    const usingCustom = Boolean(cfg.useCustomScript) && fs.existsSync(this.customScriptPath);
+    this.status.isCustomScript = usingCustom;
+    const activeScriptPath = usingCustom ? this.customScriptPath : this.scriptPath;
+
     if (!this.isAvailable() || !this.binaryPath) {
       this.status.lastError = "Liquidsoap não está instalado neste sistema.";
       return false;
@@ -350,7 +420,7 @@ output.file.hls(
 
     this.stop();
     try {
-      const proc = spawn(this.binaryPath, [this.scriptPath], {
+      const proc = spawn(this.binaryPath, [activeScriptPath], {
         stdio: ["ignore", "pipe", "pipe"],
       });
       this.proc = proc;

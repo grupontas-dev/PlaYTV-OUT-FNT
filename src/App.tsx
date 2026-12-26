@@ -603,7 +603,7 @@ export default function App() {
               </button>
             )}
             <span className="text-slate-400">
-              Versão {typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "7.0.0 • dev"}
+              Versão {typeof __APP_BUILD_VERSION__ !== "undefined" ? __APP_BUILD_VERSION__ : "7.1.0 • dev"}
             </span>
           </div>
         </footer>
