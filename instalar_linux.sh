@@ -83,6 +83,27 @@ else
 fi
 echo ""
 
+# 3.1. Liquidsoap (Controlador Central Opcional — fallback automático para Python + FFmpeg)
+echo "[3.1/5] Verificando Liquidsoap (controlador central de playout)..."
+if command -v liquidsoap >/dev/null 2>&1; then
+  echo "  [OK] Liquidsoap já instalado: $(liquidsoap --version | head -n1)"
+else
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get install -y liquidsoap >/dev/null 2>&1 || true
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm liquidsoap >/dev/null 2>&1 || true
+  fi
+  if command -v liquidsoap >/dev/null 2>&1; then
+    echo "  [OK] Liquidsoap instalado: $(liquidsoap --version | head -n1)"
+  else
+    echo "  [INFO] Liquidsoap não encontrado no repositório padrão desta distribuição."
+    echo "         O FPlayout usará o motor nativo Python + FFmpeg automaticamente."
+    echo "         Para habilitar Liquidsoap no Debian/Ubuntu, instale via OPAM:"
+    echo "           apt-get install -y opam && opam init -y && opam install -y ffmpeg liquidsoap"
+  fi
+fi
+echo ""
+
 # 4. Dependências Node e Build do Projeto
 echo "[4/5] Instalando dependências do projeto e compilando (npm install & build)..."
 if [ -f "$APP_DIR/package.json" ]; then

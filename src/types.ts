@@ -146,6 +146,9 @@ export interface PlayoutConfig {
   offlineSlateUpdatedAt?: number;
   ffplayoutLiteInitialized?: boolean;
   hlsNoDelayInitialized?: boolean;
+  playoutEngine?: "auto" | "liquidsoap" | "python" | "node";
+  liquidsoapControlPort?: number;
+  liquidsoapHarborPort?: number;
 
   // Sistema de Legendas (Forçadas/Músicas na Tela + CC no .m3u8)
   subtitlesBurnForced?: boolean;

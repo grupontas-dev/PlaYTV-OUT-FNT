@@ -94,6 +94,16 @@ python -m pip install --upgrade pip --quiet 2>$null
 python -m pip install requests yt-dlp "scenedetect[opencv]" --quiet 2>$null
 Write-Host "  [OK] Python e pacotes configurados." -ForegroundColor Gray
 
+# 3.1. Liquidsoap (Opcional — fallback automático para Python + FFmpeg)
+Write-Host "[3.1/5] Verificando Liquidsoap (controlador central de playout)..." -ForegroundColor Green
+if (Get-Command liquidsoap -ErrorAction SilentlyContinue) {
+    $liqVer = (liquidsoap --version | Select-Object -First 1)
+    Write-Host "  [OK] Liquidsoap encontrado: $liqVer" -ForegroundColor Gray
+} else {
+    Write-Host "  [INFO] Liquidsoap não encontrado no PATH. O FPlayout usará Python + FFmpeg automaticamente." -ForegroundColor Yellow
+    Write-Host "         Para ativar Liquidsoap, baixe a versão oficial em: https://github.com/savonet/liquidsoap/releases" -ForegroundColor Yellow
+}
+
 # 4. npm install & build
 Write-Host "[4/5] Instalando pacotes e compilando FPlayout..." -ForegroundColor Green
 if (Test-Path (Join-Path $AppDir "package.json")) {

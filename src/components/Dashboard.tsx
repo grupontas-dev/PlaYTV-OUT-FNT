@@ -101,6 +101,18 @@ interface LiveStatusResponse {
   calloutOverlays?: CalloutOverlaySummary[];
   dvrWindowSeconds?: number;
   dvrMarkers?: DvrMarker[];
+  engine?: {
+    requested: "auto" | "liquidsoap" | "python" | "node";
+    active: "liquidsoap" | "python" | "node";
+    effectiveLabel: string;
+    liquidsoapAvailable: boolean;
+    liquidsoapVersion: string | null;
+    pythonAvailable: boolean;
+    pythonVersion: string | null;
+    feederMode: "slate" | "copy" | "transcode" | "obs";
+    overlayUpdates: number;
+    overlayFilePath: string;
+  };
   broadcast: {
     active: boolean;
     programMode?: "auto" | "playout" | "obs_live";
@@ -708,10 +720,39 @@ export default function Dashboard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums">
+          {liveStatus?.engine && (
+            <span
+              className={`px-2.5 py-1 rounded border flex items-center gap-1.5 ${
+                liveStatus.engine.active === "liquidsoap"
+                  ? "bg-sky-950/50 border-sky-700/50 text-sky-300"
+                  : liveStatus.engine.active === "python"
+                    ? "bg-violet-950/50 border-violet-700/50 text-violet-300"
+                    : "bg-[#181C25] border-[#242936] text-slate-300"
+              }`}
+              title={`Controlador ativo: ${liveStatus.engine.effectiveLabel}`}
+            >
+              <Radio className="w-3 h-3" />
+              <span>
+                {liveStatus.engine.effectiveLabel}
+                {liveStatus.engine.active === "python"
+                  ? ` · ${
+                      liveStatus.engine.feederMode === "copy"
+                        ? "COPY"
+                        : liveStatus.engine.feederMode === "transcode"
+                          ? "NORM"
+                          : "SLATE"
+                    }`
+                  : ""}
+              </span>
+            </span>
+          )}
           <span className="px-2.5 py-1 rounded bg-[#181C25] border border-[#242936] text-slate-200">
             {liveStatus?.encoder?.width || 1280}x{liveStatus?.encoder?.height || 720} ·{" "}
             {liveStatus?.broadcast.fps || liveStatus?.encoder?.fps || 30}fps ·{" "}
             {liveStatus?.broadcast.bitrate || `${liveStatus?.encoder?.bitrateKbps || 4200}kbps`}
+            {liveStatus?.broadcast.speed && liveStatus.broadcast.speed !== "0x"
+              ? ` · ${liveStatus.broadcast.speed}`
+              : ""}
           </span>
           <span className="px-2.5 py-1 rounded bg-emerald-950/40 border border-emerald-700/40 text-emerald-300 flex items-center gap-1.5">
             <Clock className="w-3 h-3" />

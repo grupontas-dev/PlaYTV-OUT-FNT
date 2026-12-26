@@ -45,6 +45,8 @@ import {
   type PreparedBurnSubtitle,
   type SubtitleCue,
 } from "./subtitles.js";
+import { LiquidsoapController, type LiquidsoapConfig } from "./liquidsoapController.js";
+import { PythonPlayoutController } from "./pythonPlayoutController.js";
 
 export type ProgramMode = "auto" | "playout" | "obs_live";
 export type ActiveProgramSource = "playout" | "obs_live";
@@ -81,7 +83,14 @@ export class BroadcastEngine {
 
   private overlayCompositor = new HtmlOverlayCompositor();
   private signalGenerator = new MasterSignalGenerator();
+  private liquidsoapController: LiquidsoapController;
+  private pythonController: PythonPlayoutController;
   private audienceTracker: AudienceTracker;
+
+  private requestedEngine: "auto" | "liquidsoap" | "python" | "node" = "auto";
+  private activeEngine: "liquidsoap" | "python" | "node" = "node";
+  private liquidsoapControlPort = 1234;
+  private liquidsoapHarborPort = 8085;
 
   private lastCleanupAt = Date.now();
   private manualTriggeredOverlayIds = new Map<string, number>();
@@ -210,7 +219,50 @@ export class BroadcastEngine {
     this.hlsPlaylistPath = path.join(this.hlsDir, "stream_gen_1.m3u8");
     this.subsCacheDir = path.join(deps.dataDir, "subs_cache");
     this.audienceTracker = new AudienceTracker(path.join(deps.dataDir, "audience_stats.json"));
+    this.liquidsoapController = new LiquidsoapController(deps.dataDir, {
+      onLog: (msg) => this.pushEngineLog(`[Liquidsoap] ${msg}`),
+      onClosed: (code) => {
+        if (!this.broadcastState.active || this.activeEngine !== "liquidsoap" || this.activeSource === "obs_live") {
+          return;
+        }
+        this.pushEngineLog(`[Liquidsoap] Reiniciando controlador (code=${code})...`);
+        this.masterRestartTimer = setTimeout(() => {
+          if (this.broadcastState.active && this.activeEngine === "liquidsoap") {
+            this.startMasterPipeline(false);
+            this.syncMediaLayer(false);
+          }
+        }, 800);
+        this.masterRestartTimer.unref?.();
+      },
+    });
+    this.pythonController = new PythonPlayoutController({
+      onLog: (msg) => this.pushEngineLog(`[Python] ${msg}`),
+      onEof: (sourceKey, code) => {
+        if (this.activeSource !== "playout" || !this.broadcastState.active || this.activeEngine !== "python") return;
+        if (code === 0) {
+          const advanced = this.deps.onProducerEarlyEof?.(sourceKey);
+          if (advanced) return;
+        }
+        if (code !== 0 && code !== null) {
+          this.broadcastState.lastError = `Falha na mídia no motor Python (exit ${code}).`;
+        }
+      },
+      onMasterClosed: (code, stderr) => {
+        if (!this.broadcastState.active || this.activeEngine !== "python" || this.activeSource === "obs_live") {
+          return;
+        }
+        if (stderr) this.broadcastState.lastError = stderr.slice(0, 220);
+        this.masterRestartTimer = setTimeout(() => {
+          if (this.broadcastState.active && this.activeEngine === "python") {
+            this.startMasterPipeline(false);
+            this.syncMediaLayer(false);
+          }
+        }, code === 0 ? 80 : 600);
+        this.masterRestartTimer.unref?.();
+      },
+    });
     this.loadConfigIntoState();
+    this.activeEngine = this.resolveActiveEngineMode();
 
     this.signalGenerator.setOverlayProvider(
       () => this.overlayCompositor.getLatestFrame(),
@@ -222,6 +274,84 @@ export class BroadcastEngine {
         return layer.kind === "offline" && !hasManual && !hasAlert;
       }
     );
+  }
+
+  private resolveActiveEngineMode(): "liquidsoap" | "python" | "node" {
+    const req = this.requestedEngine;
+    if (req === "liquidsoap") {
+      if (this.liquidsoapController.isAvailable()) return "liquidsoap";
+      if (this.pythonController.isAvailable()) return "python";
+      return "node";
+    }
+    if (req === "python") {
+      return this.pythonController.isAvailable() ? "python" : "node";
+    }
+    if (req === "node") return "node";
+    // "auto": Liquidsoap -> Python nativo + FFmpeg -> Node legado
+    if (this.liquidsoapController.isAvailable()) return "liquidsoap";
+    if (this.pythonController.isAvailable()) return "python";
+    return "node";
+  }
+
+  private buildLiquidsoapConfig(): LiquidsoapConfig {
+    const slatePath = this.resolveOfflineSlateImagePath()?.path || null;
+    return {
+      width: this.broadcastState.width,
+      height: this.broadcastState.height,
+      fps: this.broadcastState.targetFps,
+      bitrateKbps: this.broadcastState.bitrateKbps,
+      audioKbps: this.broadcastState.audioKbps,
+      keyintSeconds: this.broadcastState.keyintSeconds,
+      hlsDir: this.hlsDir,
+      hlsPlaylistName: path.basename(this.getCurrentHlsPlaylistPath(this.generation)),
+      hlsListSize: this.getHlsListSize(),
+      overlayPath: this.overlayCompositor.getOverlayFilePath(),
+      slateImagePath: slatePath,
+      controlPort: this.liquidsoapControlPort,
+      harborPort: this.liquidsoapHarborPort,
+      speedPreset: this.broadcastState.speedPreset,
+    };
+  }
+
+  private isMasterOutputRunning(): boolean {
+    if (this.activeSource === "obs_live") return this.signalGenerator.isMasterRunning();
+    if (this.activeEngine === "liquidsoap") return this.liquidsoapController.isRunning();
+    if (this.activeEngine === "python") return this.pythonController.isActiveOrStarting();
+    return this.signalGenerator.isMasterRunning();
+  }
+
+  private getEngineStatusPayload() {
+    const liq = this.liquidsoapController.getStatus();
+    const py = this.pythonController.getStatus();
+    return {
+      requested: this.requestedEngine,
+      active: this.activeEngine,
+      effectiveLabel:
+        this.activeEngine === "liquidsoap"
+          ? "Liquidsoap"
+          : this.activeEngine === "python"
+            ? "Python + FFmpeg"
+            : "Legado Node.js",
+      liquidsoapAvailable: liq.available,
+      liquidsoapVersion: liq.version,
+      liquidsoapRunning: liq.running,
+      liquidsoapControlPort: this.liquidsoapControlPort,
+      liquidsoapHarborPort: this.liquidsoapHarborPort,
+      liquidsoapScriptPath: liq.scriptPath,
+      liquidsoapTelnetConnected: liq.telnetConnected,
+      liquidsoapInstallHint: liq.installHint,
+      liquidsoapLastError: liq.lastError,
+      pythonAvailable: py.available,
+      pythonVersion: py.pythonVersion,
+      pythonRunning: py.running,
+      pythonMasterRunning: py.masterRunning,
+      feederMode: py.feederMode,
+      feederRestarts: py.feederRestarts,
+      overlayUpdates: py.overlayUpdates,
+      bytesPushed: py.bytesPushed,
+      overlayFilePath: this.overlayCompositor.getOverlayFilePath(),
+      overlayVersion: this.overlayCompositor.getOverlayVersion(),
+    };
   }
 
   private getCurrentHlsPlaylistPath(gen = this.generation): string {
@@ -322,6 +452,14 @@ export class BroadcastEngine {
     this.obsIngestState.port = Math.max(1024, Math.min(65535, Math.round(Number(updated.rtmpIngestPort) || 1935)));
     this.obsIngestState.streamKey = (updated.rtmpIngestKey || crypto.randomBytes(12).toString("hex")).trim();
     this.obsIngestState.autoTakeover = updated.rtmpAutoTakeover !== false;
+
+    const reqEngine = updated.playoutEngine;
+    this.requestedEngine =
+      reqEngine === "liquidsoap" || reqEngine === "python" || reqEngine === "node" || reqEngine === "auto"
+        ? reqEngine
+        : "auto";
+    this.liquidsoapControlPort = Math.max(1024, Math.min(65535, Math.round(Number(updated.liquidsoapControlPort) || 1234)));
+    this.liquidsoapHarborPort = Math.max(1024, Math.min(65535, Math.round(Number(updated.liquidsoapHarborPort) || 8085)));
   }
 
   public init() {
@@ -387,10 +525,12 @@ export class BroadcastEngine {
   }
 
   public isBroadcastActive(): boolean {
-    return this.broadcastState.active && this.signalGenerator.isMasterRunning();
+    return this.broadcastState.active && this.isMasterOutputRunning();
   }
 
   public getBroadcastPid(): number | null {
+    if (this.activeEngine === "liquidsoap") return this.liquidsoapController.getStatus().pid;
+    if (this.activeEngine === "python") return this.pythonController.getStatus().masterPid;
     return this.signalGenerator.getStats().masterPid;
   }
 
@@ -413,6 +553,8 @@ export class BroadcastEngine {
       this.masterRestartTimer = null;
     }
     this.deps.db.updateConfig({ webTvAutoBroadcast: false });
+    this.liquidsoapController.stop();
+    this.pythonController.stop();
     this.signalGenerator.clearStandbyMedia();
     this.signalGenerator.clearActiveMedia();
     this.signalGenerator.stopMasterEncoder(false);
@@ -441,6 +583,8 @@ export class BroadcastEngine {
     void this.overlayCompositor.stop();
     this.killObsIngestProcess();
     this.killRtmpProcess();
+    this.liquidsoapController.stop();
+    this.pythonController.stop();
     this.signalGenerator.dispose();
   }
 
@@ -1366,6 +1510,81 @@ export class BroadcastEngine {
 
     const compDims = this.overlayCompositor.getCaptureDimensions();
     const useOverlayPipe = this.overlayCompositor.isActive();
+    const overlayFilePath = this.overlayCompositor.getOverlayFilePath();
+
+    // Always keep fplayout.liq synced on disk for inspection/download
+    this.liquidsoapController.generateScript(this.buildLiquidsoapConfig());
+
+    // When OBS Studio takes over, temporarily route through MasterSignalGenerator so live frames flow cleanly.
+    if (this.activeSource !== "obs_live") {
+      this.activeEngine = this.resolveActiveEngineMode();
+
+      if (this.activeEngine === "liquidsoap") {
+        this.pythonController.stop();
+        this.signalGenerator.clearStandbyMedia();
+        this.signalGenerator.clearActiveMedia();
+        this.signalGenerator.stopMasterEncoder(true);
+
+        const startedLiq = this.liquidsoapController.start(this.buildLiquidsoapConfig());
+        if (startedLiq) {
+          this.broadcastState.currentSourceKey = "";
+          if (!this.broadcastState.startedAt) this.broadcastState.startedAt = Date.now();
+          this.broadcastState.lastError = null;
+          this.pushEngineLog(
+            `[Liquidsoap #${gen}] ${this.broadcastState.width}x${this.broadcastState.height} @ ${this.broadcastState.targetFps}fps · Telnet :${this.liquidsoapControlPort} · Overlay RAM: ${overlayFilePath}`
+          );
+          return;
+        }
+        this.pushEngineLog("[Liquidsoap] Falha ao iniciar — alternando automaticamente para Python + FFmpeg.");
+        this.activeEngine = this.pythonController.isAvailable() ? "python" : "node";
+      }
+
+      if (this.activeEngine === "python") {
+        this.liquidsoapController.stop();
+        this.signalGenerator.clearStandbyMedia();
+        this.signalGenerator.clearActiveMedia();
+        this.signalGenerator.stopMasterEncoder(true);
+
+        const pyStarted = this.pythonController.configureAndStart({
+          width: this.broadcastState.width,
+          height: this.broadcastState.height,
+          fps: this.broadcastState.targetFps,
+          bitrateKbps: this.broadcastState.bitrateKbps,
+          audioKbps: this.broadcastState.audioKbps,
+          keyintSeconds: this.broadcastState.keyintSeconds,
+          hlsListSize: this.getHlsListSize(),
+          hlsPlaylistPath: this.hlsPlaylistPath,
+          hlsSegmentPattern: segPattern,
+          encoderPreInputArgs: encoderSpec.preInputArgs,
+          encoderArgs: encoderSpec.encodeArgs,
+          encoderPostFilterSuffix: encoderSpec.postFilterSuffix,
+          codecName: encoderSpec.codec,
+          useOverlayPipe,
+          overlayPath: overlayFilePath,
+          overlayWidth: compDims.width,
+          overlayHeight: compDims.height,
+          slateImagePath: slatePath,
+          cacheDir: path.join(this.deps.dataDir, "python_cache"),
+        });
+        if (pyStarted) {
+          this.broadcastState.currentSourceKey = "";
+          if (!this.broadcastState.startedAt) this.broadcastState.startedAt = Date.now();
+          this.broadcastState.lastError = null;
+          this.pushEngineLog(
+            `[Python + FFmpeg #${gen}] ${this.broadcastState.width}x${this.broadcastState.height} @ ${this.broadcastState.targetFps}fps · ${encoderSpec.codec} (${this.broadcastState.bitrateKbps}kbps) · Overlay RAM: ${
+              useOverlayPipe ? "HTML/CDP ativo" : "aguardando compositor"
+            }`
+          );
+          return;
+        }
+        this.pushEngineLog("[Python] Falha ao iniciar daemon — alternando para motor legado Node.js.");
+        this.activeEngine = "node";
+      }
+    }
+
+    // Legacy Node.js MasterSignalGenerator (fallback or OBS Studio live takeover)
+    this.liquidsoapController.stop();
+    this.pythonController.stop();
 
     const startedAt = Date.now();
     const started = this.signalGenerator.startMasterEncoder({
@@ -1413,7 +1632,7 @@ export class BroadcastEngine {
           this.useSafeSoftwareFallback = true;
         }
         this.masterRestartTimer = setTimeout(() => {
-          if (this.broadcastState.active && !this.signalGenerator.isMasterRunning()) {
+          if (this.broadcastState.active && !this.isMasterOutputRunning()) {
             this.startMasterPipeline(false);
           }
         }, code === 0 ? 50 : 600);
@@ -1467,8 +1686,19 @@ export class BroadcastEngine {
 
     // Empty / Emergency / Unavailable file -> hard cut immediately to Base Layer (Fora do Ar)
     if (!source.input) {
-      if (this.broadcastState.currentSourceKey !== source.sourceKey || this.signalGenerator.getActiveMedia()) {
-        this.signalGenerator.clearActiveMedia();
+      const pyStatus = this.pythonController.getStatus();
+      const needsClear =
+        this.broadcastState.currentSourceKey !== source.sourceKey ||
+        Boolean(this.signalGenerator.getActiveMedia()) ||
+        (this.activeEngine === "python" && pyStatus.activeSourceKey !== "");
+      if (needsClear) {
+        if (this.activeEngine === "liquidsoap") {
+          void this.liquidsoapController.setOffline();
+        } else if (this.activeEngine === "python") {
+          this.pythonController.setOffline();
+        } else {
+          this.signalGenerator.clearActiveMedia();
+        }
         this.broadcastState.currentSourceKey = source.sourceKey;
         this.broadcastState.currentSeekSeconds = 0;
         this.broadcastState.currentTitle = "Fora do Ar";
@@ -1480,6 +1710,69 @@ export class BroadcastEngine {
     const curHandle = this.signalGenerator.getActiveMedia();
     const sameSource = source.sourceKey === this.broadcastState.currentSourceKey;
     const seekDelta = Math.abs(targetSeek - this.broadcastState.currentSeekSeconds);
+
+    if (this.activeEngine === "liquidsoap") {
+      if (!forceSeekRestart && sameSource && this.liquidsoapController.isRunning()) return;
+      this.broadcastState.currentSourceKey = source.sourceKey;
+      this.broadcastState.currentSeekSeconds = targetSeek;
+      this.broadcastState.currentTitle = source.title;
+      if (!sameSource && !source.isEmergency && source.sourceKey !== "offline") {
+        const npNow = this.deps.db.getNowPlaying();
+        this.recordDvrMarker(
+          npNow.isBreakActive ? "break" : "program",
+          source.title,
+          npNow.isBreakActive ? npNow.currentBreakAsset?.duration : npNow.currentContent?.duration
+        );
+      }
+      void this.liquidsoapController.pushMedia(source.input, source.title);
+      return;
+    }
+
+    if (this.activeEngine === "python") {
+      if (!forceSeekRestart && sameSource && this.pythonController.getStatus().masterRunning) return;
+      if (forceSeekRestart && sameSource && seekDelta < 1) return;
+      const isNewSource = !sameSource;
+      this.broadcastState.currentSourceKey = source.sourceKey;
+      this.broadcastState.currentSeekSeconds = targetSeek;
+      this.broadcastState.currentTitle = source.title;
+
+      if (isNewSource && !source.isEmergency && source.sourceKey !== "offline") {
+        const npNow = this.deps.db.getNowPlaying();
+        this.recordDvrMarker(
+          npNow.isBreakActive ? "break" : "program",
+          source.title,
+          npNow.isBreakActive ? npNow.currentBreakAsset?.duration : npNow.currentContent?.duration
+        );
+      }
+
+      const subSetup = this.resolveSubtitleForSource({ ...source, seekSeconds: targetSeek });
+      this.activeSubtitleMeta = {
+        burnLabel: subSetup.burnSubtitle?.label || null,
+        ccLabel: subSetup.ccLabel,
+        hasCc: subSetup.ccCues.length > 0,
+      };
+      this.pushTimelineSegment(source.sourceKey, targetSeek, subSetup.ccCues, subSetup.ccLabel);
+      const audioInfo = this.probeAudioStreamSelection(source.input, source.isLocal);
+      const { textFilter } = this.buildDecoderSubtitleFilter(subSetup.burnSubtitle);
+
+      this.pythonController.playMedia({
+        sourceKey: source.sourceKey,
+        title: source.title,
+        input: source.input,
+        isLocal: source.isLocal,
+        seekSeconds: targetSeek,
+        audioPreferredIndex: audioInfo.preferredIndex,
+        hasAudio: audioInfo.hasAudio,
+        audioUnknown: audioInfo.unknown,
+        burnSubtitleFilter: textFilter,
+        aspectChainParts: this.buildAspectRatioFilterChain(
+          this.broadcastState.width,
+          this.broadcastState.height
+        ),
+      });
+      this.pushEngineLog(`[Python Feeder] No ar: ${source.title}${targetSeek > 0 ? ` (${targetSeek}s)` : ""}`);
+      return;
+    }
 
     if (!forceSeekRestart && sameSource && curHandle && !curHandle.eof) {
       return;
@@ -1592,29 +1885,47 @@ export class BroadcastEngine {
     }
 
     if (remainingSeconds !== null && remainingSeconds <= 10) {
-      const existing = this.signalGenerator.getStandbyMedia();
-      if (!existing || existing.sourceKey !== upcoming.sourceKey || existing.eof) {
+      if (this.activeEngine === "python") {
         const audioInfo = this.probeAudioStreamSelection(upcoming.input, upcoming.isLocal);
-        this.signalGenerator.spawnMediaDecoder(
-          {
-            sourceKey: upcoming.sourceKey,
-            title: upcoming.title,
-            input: upcoming.input,
-            isLocal: upcoming.isLocal,
-            seekSeconds: upcoming.seekSeconds,
-            audioPreferredIndex: audioInfo.preferredIndex,
-            hasAudio: audioInfo.hasAudio,
-            audioUnknown: audioInfo.unknown,
-            aspectChainParts: this.buildAspectRatioFilterChain(
-              this.broadcastState.width,
-              this.broadcastState.height
-            ),
-            width: this.broadcastState.width,
-            height: this.broadcastState.height,
-            fps: this.broadcastState.targetFps,
-          },
-          "standby"
-        );
+        this.pythonController.preloadNext({
+          sourceKey: upcoming.sourceKey,
+          title: upcoming.title,
+          input: upcoming.input,
+          isLocal: upcoming.isLocal,
+          seekSeconds: upcoming.seekSeconds,
+          audioPreferredIndex: audioInfo.preferredIndex,
+          hasAudio: audioInfo.hasAudio,
+          audioUnknown: audioInfo.unknown,
+          aspectChainParts: this.buildAspectRatioFilterChain(
+            this.broadcastState.width,
+            this.broadcastState.height
+          ),
+        });
+      } else if (this.activeEngine === "node") {
+        const existing = this.signalGenerator.getStandbyMedia();
+        if (!existing || existing.sourceKey !== upcoming.sourceKey || existing.eof) {
+          const audioInfo = this.probeAudioStreamSelection(upcoming.input, upcoming.isLocal);
+          this.signalGenerator.spawnMediaDecoder(
+            {
+              sourceKey: upcoming.sourceKey,
+              title: upcoming.title,
+              input: upcoming.input,
+              isLocal: upcoming.isLocal,
+              seekSeconds: upcoming.seekSeconds,
+              audioPreferredIndex: audioInfo.preferredIndex,
+              hasAudio: audioInfo.hasAudio,
+              audioUnknown: audioInfo.unknown,
+              aspectChainParts: this.buildAspectRatioFilterChain(
+                this.broadcastState.width,
+                this.broadcastState.height
+              ),
+              width: this.broadcastState.width,
+              height: this.broadcastState.height,
+              fps: this.broadcastState.targetFps,
+            },
+            "standby"
+          );
+        }
       }
     }
 
@@ -1623,7 +1934,7 @@ export class BroadcastEngine {
       nextSourceKey: upcoming.sourceKey,
       nextTitle: upcoming.title,
       warmed: this.warmedSourceKeys.has(upcoming.sourceKey),
-      standbyReady: stats.standbyReady,
+      standbyReady: this.activeEngine === "python" ? this.warmedSourceKeys.has(upcoming.sourceKey) : stats.standbyReady,
       remainingSeconds: remainingSeconds !== null ? Math.round(remainingSeconds) : null,
     };
   }
@@ -1925,8 +2236,13 @@ export class BroadcastEngine {
 
     if (desired === "obs_live") {
       if (prevSource !== "obs_live") {
+        this.liquidsoapController.stop();
+        this.pythonController.stop();
         this.signalGenerator.clearActiveMedia();
         this.signalGenerator.setObsQueue(this.obsIngestState.queue, true);
+        if (!this.signalGenerator.isMasterRunning()) {
+          this.startMasterPipeline(false);
+        }
         this.broadcastState.currentSourceKey = "obs_live";
         this.broadcastState.currentTitle = "OBS Studio ao vivo";
         this.activeSubtitleMeta = { burnLabel: null, ccLabel: null, hasCc: false };
@@ -1941,6 +2257,7 @@ export class BroadcastEngine {
       this.signalGenerator.setObsQueue(null, false);
       this.broadcastState.currentSourceKey = "";
       this.pushEngineLog("[No ar] Retornando da entrada OBS para o playout/Fora do Ar.");
+      this.startMasterPipeline(false);
       this.syncMediaLayer(false);
     }
   }
@@ -2045,6 +2362,8 @@ export class BroadcastEngine {
       ffplayoutLiteInitialized: true,
     });
 
+    this.liquidsoapController.stop();
+    this.pythonController.stop();
     this.signalGenerator.clearStandbyMedia();
     this.signalGenerator.clearActiveMedia();
     this.signalGenerator.stopMasterEncoder(true);
@@ -2145,8 +2464,16 @@ export class BroadcastEngine {
           this.reconcileProgramSource();
         }
 
-        if (!this.signalGenerator.isMasterRunning() && !this.masterRestartTimer) {
+        if (!this.isMasterOutputRunning() && !this.masterRestartTimer) {
           this.startMasterPipeline(false);
+        }
+
+        if (this.activeEngine === "python") {
+          const pySt = this.pythonController.getStatus();
+          if (pySt.fps && pySt.fps !== "0") this.broadcastState.fps = pySt.fps;
+          if (pySt.bitrate && pySt.bitrate !== "0kbits/s") this.broadcastState.bitrate = pySt.bitrate;
+          if (pySt.speed && pySt.speed !== "0x") this.broadcastState.speed = pySt.speed;
+          if (pySt.lastError) this.broadcastState.lastError = pySt.lastError;
         }
 
         const layerInfo = this.getDesiredMediaLayerInfo();
@@ -2431,6 +2758,90 @@ export class BroadcastEngine {
       res.json({ success: true, ...this.fastRestartEncoder({ active: true }) });
     });
 
+    app.get("/api/live/engine/status", (_req, res) => {
+      this.liquidsoapController.detectLiquidsoap();
+      this.pythonController.detectPython();
+      res.json({
+        success: true,
+        engine: this.getEngineStatusPayload(),
+        logs: this.getRecentLogs().slice(-25),
+      });
+    });
+
+    app.post("/api/live/engine/select", (req, res) => {
+      const body = req.body || {};
+      const requested = String(body.engine || "auto");
+      if (!["auto", "liquidsoap", "python", "node"].includes(requested)) {
+        res.status(400).json({ error: "Motor inválido. Use auto, liquidsoap, python ou node." });
+        return;
+      }
+      this.requestedEngine = requested as "auto" | "liquidsoap" | "python" | "node";
+      if (body.liquidsoapControlPort !== undefined) {
+        const portNum = Math.round(Number(body.liquidsoapControlPort));
+        if (Number.isFinite(portNum) && portNum >= 1024 && portNum <= 65535) {
+          this.liquidsoapControlPort = portNum;
+        }
+      }
+      if (body.liquidsoapHarborPort !== undefined) {
+        const hPort = Math.round(Number(body.liquidsoapHarborPort));
+        if (Number.isFinite(hPort) && hPort >= 1024 && hPort <= 65535) {
+          this.liquidsoapHarborPort = hPort;
+        }
+      }
+      this.deps.db.updateConfig({
+        playoutEngine: this.requestedEngine,
+        liquidsoapControlPort: this.liquidsoapControlPort,
+        liquidsoapHarborPort: this.liquidsoapHarborPort,
+      });
+      this.liquidsoapController.detectLiquidsoap();
+      this.pythonController.detectPython();
+      this.activeEngine = this.resolveActiveEngineMode();
+      const restartInfo = this.fastRestartEncoder({ active: this.broadcastState.active });
+      res.json({
+        success: true,
+        engine: this.getEngineStatusPayload(),
+        ...restartInfo,
+      });
+    });
+
+    app.get("/api/live/liquidsoap/script", (_req, res) => {
+      const script = this.liquidsoapController.getScript(this.buildLiquidsoapConfig());
+      res.json({
+        success: true,
+        path: this.liquidsoapController.getScriptPath(),
+        available: this.liquidsoapController.isAvailable(),
+        script,
+      });
+    });
+
+    app.get("/api/live/liquidsoap/script/download", (_req, res) => {
+      const script = this.liquidsoapController.getScript(this.buildLiquidsoapConfig());
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="fplayout.liq"');
+      res.send(script);
+    });
+
+    app.post("/api/live/liquidsoap/reload", (_req, res) => {
+      this.liquidsoapController.detectLiquidsoap();
+      this.pythonController.detectPython();
+      this.activeEngine = this.resolveActiveEngineMode();
+      const restartInfo = this.fastRestartEncoder({ active: true });
+      res.json({
+        success: true,
+        engine: this.getEngineStatusPayload(),
+        ...restartInfo,
+      });
+    });
+
+    app.get("/api/live/engine/logs", (_req, res) => {
+      const combined = [
+        ...this.recentLogs.slice(-30),
+        ...this.liquidsoapController.getLogs().slice(-20),
+        ...this.pythonController.getLogs().slice(-20),
+      ].slice(-60);
+      res.json({ success: true, logs: combined });
+    });
+
     app.get("/api/live/status", (req, res) => {
       const proto = (req.headers["x-forwarded-proto"] as string) || req.protocol || "http";
       const hostHeader = (req.headers["x-forwarded-host"] as string) || req.get("host") || `localhost:${this.deps.port}`;
@@ -2442,12 +2853,19 @@ export class BroadcastEngine {
       const hw = detectEncoderHardware(false);
       const sigStats = this.signalGenerator.getStats();
 
+      const pyStatus = this.pythonController.getStatus();
       const layerLabel =
-        sigStats.activeLayer === "obs_live"
+        this.activeSource === "obs_live" || sigStats.activeLayer === "obs_live"
           ? "OBS Studio ao vivo"
-          : sigStats.activeLayer === "media"
-            ? activeItem?.title || this.broadcastState.currentTitle
-            : "Fora do Ar";
+          : this.activeEngine === "python"
+            ? pyStatus.feederMode === "slate"
+              ? "Fora do Ar"
+              : activeItem?.title || pyStatus.activeTitle || this.broadcastState.currentTitle
+            : this.activeEngine === "liquidsoap"
+              ? this.broadcastState.currentTitle || activeItem?.title || "Fora do Ar"
+              : sigStats.activeLayer === "media"
+                ? activeItem?.title || this.broadcastState.currentTitle
+                : "Fora do Ar";
 
       res.json({
         ffmpegAvailable: hw.ffmpegAvailable,
@@ -2458,6 +2876,7 @@ export class BroadcastEngine {
         encoder: this.getEncoderSnapshot(),
         hardwareOptions: hw.hardwareOptions,
         signalGenerator: sigStats,
+        engine: this.getEngineStatusPayload(),
         broadcast: {
           active: this.broadcastState.active,
           programMode: this.programMode,

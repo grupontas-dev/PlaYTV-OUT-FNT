@@ -7,6 +7,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import net from "net";
+import crypto from "crypto";
 import { spawn, execSync, ChildProcess } from "child_process";
 import WebSocket from "ws";
 
@@ -107,6 +108,18 @@ export function findBrowserExecutable(): { path: string; isHeadlessShell: boolea
   return null;
 }
 
+export function resolveOverlayRamPath(): string {
+  if (process.platform === "linux" && fs.existsSync("/dev/shm")) {
+    try {
+      fs.accessSync("/dev/shm", fs.constants.W_OK);
+      return "/dev/shm/fplayout_overlay.png";
+    } catch {
+      // fall through to tmpdir
+    }
+  }
+  return path.join(os.tmpdir(), "fplayout_overlay.png");
+}
+
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -159,6 +172,9 @@ export class HtmlOverlayCompositor {
   private latestPng: Buffer = TRANSPARENT_1X1_PNG;
   private latestPngWidth = 1;
   private latestPngHeight = 1;
+  private latestPngHash = "";
+  private overlayShmPath: string;
+  private overlayVersion = 0;
   private lastError: string | null = null;
   private readonly PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -166,6 +182,7 @@ export class HtmlOverlayCompositor {
 
   constructor() {
     this.browserInfo = findBrowserExecutable();
+    this.overlayShmPath = resolveOverlayRamPath();
   }
 
   public isAvailable(): boolean {
@@ -182,6 +199,14 @@ export class HtmlOverlayCompositor {
       return TRANSPARENT_1X1_PNG;
     }
     return this.latestPng;
+  }
+
+  public getOverlayFilePath(): string {
+    return this.overlayShmPath;
+  }
+
+  public getOverlayVersion(): number {
+    return this.overlayVersion;
   }
 
   public getTargetFps(): number {
@@ -270,6 +295,7 @@ export class HtmlOverlayCompositor {
     this.latestPng = TRANSPARENT_1X1_PNG;
     this.latestPngWidth = 1;
     this.latestPngHeight = 1;
+    this.latestPngHash = "";
     const cap = this.getCaptureDimensions();
     if (this.isActive()) {
       try {
@@ -638,6 +664,17 @@ export class HtmlOverlayCompositor {
     return { width, height };
   }
 
+  private persistOverlayAtomically(buf: Buffer) {
+    try {
+      const tmpPath = `${this.overlayShmPath}.tmp`;
+      fs.writeFileSync(tmpPath, buf);
+      fs.renameSync(tmpPath, this.overlayShmPath);
+      this.overlayVersion += 1;
+    } catch {
+      // ignore transient RAM disk write race
+    }
+  }
+
   private recordAcceptedFrame(buf: Buffer) {
     const size = this.readPngSize(buf);
     if (!size) return;
@@ -646,9 +683,14 @@ export class HtmlOverlayCompositor {
       // Ignore mismatched mid-resize frame so FFmpeg overlay never shifts or locks to wrong coordinates
       return;
     }
-    this.latestPng = buf;
-    this.latestPngWidth = size.width;
-    this.latestPngHeight = size.height;
+    const hash = crypto.createHash("sha1").update(buf).digest("hex");
+    if (hash !== this.latestPngHash) {
+      this.latestPngHash = hash;
+      this.latestPng = buf;
+      this.latestPngWidth = size.width;
+      this.latestPngHeight = size.height;
+      this.persistOverlayAtomically(buf);
+    }
     this.lastError = null;
     this.lastFrameAt = performance.now();
     this.frameCounter++;

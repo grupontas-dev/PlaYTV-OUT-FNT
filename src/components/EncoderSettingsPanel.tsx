@@ -4,7 +4,7 @@
  */
 
 import React, { useEffect, useState } from "react";
-import { Check, Cpu, RefreshCw, RotateCcw, Sliders } from "lucide-react";
+import { Check, Cpu, Download, FileCode, RefreshCw, RotateCcw, Sliders, Terminal, X } from "lucide-react";
 import type {
   EncoderConfigSnapshot,
   EncoderHardwareId,
@@ -19,6 +19,28 @@ interface HardwareApiResponse {
   generation: number;
   lastRestartDurationMs: number;
   lastRestartAt: number | null;
+}
+
+interface EngineStatusPayload {
+  requested: "auto" | "liquidsoap" | "python" | "node";
+  active: "liquidsoap" | "python" | "node";
+  effectiveLabel: string;
+  liquidsoapAvailable: boolean;
+  liquidsoapVersion: string | null;
+  liquidsoapRunning: boolean;
+  liquidsoapControlPort: number;
+  liquidsoapHarborPort: number;
+  liquidsoapScriptPath: string;
+  liquidsoapTelnetConnected: boolean;
+  liquidsoapInstallHint: string;
+  liquidsoapLastError: string | null;
+  pythonAvailable: boolean;
+  pythonVersion: string | null;
+  pythonRunning: boolean;
+  pythonMasterRunning: boolean;
+  feederMode: "slate" | "copy" | "transcode" | "obs";
+  overlayUpdates: number;
+  overlayFilePath: string;
 }
 
 export interface EncoderSettingsPanelProps {
@@ -85,6 +107,17 @@ export default function EncoderSettingsPanel({
     text: string;
   } | null>(null);
 
+  // Liquidsoap / Python Central Controller state
+  const [engineStatus, setEngineStatus] = useState<EngineStatusPayload | null>(null);
+  const [selectedEngine, setSelectedEngine] = useState<"auto" | "liquidsoap" | "python" | "node">("auto");
+  const [controlPort, setControlPort] = useState<number>(1234);
+  const [switchingEngine, setSwitchingEngine] = useState(false);
+  const [showScriptModal, setShowScriptModal] = useState(false);
+  const [liqScript, setLiqScript] = useState<string>("");
+  const [loadingScript, setLoadingScript] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [engineLogs, setEngineLogs] = useState<string[]>([]);
+
   const applySnapshot = (data: HardwareApiResponse) => {
     setFfmpegAvailable(data.ffmpegAvailable);
     setFfmpegVersion(data.ffmpegVersion || "");
@@ -132,8 +165,113 @@ export default function EncoderSettingsPanel({
     }
   };
 
+  const fetchEngineStatus = async () => {
+    try {
+      const res = await fetch("/api/live/engine/status");
+      if (res.ok) {
+        const json = await res.json();
+        if (json.engine) {
+          setEngineStatus(json.engine);
+          setSelectedEngine(json.engine.requested || "auto");
+          if (typeof json.engine.liquidsoapControlPort === "number") {
+            setControlPort(json.engine.liquidsoapControlPort);
+          }
+        }
+        if (Array.isArray(json.logs)) {
+          setEngineLogs(json.logs);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const fetchEngineLogs = async () => {
+    try {
+      const res = await fetch("/api/live/engine/logs");
+      if (res.ok) {
+        const json = await res.json();
+        if (Array.isArray(json.logs)) setEngineLogs(json.logs);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleApplyEngine = async (nextEngine: "auto" | "liquidsoap" | "python" | "node", portOverride?: number) => {
+    setSwitchingEngine(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/live/engine/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          engine: nextEngine,
+          liquidsoapControlPort: portOverride ?? controlPort,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedback({ type: "error", text: json.error || "Falha ao trocar motor de transmissão." });
+        return;
+      }
+      if (json.engine) {
+        setEngineStatus(json.engine);
+        setSelectedEngine(json.engine.requested || nextEngine);
+      }
+      if (typeof json.generation === "number") setGeneration(json.generation);
+      setFeedback({
+        type: "success",
+        text: `Controlador ativo: ${json.engine?.effectiveLabel || nextEngine} · Reiniciado em ${json.restartedInMs ?? 0} ms`,
+      });
+      onApplied?.({
+        restartedInMs: Number(json.restartedInMs || 0),
+        generation: Number(json.generation || generation),
+        encoder: json.encoder,
+      });
+    } catch {
+      setFeedback({ type: "error", text: "Erro de rede ao alternar o motor." });
+    } finally {
+      setSwitchingEngine(false);
+    }
+  };
+
+  const handleReloadEngine = async () => {
+    setSwitchingEngine(true);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/live/liquidsoap/reload", { method: "POST" });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (json.engine) setEngineStatus(json.engine);
+        if (typeof json.generation === "number") setGeneration(json.generation);
+        setFeedback({
+          type: "success",
+          text: `Motor recarregado (${json.engine?.effectiveLabel || "ativo"}) em ${json.restartedInMs ?? 0} ms.`,
+        });
+      }
+    } finally {
+      setSwitchingEngine(false);
+    }
+  };
+
+  const handleOpenScriptModal = async () => {
+    setShowScriptModal(true);
+    setLoadingScript(true);
+    try {
+      const res = await fetch("/api/live/liquidsoap/script");
+      if (res.ok) {
+        const json = await res.json();
+        setLiqScript(json.script || "");
+      }
+    } finally {
+      setLoadingScript(false);
+    }
+  };
+
   useEffect(() => {
     fetchHardware(false);
+    fetchEngineStatus();
   }, []);
 
   const handlePresetChange = (nextPreset: EncoderConfigSnapshot["preset"]) => {
@@ -314,6 +452,176 @@ export default function EncoderSettingsPanel({
       {ffmpegVersion && !compact && (
         <div className="text-xs text-slate-400 font-mono truncate">
           {ffmpegVersion}
+        </div>
+      )}
+
+      {/* Controlador Central: Liquidsoap / Python + FFmpeg / Legado Node */}
+      <div className="rounded-xl bg-[#0D0F12] border border-[#252A33] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-xs font-semibold text-slate-100">
+              Motor de Transmissão (Controlador Central)
+            </h4>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              {engineStatus
+                ? `Em uso: ${engineStatus.effectiveLabel} · Overlays HTML queimados via RAM (${engineStatus.overlayFilePath})`
+                : "Carregando status do controlador..."}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleOpenScriptModal}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-[11px] font-medium cursor-pointer"
+            >
+              <FileCode className="w-3.5 h-3.5 text-sky-400" />
+              <span>Ver script .liq</span>
+            </button>
+            <a
+              href="/api/live/liquidsoap/script/download"
+              download="fplayout.liq"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-[11px] font-medium"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Baixar .liq</span>
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !showLogs;
+                setShowLogs(next);
+                if (next) fetchEngineLogs();
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-[11px] font-medium cursor-pointer"
+            >
+              <Terminal className="w-3.5 h-3.5 text-slate-400" />
+              <span>Logs</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleReloadEngine}
+              disabled={switchingEngine}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${switchingEngine ? "animate-spin" : ""}`} />
+              <span>Recarregar</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {(
+            [
+              { id: "auto", label: "Automático", desc: "Liquidsoap → Python → Node" },
+              {
+                id: "liquidsoap",
+                label: "Liquidsoap",
+                desc: engineStatus?.liquidsoapAvailable
+                  ? `v${engineStatus.liquidsoapVersion || "ok"}`
+                  : "Não instalado",
+              },
+              {
+                id: "python",
+                label: "Python + FFmpeg",
+                desc: engineStatus?.pythonAvailable
+                  ? `Python ${engineStatus.pythonVersion || "3"}`
+                  : "Indisponível",
+              },
+              { id: "node", label: "Legado Node.js", desc: "Fallback interno" },
+            ] as const
+          ).map((opt) => {
+            const active = selectedEngine === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={switchingEngine}
+                onClick={() => handleApplyEngine(opt.id)}
+                className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                  active
+                    ? "bg-[#1B1F26] border-sky-500 text-slate-100"
+                    : "bg-[#13161B] border-[#252A33] text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <div className="text-xs font-semibold">{opt.label}</div>
+                <div className="text-[11px] font-mono text-slate-500 truncate">{opt.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        {engineStatus && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>
+              {engineStatus.liquidsoapAvailable
+                ? `Liquidsoap detectado (${engineStatus.liquidsoapVersion}) · Telnet 127.0.0.1:${controlPort}`
+                : engineStatus.liquidsoapInstallHint}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <span>Porta Telnet:</span>
+              <input
+                type="number"
+                min={1024}
+                max={65535}
+                value={controlPort}
+                onChange={(e) => setControlPort(Math.max(1024, Math.min(65535, Number(e.target.value) || 1234)))}
+                className="w-20 px-2 py-1 rounded bg-[#13161B] border border-[#252A33] text-[11px] font-mono text-slate-200 tabular-nums"
+              />
+            </div>
+          </div>
+        )}
+
+        {showLogs && (
+          <div className="rounded-lg bg-[#080A0D] border border-[#252A33] p-2.5 max-h-40 overflow-y-auto font-mono text-[11px] text-slate-300 space-y-1">
+            {engineLogs.length === 0 ? (
+              <div className="text-slate-500">Sem logs recentes do motor.</div>
+            ) : (
+              engineLogs.slice(-20).map((line, idx) => (
+                <div key={idx} className="break-all">
+                  {line}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Modal inline para visualização do script fplayout.liq */}
+      {showScriptModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-[#13161B] border border-[#252A33] rounded-xl w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-[#252A33]">
+              <div className="text-sm font-semibold text-slate-100">
+                Script Liquidsoap (fplayout.liq)
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href="/api/live/liquidsoap/script/download"
+                  download="fplayout.liq"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-700/30 border border-emerald-600/50 text-emerald-200 text-xs"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Baixar .liq</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setShowScriptModal(false)}
+                  className="p-1.5 rounded-lg bg-[#1B1F26] hover:bg-[#252A33] text-slate-300 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 overflow-auto flex-1 bg-[#080A0D]">
+              {loadingScript ? (
+                <div className="text-xs text-slate-400">Carregando fplayout.liq...</div>
+              ) : (
+                <pre className="text-[11px] font-mono text-slate-300 whitespace-pre-wrap break-words">
+                  {liqScript || "Script ainda não gerado."}
+                </pre>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
