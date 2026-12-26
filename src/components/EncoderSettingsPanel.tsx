@@ -74,7 +74,7 @@ export default function EncoderSettingsPanel({
   const [speedPreset, setSpeedPreset] =
     useState<EncoderConfigSnapshot["speedPreset"]>("ultrafast");
   const [renderBufferSeconds, setRenderBufferSeconds] = useState<number>(2);
-  const [hlsDelaySeconds, setHlsDelaySeconds] = useState<number>(15);
+  const [hlsDelaySeconds, setHlsDelaySeconds] = useState<number>(0);
 
   const [loading, setLoading] = useState(true);
   const [detecting, setDetecting] = useState(false);
@@ -105,7 +105,7 @@ export default function EncoderSettingsPanel({
         setRenderBufferSeconds(data.current.renderBufferSeconds);
       }
       if (typeof data.current.hlsDelaySeconds === "number") {
-        setHlsDelaySeconds(Math.max(15, data.current.hlsDelaySeconds));
+        setHlsDelaySeconds(Math.max(0, data.current.hlsDelaySeconds));
       }
     }
   };
@@ -172,7 +172,7 @@ export default function EncoderSettingsPanel({
           hardware,
           speedPreset,
           renderBufferSeconds,
-          hlsDelaySeconds: Math.max(15, hlsDelaySeconds),
+          hlsDelaySeconds: Math.max(0, hlsDelaySeconds),
           active: true,
         }),
       });
@@ -200,7 +200,7 @@ export default function EncoderSettingsPanel({
           setRenderBufferSeconds(json.encoder.renderBufferSeconds);
         }
         if (typeof json.encoder.hlsDelaySeconds === "number") {
-          setHlsDelaySeconds(Math.max(15, json.encoder.hlsDelaySeconds));
+          setHlsDelaySeconds(Math.max(0, json.encoder.hlsDelaySeconds));
         }
       }
       if (typeof json.generation === "number") {
@@ -516,18 +516,20 @@ export default function EncoderSettingsPanel({
         </div>
       </div>
 
-      {/* Player Safe Entry Delay (>= 15s HLS Buffer) */}
+      {/* Player Entry Delay (default 0s, larger buffer directly inside .m3u8) */}
       <div className="space-y-1.5">
         <div className="flex items-center justify-between gap-2">
           <label className="text-xs font-medium text-slate-300">
-            Delay Seguro de Entrada no Player (.m3u8)
+            Delay de Entrada no Player (.m3u8)
           </label>
           <span className="text-[11px] font-mono text-emerald-400 tabular-nums">
-            {hlsDelaySeconds}s atrás da transmissão (mín. 15s)
+            {hlsDelaySeconds === 0
+              ? "Sem delay (buffer direto de 120s no .m3u8)"
+              : `${hlsDelaySeconds}s atrás da transmissão`}
           </span>
         </div>
         <div className="grid grid-cols-6 gap-1.5">
-          {[15, 18, 20, 25, 30, 45].map((sec) => (
+          {[0, 3, 6, 10, 15, 30].map((sec) => (
             <button
               key={sec}
               type="button"
@@ -538,7 +540,7 @@ export default function EncoderSettingsPanel({
                   : "bg-[#0D0F12] border-[#252A33] text-slate-400 hover:text-slate-200"
               }`}
             >
-              {sec}s
+              {sec === 0 ? "0s" : `${sec}s`}
             </button>
           ))}
         </div>

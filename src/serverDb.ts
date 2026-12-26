@@ -72,7 +72,7 @@ const DEFAULT_CONFIG: PlayoutConfig = {
   webTvFps: 30,
   webTvAudioKbps: 192,
   webTvKeyintSeconds: 2,
-  hlsDelaySeconds: 15,
+  hlsDelaySeconds: 0,
   renderBufferSeconds: 2,
   ffplayoutLiteInitialized: false,
   encoderHardware: "auto",

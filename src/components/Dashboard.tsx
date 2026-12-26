@@ -408,8 +408,8 @@ export default function Dashboard({
     liveStatus?.broadcast.activeSource === "obs_live" && Boolean(liveStatus?.ingest?.connected);
   const streamGeneration = Number(liveStatus?.generation || 1);
   const safeDelaySeconds = Math.max(
-    15,
-    Number(liveStatus?.hlsDelaySeconds ?? liveStatus?.encoder?.hlsDelaySeconds ?? 15)
+    0,
+    Number(liveStatus?.hlsDelaySeconds ?? liveStatus?.encoder?.hlsDelaySeconds ?? 0)
   );
   const dvrMarkers = liveStatus?.dvrMarkers || [];
 
@@ -715,7 +715,11 @@ export default function Dashboard({
           </span>
           <span className="px-2.5 py-1 rounded bg-emerald-950/40 border border-emerald-700/40 text-emerald-300 flex items-center gap-1.5">
             <Clock className="w-3 h-3" />
-            <span>Delay {safeDelaySeconds}s</span>
+            <span>
+              {safeDelaySeconds > 0
+                ? `Delay ${safeDelaySeconds}s`
+                : `Buffer .m3u8 ${liveStatus?.dvrWindowSeconds || 120}s`}
+            </span>
           </span>
           <button
             type="button"

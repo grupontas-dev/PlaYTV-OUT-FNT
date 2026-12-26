@@ -373,7 +373,7 @@ function buildBlankTransparentPng(width: number, height: number): Buffer {
   return FALLBACK_1X1_PNG;
 }
 
-function isValidPngBuffer(buf: Buffer): boolean {
+function isValidPngBuffer(buf: Buffer, expectedWidth?: number, expectedHeight?: number): boolean {
   if (!buf || buf.length < 24) return false;
   // PNG signature: 89 50 4E 47 0D 0A 1A 0A
   if (
@@ -390,7 +390,11 @@ function isValidPngBuffer(buf: Buffer): boolean {
   }
   const w = buf.readUInt32BE(16);
   const h = buf.readUInt32BE(20);
-  return w >= 16 && h >= 16;
+  if (w < 16 || h < 16) return false;
+  if (expectedWidth && expectedHeight && (w !== expectedWidth || h !== expectedHeight)) {
+    return false;
+  }
+  return true;
 }
 
 export interface MasterEncoderStartOptions {
@@ -516,7 +520,7 @@ export class MasterSignalGenerator {
     if (!this.overlayFrameProvider) return fallback;
     try {
       const candidate = this.overlayFrameProvider();
-      if (isValidPngBuffer(candidate)) {
+      if (isValidPngBuffer(candidate, this.overlayInputWidth, this.overlayInputHeight)) {
         return candidate;
       }
     } catch {
@@ -617,7 +621,7 @@ export class MasterSignalGenerator {
       );
       const needsScale = ovW !== opts.width || ovH !== opts.height;
       const overlayChain = needsScale
-        ? `[2:v]scale=${opts.width}:${opts.height}:flags=fast_bilinear[ov];[0:v][ov]overlay=0:0:shortest=0:format=yuv420:eval=init${postSuffix}[vout]`
+        ? `[2:v]scale=${opts.width}:${opts.height}:flags=bilinear,format=rgba[ov];[0:v][ov]overlay=0:0:shortest=0:format=yuv420:eval=init${postSuffix}[vout]`
         : `[0:v][2:v]overlay=0:0:shortest=0:format=yuv420:eval=init${postSuffix}[vout]`;
       args.push("-filter_complex", overlayChain, "-map", "[vout]", "-map", "1:a:0");
     } else {
@@ -626,7 +630,7 @@ export class MasterSignalGenerator {
       if (vf) args.push("-vf", vf);
     }
 
-    // Single continuous HLS output with 1s segments and zero buffering latency
+    // Single continuous HLS output with generous direct buffer window
     args.push(
       "-vsync",
       "cfr",
@@ -650,7 +654,7 @@ export class MasterSignalGenerator {
       "-hls_list_size",
       String(hlsListSize),
       "-hls_delete_threshold",
-      "6",
+      "12",
       "-hls_flags",
       "delete_segments+independent_segments+program_date_time+omit_endlist",
       "-hls_segment_filename",

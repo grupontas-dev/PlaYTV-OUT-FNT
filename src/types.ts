@@ -145,6 +145,7 @@ export interface PlayoutConfig {
   autoLaunchServices?: Record<string, boolean>;
   offlineSlateUpdatedAt?: number;
   ffplayoutLiteInitialized?: boolean;
+  hlsNoDelayInitialized?: boolean;
 
   // Sistema de Legendas (Forçadas/Músicas na Tela + CC no .m3u8)
   subtitlesBurnForced?: boolean;

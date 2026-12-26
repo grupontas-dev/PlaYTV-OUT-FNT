@@ -157,6 +157,8 @@ export class HtmlOverlayCompositor {
   private lastFpsTick = performance.now();
   private lastFrameAt = 0;
   private latestPng: Buffer = TRANSPARENT_1X1_PNG;
+  private latestPngWidth = 1;
+  private latestPngHeight = 1;
   private lastError: string | null = null;
   private readonly PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -175,6 +177,10 @@ export class HtmlOverlayCompositor {
   }
 
   public getLatestFrame(): Buffer {
+    const cap = this.getCaptureDimensions();
+    if (this.latestPngWidth !== cap.width || this.latestPngHeight !== cap.height) {
+      return TRANSPARENT_1X1_PNG;
+    }
     return this.latestPng;
   }
 
@@ -213,8 +219,8 @@ export class HtmlOverlayCompositor {
 
   public async start(port: number, width: number, height: number, targetFps = 60): Promise<boolean> {
     this.port = port;
-    this.width = Math.max(320, Math.min(1920, Math.round(width)));
-    this.height = Math.max(180, Math.min(1080, Math.round(height)));
+    const reqW = Math.max(320, Math.min(1920, Math.round(width)));
+    const reqH = Math.max(180, Math.min(1080, Math.round(height)));
     const nextFps = Math.max(2, Math.min(60, Math.round(targetFps)));
     const fpsChanged = nextFps !== this.targetFps;
     this.targetFps = nextFps;
@@ -227,11 +233,13 @@ export class HtmlOverlayCompositor {
     }
 
     if (this.isActive()) {
-      await this.resize(this.width, this.height);
+      await this.resize(reqW, reqH);
       if (fpsChanged) void this.applyCaptureMode();
       return true;
     }
 
+    this.width = reqW;
+    this.height = reqH;
     this.running = true;
     this.lastError = null;
     try {
@@ -258,11 +266,16 @@ export class HtmlOverlayCompositor {
     if (nextW === this.width && nextH === this.height) return;
     this.width = nextW;
     this.height = nextH;
+    // Drop old-resolution frame immediately so FFmpeg pipe never receives mixed PNG dimensions
+    this.latestPng = TRANSPARENT_1X1_PNG;
+    this.latestPngWidth = 1;
+    this.latestPngHeight = 1;
+    const cap = this.getCaptureDimensions();
     if (this.isActive()) {
       try {
         await this.sendCdp("Emulation.setDeviceMetricsOverride", {
-          width: this.width,
-          height: this.height,
+          width: cap.width,
+          height: cap.height,
           deviceScaleFactor: 1,
           mobile: false
         });
@@ -458,6 +471,7 @@ export class HtmlOverlayCompositor {
     const forceLinuxGpu = process.env.OVERLAY_ENABLE_GPU === "true";
     const useSoftwareGpu = process.platform === "linux" && !forceLinuxGpu;
 
+    const cap = this.getCaptureDimensions();
     const args = [
       this.browserInfo.isHeadlessShell ? "--headless" : "--headless=new",
       "--no-sandbox",
@@ -478,7 +492,7 @@ export class HtmlOverlayCompositor {
       "--autoplay-policy=no-user-gesture-required",
       "--hide-scrollbars",
       `--user-data-dir=${this.userDataDir}`,
-      `--window-size=${this.width},${this.height}`,
+      `--window-size=${cap.width},${cap.height}`,
       `--remote-debugging-port=${debugPort}`,
       "about:blank"
     ];
@@ -570,9 +584,11 @@ export class HtmlOverlayCompositor {
 
     this.connected = true;
 
+    // Always match viewport metrics to capture dimensions so screencast and captureScreenshot
+    // emit identical PNG sizes and OverlaysHtml scales the 1920x1080 virtual canvas edge-to-edge.
     await this.sendCdp("Emulation.setDeviceMetricsOverride", {
-      width: this.width,
-      height: this.height,
+      width: cap.width,
+      height: cap.height,
       deviceScaleFactor: 1,
       mobile: false
     });
@@ -586,7 +602,7 @@ export class HtmlOverlayCompositor {
 
     await new Promise((r) => setTimeout(r, 900));
 
-    // Grab first frame immediately so FFmpeg initializes cleanly at WxH RGBA
+    // Grab first frame immediately so FFmpeg initializes cleanly at cap.width x cap.height RGBA
     try {
       const shot = await this.sendCdp("Page.captureScreenshot", {
         format: "png",
@@ -595,9 +611,7 @@ export class HtmlOverlayCompositor {
       });
       if (shot?.data) {
         const buf = Buffer.from(shot.data, "base64");
-        if (buf.length > 64 && buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) {
-          this.latestPng = buf;
-        }
+        this.recordAcceptedFrame(buf);
       }
     } catch {}
   }
@@ -616,8 +630,25 @@ export class HtmlOverlayCompositor {
     }
   }
 
+  private readPngSize(buf: Buffer): { width: number; height: number } | null {
+    if (!buf || buf.length < 24 || !buf.subarray(0, 8).equals(this.PNG_SIGNATURE)) return null;
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width < 16 || height < 16) return null;
+    return { width, height };
+  }
+
   private recordAcceptedFrame(buf: Buffer) {
+    const size = this.readPngSize(buf);
+    if (!size) return;
+    const cap = this.getCaptureDimensions();
+    if (size.width !== cap.width || size.height !== cap.height) {
+      // Ignore mismatched mid-resize frame so FFmpeg overlay never shifts or locks to wrong coordinates
+      return;
+    }
     this.latestPng = buf;
+    this.latestPngWidth = size.width;
+    this.latestPngHeight = size.height;
     this.lastError = null;
     this.lastFrameAt = performance.now();
     this.frameCounter++;

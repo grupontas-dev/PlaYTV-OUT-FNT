@@ -43,7 +43,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
       generation,
       hlsReady,
       broadcastActive,
-      hlsDelaySeconds = 15,
+      hlsDelaySeconds = 0,
       muted = true,
       onMutedChange,
       onBehindLiveChange,
@@ -58,7 +58,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
     },
     ref
   ) {
-    const safeDelaySeconds = Math.max(15, Math.round(Number(hlsDelaySeconds) || 15));
+    const safeDelaySeconds = Math.max(0, Math.round(Number(hlsDelaySeconds) || 0));
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const hlsRef = useRef<Hls | null>(null);
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -214,22 +214,30 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
           enableWebVTT: true,
           lowLatencyMode: false,
           startPosition: -1,
-          liveSyncDuration: safeDelaySeconds,
-          liveMaxLatencyDuration: safeDelaySeconds + 16,
-          maxBufferLength: 32,
-          maxMaxBufferLength: 60,
+          ...(safeDelaySeconds > 0
+            ? {
+                liveSyncDuration: safeDelaySeconds,
+                liveMaxLatencyDuration: safeDelaySeconds + 24,
+              }
+            : {
+                liveSyncDurationCount: 3,
+                liveMaxLatencyDurationCount: 15,
+              }),
+          maxBufferLength: 60,
+          maxMaxBufferLength: 120,
+          maxBufferSize: 90 * 1000 * 1000,
           maxBufferHole: 2.5,
           maxFragLookUpTolerance: 0.25,
           nudgeOffset: 0.3,
           nudgeMaxRetry: 12,
           highBufferWatchdogPeriod: 2,
-          backBufferLength: 20,
+          backBufferLength: 45,
           manifestLoadingMaxRetry: 12,
-          manifestLoadingRetryDelay: 600,
+          manifestLoadingRetryDelay: 500,
           levelLoadingMaxRetry: 12,
-          levelLoadingRetryDelay: 600,
-          fragLoadingMaxRetry: 10,
-          fragLoadingRetryDelay: 450,
+          levelLoadingRetryDelay: 500,
+          fragLoadingMaxRetry: 12,
+          fragLoadingRetryDelay: 400,
         });
         hlsRef.current = hls;
         hls.loadSource(hlsUrl);
@@ -255,16 +263,18 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           video.muted = localMuted;
           syncCcTracks();
-          if (
-            typeof hls.liveSyncPosition === "number" &&
-            hls.liveSyncPosition > 0
-          ) {
-            video.currentTime = hls.liveSyncPosition;
-          } else if (video.seekable.length > 0) {
-            const minSeek = video.seekable.start(0);
-            const maxSeek = video.seekable.end(video.seekable.length - 1);
-            if (maxSeek - minSeek > safeDelaySeconds) {
-              video.currentTime = maxSeek - safeDelaySeconds;
+          if (safeDelaySeconds > 0) {
+            if (
+              typeof hls.liveSyncPosition === "number" &&
+              hls.liveSyncPosition > 0
+            ) {
+              video.currentTime = hls.liveSyncPosition;
+            } else if (video.seekable.length > 0) {
+              const minSeek = video.seekable.start(0);
+              const maxSeek = video.seekable.end(video.seekable.length - 1);
+              if (maxSeek - minSeek > safeDelaySeconds) {
+                video.currentTime = maxSeek - safeDelaySeconds;
+              }
             }
           }
           setPlayerState("playing");
@@ -352,7 +362,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
               video.textTracks[i].mode = ccEnabledRef.current ? "showing" : "disabled";
             }
           }
-          if (video.seekable.length > 0) {
+          if (safeDelaySeconds > 0 && video.seekable.length > 0) {
             const minSeek = video.seekable.start(0);
             const maxSeek = video.seekable.end(video.seekable.length - 1);
             if (maxSeek - minSeek > safeDelaySeconds) {
@@ -434,7 +444,7 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
                 <p className="text-sm font-medium text-slate-100">
                   {playerState === "restarting"
                     ? "Reiniciando codificador FFmpeg e gerando segmentos .m3u8..."
-                    : "Carregando buffer seguro (>=15s) do sinal .m3u8..."}
+                    : "Carregando buffer reforçado do sinal .m3u8..."}
                 </p>
                 {lastError && (
                   <p className="text-xs text-amber-300 max-w-md">{lastError}</p>
@@ -464,12 +474,14 @@ const LiveHlsPlayer = forwardRef<LiveHlsPlayerHandle, LiveHlsPlayerProps>(
 
             {hlsReady && broadcastActive && (
               <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded bg-black/80 border border-white/10 text-[11px] font-mono text-slate-300 tabular-nums pointer-events-none">
-                Delay {safeDelaySeconds}s · Buffer {bufferedAheadSeconds.toFixed(0)}s
+                {safeDelaySeconds > 0
+                  ? `Delay ${safeDelaySeconds}s · Buffer ${bufferedAheadSeconds.toFixed(0)}s`
+                  : `Buffer ${bufferedAheadSeconds.toFixed(0)}s (.m3u8)`}
               </div>
             )}
 
             <div className="absolute top-3 right-3 flex items-center gap-2 z-20">
-              {!minimal && behindLiveSeconds > safeDelaySeconds + 10 && (
+              {!minimal && behindLiveSeconds > Math.max(20, safeDelaySeconds + 15) && (
                 <button
                   type="button"
                   onClick={(e) => {

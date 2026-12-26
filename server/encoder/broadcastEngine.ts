@@ -107,9 +107,9 @@ export class BroadcastEngine {
   private activeLiveAlertText = "";
   private recentLogs: string[] = [];
 
-  private readonly HLS_DVR_SECONDS = 75;
-  private readonly MIN_HLS_DELAY_SECONDS = 15;
-  private readonly DEFAULT_HLS_DELAY_SECONDS = 15;
+  private readonly HLS_DVR_SECONDS = 120;
+  private readonly MIN_HLS_DELAY_SECONDS = 0;
+  private readonly DEFAULT_HLS_DELAY_SECONDS = 0;
 
   private playlistCache: {
     mtimeMs: number;
@@ -242,10 +242,11 @@ export class BroadcastEngine {
       cfgPatch.webTvFps = 30;
       cfgPatch.webTvKeyintSeconds = 2;
       cfgPatch.renderBufferSeconds = 2;
-      cfgPatch.hlsDelaySeconds = Math.max(
-        this.MIN_HLS_DELAY_SECONDS,
-        Math.round(Number(cfg.hlsDelaySeconds || this.DEFAULT_HLS_DELAY_SECONDS))
-      );
+      cfgPatch.hlsDelaySeconds = this.DEFAULT_HLS_DELAY_SECONDS;
+    }
+    if (!cfg.hlsNoDelayInitialized) {
+      cfgPatch.hlsNoDelayInitialized = true;
+      cfgPatch.hlsDelaySeconds = 0;
     }
     if (!cfg.webTvPreset) cfgPatch.webTvPreset = "720p";
     if (!cfg.webTvBitrateKbps) cfgPatch.webTvBitrateKbps = 4200;
@@ -257,6 +258,7 @@ export class BroadcastEngine {
     if (
       cfg.hlsDelaySeconds === undefined ||
       cfg.hlsDelaySeconds === null ||
+      !Number.isFinite(Number(cfg.hlsDelaySeconds)) ||
       Number(cfg.hlsDelaySeconds) < this.MIN_HLS_DELAY_SECONDS
     ) {
       cfgPatch.hlsDelaySeconds = this.DEFAULT_HLS_DELAY_SECONDS;
@@ -522,8 +524,8 @@ export class BroadcastEngine {
 
   public getHlsListSize(): number {
     const segTime = Math.max(2, Math.min(4, this.broadcastState.keyintSeconds));
-    const totalWindowSec = this.HLS_DVR_SECONDS + this.getHlsDelaySeconds() + 12;
-    return Math.max(30, Math.ceil(totalWindowSec / segTime));
+    const totalWindowSec = this.HLS_DVR_SECONDS + this.getHlsDelaySeconds() + 20;
+    return Math.max(45, Math.ceil(totalWindowSec / segTime));
   }
 
   public async captureChromiumPngFromUrl(targetUrl: string, width = 1280, height = 720): Promise<Buffer | null> {
@@ -726,8 +728,9 @@ export class BroadcastEngine {
 
     for (const h of headerLines) {
       if (h.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE")) continue;
+      if (delaySeconds <= 0 && h.startsWith("#EXT-X-START:")) continue;
       out.push(h);
-      if (h === "#EXTM3U" && !hasStartTag) {
+      if (h === "#EXTM3U" && delaySeconds > 0 && !hasStartTag) {
         out.push(`#EXT-X-START:TIME-OFFSET=-${effectiveStartOffset},PRECISE=YES`);
         hasStartTag = true;
       }
@@ -2053,15 +2056,22 @@ export class BroadcastEngine {
     const fpsChanged = prevFps !== nextFps;
 
     if (this.broadcastState.active) {
-      this.startMasterPipeline(false);
-      this.syncMediaLayer(false);
       if ((resolutionChanged || fpsChanged) && this.overlayCompositor.isAvailable()) {
         const isCpuFullHd60 =
           this.broadcastState.activeCodec === "libx264" && dims.width >= 1920 && nextFps >= 50;
         const compFps = isCpuFullHd60 ? 10 : Math.max(2, Math.min(30, nextFps));
-        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, compFps).then((ok) => {
-          if (ok && this.broadcastState.active) this.startMasterPipeline(false);
+        // Resize compositor FIRST and start the master encoder right after so FFmpeg
+        // opens image2pipe with exact final dimensions and zero mixed-resolution frames.
+        const targetGen = this.generation;
+        void this.overlayCompositor.start(this.deps.port, dims.width, dims.height, compFps).then(() => {
+          if (this.broadcastState.active && this.generation === targetGen) {
+            this.startMasterPipeline(false);
+            this.syncMediaLayer(false);
+          }
         });
+      } else {
+        this.startMasterPipeline(false);
+        this.syncMediaLayer(false);
       }
       if ((resolutionChanged || fpsChanged) && this.obsIngestState.enabled && !this.obsIngestState.connected) {
         this.startObsIngestListener();

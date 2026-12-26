@@ -447,7 +447,7 @@ export default function OverlaysHtml() {
     active: boolean;
     lastError: string | null;
     hlsDelaySeconds: number;
-  }>({ generation: 1, hlsReady: false, active: true, lastError: null, hlsDelaySeconds: 15 });
+  }>({ generation: 1, hlsReady: false, active: true, lastError: null, hlsDelaySeconds: 0 });
   const [scale, setScale] = useState(1);
 
   useEffect(() => {
@@ -501,6 +501,9 @@ export default function OverlaysHtml() {
             backdrop-filter: none !important;
             -webkit-backdrop-filter: none !important;
           }
+          .animate-pulse, .animate-ping {
+            animation: none !important;
+          }
         `;
         document.head.appendChild(el);
       }
@@ -544,8 +547,8 @@ export default function OverlaysHtml() {
             active: Boolean(json.broadcast?.active),
             lastError: json.broadcast?.lastError || null,
             hlsDelaySeconds: Math.max(
-              15,
-              Number(json.hlsDelaySeconds ?? json.encoder?.hlsDelaySeconds ?? 15)
+              0,
+              Number(json.hlsDelaySeconds ?? json.encoder?.hlsDelaySeconds ?? 0)
             ),
           });
         }
